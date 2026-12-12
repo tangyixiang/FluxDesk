@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>FluxDesk</string>
+  <key>CFBundleExecutable</key>
+  <string>fluxdesk-gpui</string>
+  <key>CFBundleIconFile</key>
+  <string>fluxdesk</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.fluxdesk.desktop</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>FluxDesk</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>FluxDesk requires Screen Recording permission to stream this Mac desktop to authorized peers.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>FluxDesk requires System Audio Recording permission to capture desktop audio during remote sessions.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>FluxDesk uses the local network to discover peers on the same LAN for low-latency direct streaming.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_fluxdesk._udp</string>
+  </array>
+</dict>
+</plist>

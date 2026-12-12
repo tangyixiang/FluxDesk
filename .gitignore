@@ -1,0 +1,9 @@
+/target
+/dist
+/runtime-dev
+*.log
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.env

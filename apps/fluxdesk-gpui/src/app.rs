@@ -1,0 +1,277 @@
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+use crate::backend::{BackendCommand, BackendHandle};
+use crate::components::icon;
+use crate::state::{ActiveView, FormDrafts};
+use crate::theme;
+use crate::views::{devices, modals, network, runtime, settings, sidebar, transfers};
+
+pub struct FluxDeskApp {
+    pub backend: BackendHandle,
+    pub active_view: ActiveView,
+    pub drafts: FormDrafts,
+    pub focus_handle: FocusHandle,
+    last_rendered_revision: u64,
+}
+
+impl FluxDeskApp {
+    pub fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
+        let snap = backend.read_snapshot();
+        let initial_rev = snap.revision;
+        let drafts = FormDrafts::from_config(&snap.config);
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this.update(cx, |app, cx| {
+                    let rev = app.backend.current_revision();
+                    if rev != app.last_rendered_revision {
+                        app.last_rendered_revision = rev;
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            backend,
+            active_view: ActiveView::Devices,
+            drafts,
+            focus_handle: cx.focus_handle(),
+            last_rendered_revision: initial_rev,
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drafts.focused.is_none() {
+            if event.keystroke.key.as_str() == "escape" && self.drafts.preset_modal.is_some() {
+                self.drafts.preset_modal = None;
+                cx.notify();
+            }
+            return;
+        }
+
+        let key = event.keystroke.key.as_str();
+        let cmd_or_ctrl = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+
+        let changed = if cmd_or_ctrl && key.eq_ignore_ascii_case("a") {
+            self.drafts.mark_select_all()
+        } else if cmd_or_ctrl && key.eq_ignore_ascii_case("c") {
+            if let Some(val) = self.drafts.focused_value() {
+                cx.write_to_clipboard(ClipboardItem::new_string(val.to_string()));
+            }
+            false
+        } else if cmd_or_ctrl && key.eq_ignore_ascii_case("v") {
+            if let Some(item) = cx.read_from_clipboard() {
+                if let Some(text) = item.text() {
+                    let clean = text.trim_matches(&['\r', '\n'][..]);
+                    self.drafts.insert_text(clean)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else if (cmd_or_ctrl && key == "backspace")
+            || (cmd_or_ctrl && key.eq_ignore_ascii_case("u"))
+        {
+            self.drafts.clear_focused()
+        } else if key == "backspace" {
+            self.drafts.backspace()
+        } else if key == "delete" {
+            self.drafts.delete_forward()
+        } else if key == "left" {
+            self.drafts.move_left()
+        } else if key == "right" {
+            self.drafts.move_right()
+        } else if key == "home" {
+            self.drafts.move_home()
+        } else if key == "end" {
+            self.drafts.move_end()
+        } else if key == "escape" || key == "enter" {
+            self.drafts.blur();
+            true
+        } else if let Some(ch) = &event.keystroke.key_char {
+            if !cmd_or_ctrl && !ch.chars().all(|c| c.is_control()) {
+                self.drafts.insert_text(ch)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for FluxDeskApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = self.backend.read_snapshot();
+        self.last_rendered_revision = snap.revision;
+
+        let body: AnyElement = match self.active_view {
+            ActiveView::Devices => devices::render_devices(self, &snap, cx).into_any_element(),
+            ActiveView::Transfers => transfers::render_transfers(self, &snap, cx).into_any_element(),
+            ActiveView::Network => network::render_network(self, &snap, cx).into_any_element(),
+            ActiveView::Runtime => runtime::render_runtime(self, &snap, cx).into_any_element(),
+            ActiveView::Settings => settings::render_settings(self, &snap, cx).into_any_element(),
+        };
+
+        let mut root = div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.drafts.focused.is_some() {
+                        this.drafts.blur();
+                        cx.notify();
+                    }
+                }),
+            )
+            .size_full()
+            .bg(theme::bg_app())
+            .text_color(theme::text_primary())
+            .flex()
+            .relative()
+            .child(sidebar::render_sidebar(self, &snap, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .min_h(px(44.0))
+                            .px(px(20.0))
+                            .py(px(6.0))
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .flex_shrink_0()
+                                    .child(self.active_view.title()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w_0()
+                                    .when_some(snap.last_error.clone(), |el, err| {
+                                        el.child(
+                                            div()
+                                                .max_w(px(520.0))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme::red_soft())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme::red_text())
+                                                        .child(err),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("dismiss-error-btn")
+                                                        .cursor_pointer()
+                                                        .flex_shrink_0()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.backend
+                                                                .send(BackendCommand::DismissError);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(icon(
+                                                            "icons/close.svg",
+                                                            12.0,
+                                                            theme::red_text(),
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(snap.status_message.clone(), |el, msg| {
+                                        el.child(
+                                            div()
+                                                .max_w(px(260.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.5))
+                                                .text_color(theme::text_muted())
+                                                .child(msg),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("topbar-refresh")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::border())
+                                            .hover(|s| s.bg(theme::bg_surface_hover()))
+                                            .text_size(px(12.0))
+                                            .text_color(theme::text_primary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.backend.send(BackendCommand::Refresh);
+                                                cx.notify();
+                                            }))
+                                            .child("刷新"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("main-content-scroll")
+                            .flex_1()
+                            .p(px(18.0))
+                            .overflow_y_scroll()
+                            .child(body),
+                    ),
+            );
+
+        if let Some(modal) = &self.drafts.preset_modal {
+            root = root.child(modals::render_preset_modal(self, modal, cx));
+        }
+
+        if let Some(req) = &snap.pending_pair {
+            root = root.child(modals::render_pair_modal(req, cx));
+        }
+
+        root
+    }
+}
