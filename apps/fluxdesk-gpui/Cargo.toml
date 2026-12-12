@@ -1,0 +1,16 @@
+[package]
+name = "fluxdesk-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fluxdesk-core = { path = "../../crates/fluxdesk-core" }
+fluxdesk-platform = { path = "../../crates/fluxdesk-platform" }
+fluxdesk-proto = { path = "../../crates/fluxdesk-proto" }
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon = "0.28"

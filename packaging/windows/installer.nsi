@@ -1,0 +1,74 @@
+; FluxDesk Windows NSIS Installer (Per-user, no administrator privileges required)
+!include "MUI2.nsh"
+
+!define APP_NAME "FluxDesk"
+!define APP_EXE "fluxdesk-gpui.exe"
+!define APP_CLI "fluxdesk-cli.exe"
+!ifndef APP_VERSION
+  !define APP_VERSION "0.1.0"
+!endif
+!ifndef DIST_DIR
+  !define DIST_DIR "..\..\dist\windows\FluxDesk"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "..\..\dist\windows\FluxDesk-Setup-x64.exe"
+!endif
+
+Name "${APP_NAME} ${APP_VERSION}"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\${APP_NAME}"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+
+!define MUI_ABORTWARNING
+!define MUI_ICON "..\..\assets\icons\fluxdesk.ico"
+!define MUI_UNICON "..\..\assets\icons\fluxdesk.ico"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+Section "FluxDesk Core" SecCore
+  SetOutPath "$INSTDIR"
+  File "${DIST_DIR}\${APP_EXE}"
+  File "${DIST_DIR}\${APP_CLI}"
+
+  SetOutPath "$INSTDIR\runtime\easytier"
+  File /nonfatal /r "${DIST_DIR}\runtime\easytier\*.*"
+
+  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\${APP_CLI}"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir /r "$INSTDIR\runtime"
+  RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+SectionEnd

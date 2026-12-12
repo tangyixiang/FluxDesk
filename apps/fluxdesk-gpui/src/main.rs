@@ -1,0 +1,133 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod app;
+mod assets;
+mod backend;
+mod components;
+mod state;
+mod theme;
+mod tray;
+mod views;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use gpui::*;
+use tracing::warn;
+
+use crate::app::FluxDeskApp;
+use crate::assets::FluxDeskAssets;
+use crate::backend::{BackendCommand, BackendHandle};
+use crate::tray::{TrayAction, TrayController};
+
+fn open_or_focus_main_window(backend: BackendHandle, keep_alive_in_tray: bool, cx: &mut App) {
+    if let Some(existing) = cx.windows().into_iter().next() {
+        let _ = existing.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        cx.activate(true);
+        return;
+    }
+
+    let bounds = Bounds::centered(None, size(px(1040.0), px(660.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("FluxDesk".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        ..Default::default()
+    };
+
+    if let Err(err) = cx.open_window(options, move |window, cx| {
+        if keep_alive_in_tray {
+            window.on_window_should_close(cx, |window, cx| {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window;
+                    cx.hide();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = cx;
+                    window.minimize_window();
+                }
+                false
+            });
+        }
+        let view = cx.new(|cx| FluxDeskApp::new(backend.clone(), cx));
+        let focus = view.read(cx).focus_handle.clone();
+        window.focus(&focus);
+        view
+    }) {
+        warn!("failed to open FluxDesk window: {err}");
+    }
+
+    cx.activate(true);
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let backend = BackendHandle::spawn().expect("failed to initialize FluxDesk backend engine");
+
+    let has_tray_flag = Arc::new(AtomicBool::new(false));
+    let backend_reopen = backend.clone();
+    let has_tray_reopen = Arc::clone(&has_tray_flag);
+
+    let application = Application::new().with_assets(FluxDeskAssets);
+    application.on_reopen(move |cx| {
+        open_or_focus_main_window(
+            backend_reopen.clone(),
+            has_tray_reopen.load(Ordering::Relaxed),
+            cx,
+        );
+    });
+
+    application.run(move |cx: &mut App| {
+        let tray = match TrayController::init() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!("system tray initialization skipped: {e}");
+                None
+            }
+        };
+        let has_tray = tray.is_some();
+        has_tray_flag.store(has_tray, Ordering::Relaxed);
+
+        if let Some(tray) = tray {
+            let backend_tray = backend.clone();
+            cx.spawn(async move |cx| {
+                // Keep TrayController alive for the full lifetime of the app.
+                let tray_guard = tray;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if let Some(action) = tray_guard.poll_action() {
+                        let backend_for_action = backend_tray.clone();
+                        let _ = cx.update(move |cx| match action {
+                            TrayAction::ShowWindow => {
+                                open_or_focus_main_window(backend_for_action, true, cx);
+                            }
+                            TrayAction::RefreshDevices => {
+                                backend_for_action.send(BackendCommand::Refresh);
+                            }
+                            TrayAction::Quit => cx.quit(),
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+
+        open_or_focus_main_window(backend.clone(), has_tray, cx);
+    });
+}

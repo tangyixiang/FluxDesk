@@ -1,0 +1,130 @@
+use std::collections::HashMap;
+
+use fluxdesk_proto::OsKind;
+use serde::{Deserialize, Serialize};
+
+use crate::discovery::lan::LanPeerRecord;
+use crate::runtime::EasyTierPeer;
+use crate::transport::RouteKind;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSnapshot {
+    pub device_id: String,
+    pub hostname: String,
+    pub os: Option<OsKind>,
+    pub route: RouteKind,
+    pub lan_ipv4: Option<String>,
+    pub virtual_ipv4: Option<String>,
+    pub lat_ms: Option<f64>,
+    pub loss_rate: Option<String>,
+    pub control_port: u16,
+    pub sunshine_base_port: Option<u16>,
+    pub host_enabled: bool,
+}
+
+/// Pure route-merging logic combining LAN mDNS records and EasyTier RPC peers
+/// into deduplicated device cards preferring LAN Direct -> P2P -> Relay.
+pub fn merge_discovered_devices(
+    lan_peers: Vec<LanPeerRecord>,
+    et_peers: Vec<EasyTierPeer>,
+    default_ctrl_port: u16,
+) -> Vec<DeviceSnapshot> {
+    let mut merged: HashMap<String, DeviceSnapshot> = HashMap::new();
+
+    for lp in lan_peers {
+        merged.insert(
+            lp.device_id.clone(),
+            DeviceSnapshot {
+                device_id: lp.device_id,
+                hostname: lp.hostname,
+                os: Some(lp.os),
+                route: RouteKind::LanDirect,
+                lan_ipv4: Some(lp.ipv4),
+                virtual_ipv4: None,
+                lat_ms: None,
+                loss_rate: None,
+                control_port: lp.control_port,
+                sunshine_base_port: Some(lp.sunshine_base_port),
+                host_enabled: lp.host_enabled,
+            },
+        );
+    }
+
+    for ep in et_peers {
+        if ep.cost.eq_ignore_ascii_case("local") {
+            continue;
+        }
+        let route = if ep.cost.eq_ignore_ascii_case("p2p") {
+            RouteKind::EasyTierP2p
+        } else {
+            RouteKind::EasyTierRelay
+        };
+
+        if let Some(existing) = merged.values_mut().find(|d| d.hostname == ep.hostname) {
+            existing.virtual_ipv4 = Some(ep.ipv4);
+            existing.lat_ms = ep.lat_ms;
+            existing.loss_rate = Some(ep.loss_rate);
+        } else {
+            let id = format!("et-{}", ep.id);
+            merged.insert(
+                id.clone(),
+                DeviceSnapshot {
+                    device_id: id,
+                    hostname: ep.hostname,
+                    os: None,
+                    route,
+                    lan_ipv4: None,
+                    virtual_ipv4: Some(ep.ipv4),
+                    lat_ms: ep.lat_ms,
+                    loss_rate: Some(ep.loss_rate),
+                    control_port: default_ctrl_port,
+                    sunshine_base_port: None,
+                    host_enabled: true,
+                },
+            );
+        }
+    }
+
+    let mut list: Vec<DeviceSnapshot> = merged.into_values().collect();
+    list.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_lan_and_easytier_preferring_lan_route() {
+        let lan = vec![LanPeerRecord {
+            device_id: "abc".to_string(),
+            hostname: "Win11".to_string(),
+            os: OsKind::Windows,
+            ipv4: "192.168.1.42".to_string(),
+            control_port: 39800,
+            sunshine_base_port: 48989,
+            host_enabled: true,
+        }];
+        let et = vec![EasyTierPeer {
+            cidr: "10.144.144.2/24".to_string(),
+            ipv4: "10.144.144.2".to_string(),
+            hostname: "Win11".to_string(),
+            cost: "p2p".to_string(),
+            lat_ms: Some(12.5),
+            loss_rate: "0.0%".to_string(),
+            rx_bytes: "1 kB".to_string(),
+            tx_bytes: "1 kB".to_string(),
+            tunnel_proto: "udp".to_string(),
+            nat_type: "FullCone".to_string(),
+            id: "123".to_string(),
+            version: "2.6.4".to_string(),
+        }];
+
+        let merged = merge_discovered_devices(lan, et, 39800);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].route, RouteKind::LanDirect);
+        assert_eq!(merged[0].lan_ipv4.as_deref(), Some("192.168.1.42"));
+        assert_eq!(merged[0].virtual_ipv4.as_deref(), Some("10.144.144.2"));
+        assert_eq!(merged[0].sunshine_base_port, Some(48989));
+    }
+}
