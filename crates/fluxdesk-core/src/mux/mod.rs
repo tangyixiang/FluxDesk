@@ -165,11 +165,35 @@ mod tests {
         }
     }
 
+    fn pick_available_sunshine_block(start_base: u16) -> SunshinePortSet {
+        let mut base = start_base;
+        for _ in 0..200 {
+            if let Some(ports) = SunshinePortSet::from_base(base) {
+                let tcp_ok = LogicalTcpPort::ALL
+                    .iter()
+                    .map(|ch| std::net::TcpListener::bind(("127.0.0.1", ch.port_in(ports))))
+                    .collect::<std::io::Result<Vec<_>>>();
+                let udp_ok = LogicalUdpPort::ALL
+                    .iter()
+                    .map(|ch| std::net::UdpSocket::bind(("127.0.0.1", ch.port_in(ports))))
+                    .collect::<std::io::Result<Vec<_>>>();
+                if tcp_ok.is_ok() && udp_ok.is_ok() {
+                    return ports;
+                }
+            }
+            base = base.wrapping_add(100);
+            if base < 20000 || base > 60000 {
+                base = 20089;
+            }
+        }
+        panic!("no available SunshinePortSet block found starting at {start_base}");
+    }
+
     #[tokio::test]
     async fn lightweight_single_port_mux_forwards_all_7_sunshine_channels() {
-        let host_ports = SunshinePortSet::from_base(53189).unwrap();
-        let client_ports = SunshinePortSet::from_base(53289).unwrap();
+        let host_ports = pick_available_sunshine_block(41189);
         let echoes = spawn_echo_sunshine_block(host_ports).await;
+        let client_ports = pick_available_sunshine_block(41289);
 
         let tcp_srv = TcpMuxServer::start(0, host_ports).await.unwrap();
         let udp_srv = UdpMuxServer::start(0, host_ports).await.unwrap();
@@ -194,9 +218,9 @@ mod tests {
 
     #[tokio::test]
     async fn direct_quic_single_port_mux_forwards_tcp_streams_and_udp_datagrams() {
-        let host_ports = SunshinePortSet::from_base(53389).unwrap();
-        let client_ports = SunshinePortSet::from_base(53489).unwrap();
+        let host_ports = pick_available_sunshine_block(41389);
         let echoes = spawn_echo_sunshine_block(host_ports).await;
+        let client_ports = pick_available_sunshine_block(41489);
 
         let identity = DeviceIdentity::generate();
         let quic_srv = QuicMuxServer::start(&identity, "quic-host", 0, host_ports)

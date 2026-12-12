@@ -161,8 +161,9 @@ impl Render for FluxDeskApp {
                     .flex_col()
                     .child(
                         div()
-                            .h(px(44.0))
+                            .min_h(px(44.0))
                             .px(px(20.0))
+                            .py(px(6.0))
                             .border_b_1()
                             .border_color(theme::border())
                             .flex()
@@ -186,7 +187,7 @@ impl Render for FluxDeskApp {
                                     .when_some(snap.last_error.clone(), |el, err| {
                                         el.child(
                                             div()
-                                                .max_w(px(360.0))
+                                                .max_w(px(520.0))
                                                 .px(px(8.0))
                                                 .py(px(3.0))
                                                 .rounded(px(4.0))
@@ -198,8 +199,6 @@ impl Render for FluxDeskApp {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
                                                         .text_size(px(11.5))
                                                         .text_color(theme::red_text())
                                                         .child(err),

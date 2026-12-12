@@ -9,6 +9,8 @@ use tracing::{error, info, warn};
 
 use crate::backend::types::{BackendCommand, UiSnapshot};
 
+const SUNSHINE_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+
 #[derive(Clone)]
 pub struct BackendHandle {
     pub snapshot: Arc<Mutex<UiSnapshot>>,
@@ -187,9 +189,9 @@ async fn dispatch_command(
                         if let Err(e) = eng.start_services().await {
                             set_error(&snap, format!("启动服务失败: {e}"));
                         } else if kind == RuntimeKind::Sunshine {
-                            set_status(&snap, "正在执行 Sunshine 10 秒健康检查...");
+                            set_status(&snap, "正在执行 Sunshine 启动健康检查...");
                             if let Err(e) = eng
-                                .verify_sunshine_or_rollback(Duration::from_secs(10))
+                                .verify_sunshine_or_rollback(SUNSHINE_HEALTH_CHECK_TIMEOUT)
                                 .await
                             {
                                 set_error(&snap, e.to_string());
@@ -242,7 +244,7 @@ async fn dispatch_command(
                         set_error(&snap, format!("更新后重载服务失败: {e}"));
                     } else if sunshine_updated {
                         if let Err(e) = eng
-                            .verify_sunshine_or_rollback(Duration::from_secs(10))
+                            .verify_sunshine_or_rollback(SUNSHINE_HEALTH_CHECK_TIMEOUT)
                             .await
                         {
                             set_error(&snap, e.to_string());
