@@ -175,11 +175,19 @@ async fn dispatch_command(
         }
         BackendCommand::SaveConfig(new_cfg) => {
             let mut eng = engine.write().await;
+            let needs_service_reload = {
+                let prev = eng.config.read().unwrap();
+                prev.device_name != new_cfg.device_name
+                    || prev.easytier != new_cfg.easytier
+                    || prev.host != new_cfg.host
+                    || prev.overrides != new_cfg.overrides
+            };
             match eng.save_config(new_cfg) {
-                Ok(()) => match eng.start_services().await {
+                Ok(()) if needs_service_reload => match eng.start_services().await {
                     Ok(()) => set_status(snapshot, "配置已保存并生效"),
                     Err(e) => set_error(snapshot, format!("服务重载失败: {e}")),
                 },
+                Ok(()) => set_status(snapshot, "配置已保存"),
                 Err(e) => set_error(snapshot, format!("保存配置失败: {e}")),
             }
             drop(eng);
