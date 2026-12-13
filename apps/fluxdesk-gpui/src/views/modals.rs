@@ -44,7 +44,7 @@ pub fn render_pair_modal(
                         .text_size(px(12.5))
                         .text_color(theme::text_secondary())
                         .child(format!(
-                            "设备 {} 请求与本机配对，允许后将自动向本机 Sunshine 提交 PIN。",
+                            "设备 {} 请求与本机建立信任配对，请核对设备标识并确认是否允许。",
                             req.controller_name
                         )),
                 )
@@ -118,7 +118,7 @@ pub fn render_preset_modal(
 ) -> impl IntoElement {
     let yuv444 = modal.yuv444;
     let hdr = modal.hdr;
-    let abs_mouse = modal.absolute_mouse;
+    let game_mode = modal.game_mode;
     let clip_sync = modal.clipboard_sync;
 
     div()
@@ -242,12 +242,12 @@ pub fn render_preset_modal(
                             cx,
                         ))
                         .child(modal_toggle_row(
-                            "绝对坐标鼠标 (办公推荐)",
-                            "preset-absmouse",
-                            abs_mouse,
+                            "游戏键鼠直通 (HID 1:1)",
+                            "preset-gamemode",
+                            game_mode,
                             |this, _, _, cx| {
                                 if let Some(m) = &mut this.drafts.preset_modal {
-                                    m.absolute_mouse = !m.absolute_mouse;
+                                    m.game_mode = !m.game_mode;
                                 }
                                 cx.notify();
                             },
@@ -348,7 +348,6 @@ pub fn render_preset_modal(
                                         this.backend.send(BackendCommand::SaveConfig(cfg));
                                         this.backend.send(BackendCommand::ConnectDevice {
                                             device: m.device,
-                                            app: "Desktop".to_string(),
                                             preset: Some(preset),
                                         });
                                         this.drafts.blur();

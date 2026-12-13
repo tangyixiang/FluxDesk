@@ -9,7 +9,6 @@ pub struct FluxDeskPaths {
     pub data_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub logs_dir: PathBuf,
-    pub sunshine_config_dir: PathBuf,
     pub transfers_dir: PathBuf,
 }
 
@@ -21,7 +20,6 @@ impl FluxDeskPaths {
         let data_dir = proj.data_local_dir().to_path_buf();
         let runtime_dir = data_dir.join("runtime");
         let logs_dir = data_dir.join("logs");
-        let sunshine_config_dir = runtime_dir.join("config").join("sunshine");
         let transfers_dir = data_dir.join("transfers");
 
         Ok(Self {
@@ -29,7 +27,6 @@ impl FluxDeskPaths {
             data_dir,
             runtime_dir,
             logs_dir,
-            sunshine_config_dir,
             transfers_dir,
         })
     }
@@ -40,7 +37,6 @@ impl FluxDeskPaths {
         let data_dir = root.join("data");
         let runtime_dir = data_dir.join("runtime");
         let logs_dir = data_dir.join("logs");
-        let sunshine_config_dir = runtime_dir.join("config").join("sunshine");
         let transfers_dir = data_dir.join("transfers");
 
         Self {
@@ -48,7 +44,6 @@ impl FluxDeskPaths {
             data_dir,
             runtime_dir,
             logs_dir,
-            sunshine_config_dir,
             transfers_dir,
         }
     }
@@ -59,7 +54,6 @@ impl FluxDeskPaths {
             &self.data_dir,
             &self.runtime_dir,
             &self.logs_dir,
-            &self.sunshine_config_dir,
             &self.transfers_dir,
         ] {
             std::fs::create_dir_all(dir)
@@ -72,19 +66,7 @@ impl FluxDeskPaths {
         self.config_dir.join("config.toml")
     }
 
-    pub fn runtime_manifest_file(&self) -> PathBuf {
-        self.runtime_dir.join("manifest.json")
-    }
-
     pub fn easytier_dir(&self) -> PathBuf {
         self.runtime_dir.join("easytier")
-    }
-
-    pub fn sunshine_dir(&self) -> PathBuf {
-        self.runtime_dir.join("sunshine")
-    }
-
-    pub fn moonlight_dir(&self) -> PathBuf {
-        self.runtime_dir.join("moonlight")
     }
 }

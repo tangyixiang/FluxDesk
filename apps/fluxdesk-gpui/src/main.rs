@@ -5,6 +5,7 @@ mod assets;
 mod backend;
 mod components;
 mod state;
+mod stream;
 mod theme;
 mod tray;
 mod views;

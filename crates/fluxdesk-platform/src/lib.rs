@@ -1,14 +1,27 @@
+pub mod desktop;
 pub mod display;
 pub mod network;
 pub mod paths;
 pub mod permissions;
+pub mod power;
+pub mod privacy;
 pub mod process;
 pub mod secrets;
 
+pub use desktop::{
+    SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
+    is_running_as_system, is_secure_desktop_active, send_pipe_json_request, send_sas_native,
+};
 pub use display::{DisplayManager, DisplaySessionGuard, VirtualDisplayHandle};
 pub use network::local_ipv4_addresses;
 pub use paths::FluxDeskPaths;
 pub use permissions::{PermissionCheck, PermissionState, check_permissions, open_permission_pane};
+pub use power::HostPowerGuard;
+pub use privacy::{
+    PRIVACY_HEARTBEAT_TIMEOUT, PrivacyScreenGuard, PrivacyScreenTier,
+    mount_windows_virtual_display, probe_windows_iddcx_driver, recover_displays_if_sentinel_present,
+    restore_physical_display_topology, unmount_windows_virtual_display,
+};
 pub use process::{ManagedChild, configure_background_command};
 pub use secrets::SecretStore;
 

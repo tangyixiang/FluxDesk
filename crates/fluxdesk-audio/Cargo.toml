@@ -1,0 +1,26 @@
+[package]
+name = "fluxdesk-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+audiopus = "0.2"
+cpal = "0.17"
+fluxdesk-platform = { path = "../fluxdesk-platform" }
+fluxdesk-proto = { path = "../fluxdesk-proto" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+] }
+windows-core = "0.61"

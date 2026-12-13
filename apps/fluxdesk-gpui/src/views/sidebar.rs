@@ -13,8 +13,7 @@ pub fn render_sidebar(
 ) -> impl IntoElement {
     let device_count = snap.devices.len();
     let host_enabled = snap.config.host.enabled;
-    let host_port = snap.capabilities.sunshine_base_port;
-    let sunshine_ok = snap.capabilities.sunshine_running;
+    let host_port = snap.capabilities.quic_port;
 
     div()
         .w(px(216.0))
@@ -183,10 +182,8 @@ pub fn render_sidebar(
                                         .w(px(7.0))
                                         .h(px(7.0))
                                         .rounded(px(99.0))
-                                        .bg(if sunshine_ok {
+                                        .bg(if host_enabled {
                                             theme::green()
-                                        } else if host_enabled {
-                                            theme::amber()
                                         } else {
                                             theme::text_muted()
                                         }),

@@ -309,10 +309,7 @@ fn render_device_card(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(theme::text_muted())
-                                        .child(match device.sunshine_base_port {
-                                            Some(p) => format!("{os_label} · :{p}"),
-                                            None => format!("{os_label} · 动态端口"),
-                                        }),
+                                        .child(format!("{os_label} · QUIC :{}", device.quic_port)),
                                 ),
                         ),
                 )
@@ -371,7 +368,6 @@ fn render_device_card(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.backend.send(BackendCommand::ConnectDevice {
                                 device: dev_connect.clone(),
-                                app: "Desktop".to_string(),
                                 preset: None,
                             });
                             cx.notify();

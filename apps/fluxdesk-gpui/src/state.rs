@@ -29,10 +29,9 @@ pub enum EditField {
     NetworkName,
     NetworkSecret,
     Peers,
-    MirrorProxy,
     DeviceName,
     ControlPort,
-    MuxPort,
+    QuicPort,
     Fps,
     Bitrate,
     PacketSize,
@@ -55,7 +54,7 @@ pub struct StreamPresetModalState {
     pub video_codec: String,
     pub hdr: bool,
     pub yuv444: bool,
-    pub absolute_mouse: bool,
+    pub game_mode: bool,
     pub clipboard_sync: bool,
 }
 
@@ -71,7 +70,7 @@ impl StreamPresetModalState {
             video_codec: preset.video_codec.clone(),
             hdr: preset.hdr,
             yuv444: preset.yuv444,
-            absolute_mouse: preset.absolute_mouse,
+            game_mode: preset.game_mode,
             clipboard_sync: preset.clipboard_sync,
         }
     }
@@ -102,7 +101,7 @@ impl StreamPresetModalState {
         out.video_codec = self.video_codec.clone();
         out.hdr = self.hdr;
         out.yuv444 = self.yuv444;
-        out.absolute_mouse = self.absolute_mouse;
+        out.game_mode = self.game_mode;
         out.clipboard_sync = self.clipboard_sync;
         out
     }
@@ -119,10 +118,9 @@ pub struct FormDrafts {
     pub network_name: String,
     pub network_secret: String,
     pub peers: String,
-    pub mirror_proxy: String,
     pub device_name: String,
     pub control_port: String,
-    pub mux_port: String,
+    pub quic_port: String,
     pub transport_mode: TransportMode,
     pub video_codec: String,
     pub fps: String,
@@ -144,10 +142,9 @@ impl FormDrafts {
             network_name: cfg.easytier.network_name.clone(),
             network_secret: cfg.easytier.network_secret.clone(),
             peers: cfg.easytier.effective_peers().join(", "),
-            mirror_proxy: cfg.updates.mirror_proxy_prefix.clone().unwrap_or_default(),
             device_name: cfg.device_name.clone().unwrap_or_default(),
             control_port: cfg.host.control_port.to_string(),
-            mux_port: cfg.host.mux_port.to_string(),
+            quic_port: cfg.host.quic_port.to_string(),
             transport_mode: cfg.host.transport_mode,
             video_codec: cfg.stream_defaults.video_codec.clone(),
             fps: cfg.stream_defaults.fps.to_string(),
@@ -204,15 +201,6 @@ impl FormDrafts {
         }
     }
 
-    pub fn apply_mirror_to_config(&self, cfg: &mut AppConfig) {
-        let trimmed = self.mirror_proxy.trim().to_string();
-        cfg.updates.mirror_proxy_prefix = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
-    }
-
     pub fn apply_host_to_config(&self, cfg: &mut AppConfig) -> Result<(), String> {
         let ctrl_port = self
             .control_port
@@ -221,15 +209,15 @@ impl FormDrafts {
             .ok()
             .filter(|p| *p >= 1024)
             .ok_or_else(|| "控制端口须为 1024-65535 之间的整数".to_string())?;
-        let mux_port = self
-            .mux_port
+        let quic_port = self
+            .quic_port
             .trim()
             .parse::<u16>()
             .ok()
-            .filter(|p| *p >= 1024 && *p < 65535)
-            .ok_or_else(|| "复用端口须为 1024-65534 之间的整数".to_string())?;
-        if ctrl_port == mux_port || ctrl_port == mux_port + 1 {
-            return Err("控制端口不能与复用端口或其 QUIC 端口 (mux+1) 冲突".to_string());
+            .filter(|p| *p >= 1024)
+            .ok_or_else(|| "QUIC 端口须为 1024-65535 之间的整数".to_string())?;
+        if ctrl_port == quic_port {
+            return Err("控制端口与 QUIC 端口不能相同".to_string());
         }
 
         let trimmed_name = self.device_name.trim().to_string();
@@ -239,7 +227,7 @@ impl FormDrafts {
             Some(trimmed_name)
         };
         cfg.host.control_port = ctrl_port;
-        cfg.host.mux_port = mux_port;
+        cfg.host.quic_port = quic_port;
         cfg.host.transport_mode = self.transport_mode;
         Ok(())
     }
@@ -263,10 +251,9 @@ impl FormDrafts {
             EditField::NetworkName => Some(&self.network_name),
             EditField::NetworkSecret => Some(&self.network_secret),
             EditField::Peers => Some(&self.peers),
-            EditField::MirrorProxy => Some(&self.mirror_proxy),
             EditField::DeviceName => Some(&self.device_name),
             EditField::ControlPort => Some(&self.control_port),
-            EditField::MuxPort => Some(&self.mux_port),
+            EditField::QuicPort => Some(&self.quic_port),
             EditField::Fps => Some(&self.fps),
             EditField::Bitrate => Some(&self.bitrate),
             EditField::PacketSize => Some(&self.packet_size),
@@ -291,10 +278,9 @@ impl FormDrafts {
             EditField::NetworkName => Some(&mut self.network_name),
             EditField::NetworkSecret => Some(&mut self.network_secret),
             EditField::Peers => Some(&mut self.peers),
-            EditField::MirrorProxy => Some(&mut self.mirror_proxy),
             EditField::DeviceName => Some(&mut self.device_name),
             EditField::ControlPort => Some(&mut self.control_port),
-            EditField::MuxPort => Some(&mut self.mux_port),
+            EditField::QuicPort => Some(&mut self.quic_port),
             EditField::Fps => Some(&mut self.fps),
             EditField::Bitrate => Some(&mut self.bitrate),
             EditField::PacketSize => Some(&mut self.packet_size),

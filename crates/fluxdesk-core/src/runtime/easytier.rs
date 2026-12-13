@@ -92,6 +92,8 @@ impl EasyTierSupervisor {
             "--network-secret",
             cfg.network_secret.trim(),
             "--no-tun",
+            "--latency-first",
+            "--multi-thread",
             "--hostname",
             hostname,
             "-r",
@@ -268,7 +270,6 @@ impl PortForwardBackend for EasyTierSupervisor {
 }
 
 pub fn locate_easytier_binaries(
-    active_dir: Option<&Path>,
     managed_root: &Path,
     override_core: Option<&Path>,
     override_cli: Option<&Path>,
@@ -287,16 +288,14 @@ pub fn locate_easytier_binaries(
     let core = override_core
         .filter(|p| p.exists())
         .map(Path::to_path_buf)
-        .or_else(|| active_dir.and_then(|d| find_binary_recursive(d, core_name)))
-        .or_else(|| find_binary_recursive(managed_root, core_name))
-        .or_else(|| find_near_executable("easytier", core_name));
+        .or_else(|| find_near_executable("easytier", core_name))
+        .or_else(|| find_binary_recursive(managed_root, core_name));
 
     let cli = override_cli
         .filter(|p| p.exists())
         .map(Path::to_path_buf)
-        .or_else(|| active_dir.and_then(|d| find_binary_recursive(d, cli_name)))
-        .or_else(|| find_binary_recursive(managed_root, cli_name))
-        .or_else(|| find_near_executable("easytier", cli_name));
+        .or_else(|| find_near_executable("easytier", cli_name))
+        .or_else(|| find_binary_recursive(managed_root, cli_name));
 
     match (core, cli) {
         (Some(c), Some(l)) => Some((c, l)),

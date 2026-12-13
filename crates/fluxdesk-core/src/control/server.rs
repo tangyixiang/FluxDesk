@@ -6,8 +6,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use fluxdesk_platform::DisplaySessionGuard;
 use fluxdesk_proto::{
-    ControlMessage, DeviceIdentity, NodeCapabilities, SunshinePortSet, messages::PROTOCOL_VERSION,
-    pick_non_conflicting_slot, read_frame, verify_auth_proof, write_frame,
+    ChromaSubsampling, ControlMessage, DeviceIdentity, MediaCapabilityAnswer, NodeCapabilities,
+    StreamRequestSpec, VideoCodec, VideoCodecCap, messages::PROTOCOL_VERSION, read_frame,
+    verify_auth_proof, write_frame,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -22,25 +23,22 @@ pub type PairApprovalHandler = Arc<
     dyn Fn(String, String, String) -> oneshot::Receiver<(bool, Option<String>)> + Send + Sync,
 >;
 
-pub type PinSubmitHandler =
-    Arc<dyn Fn(String, String) -> oneshot::Receiver<Result<()>> + Send + Sync>;
-
 pub type CapabilitiesProvider = Arc<dyn Fn() -> NodeCapabilities + Send + Sync>;
 
 pub type TransferEventHandler = Arc<dyn Fn(TransferRecord) + Send + Sync>;
+
+pub type StreamPreparedHandler =
+    Arc<dyn Fn(String, MediaCapabilityAnswer) + Send + Sync>;
 
 pub struct ControlServerHooks {
     pub network_name: String,
     pub network_secret: String,
     pub transfers_dir: PathBuf,
-    pub origin_base_port: u16,
-    pub port_stride: u16,
-    pub max_slots: u16,
     pub auto_virtual_display: bool,
     pub capabilities: CapabilitiesProvider,
     pub on_pair_approval: PairApprovalHandler,
-    pub on_submit_pin: PinSubmitHandler,
     pub on_transfer_event: TransferEventHandler,
+    pub on_stream_prepared: StreamPreparedHandler,
 }
 
 pub struct ControlServer {
@@ -63,7 +61,7 @@ impl ControlServer {
         let listen_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-        info!("FluxDesk Control Protocol v1 listening on {listen_addr}");
+        info!("FluxDesk Control Protocol v{PROTOCOL_VERSION} listening on {listen_addr}");
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -129,6 +127,7 @@ async fn handle_connection(
         bail!("expected Hello as first control frame");
     };
 
+    let peer_device_id = capabilities.device_id.clone();
     let peer_hostname = capabilities.hostname.clone();
     let authed = protocol_version == PROTOCOL_VERSION
         && (hooks.network_secret.is_empty()
@@ -169,55 +168,16 @@ async fn handle_connection(
             ControlMessage::Ping { nonce, sent_at_ms } => {
                 write_frame(&mut tls, &ControlMessage::Pong { nonce, sent_at_ms }).await?;
             }
-            ControlMessage::SlotSync {
-                port_slot,
-                sunshine_base_port,
-            } => {
-                let caps = (hooks.capabilities)();
-                if port_slot == caps.port_slot || sunshine_base_port == caps.sunshine_base_port {
-                    let suggested = pick_non_conflicting_slot(
-                        port_slot.wrapping_add(1),
-                        &[caps.port_slot],
-                        hooks.max_slots,
-                    )
-                    .unwrap_or_else(|| port_slot.wrapping_add(1) % hooks.max_slots.max(1));
-                    let suggested_base_port = SunshinePortSet::from_slot(
-                        hooks.origin_base_port,
-                        hooks.port_stride,
-                        suggested,
-                    )
-                    .map(|p| p.base_port)
-                    .unwrap_or(hooks.origin_base_port);
-
-                    write_frame(
-                        &mut tls,
-                        &ControlMessage::SlotConflict {
-                            suggested_slot: suggested,
-                            suggested_base_port,
-                        },
-                    )
-                    .await?;
-                } else {
-                    write_frame(
-                        &mut tls,
-                        &ControlMessage::SlotSync {
-                            port_slot: caps.port_slot,
-                            sunshine_base_port: caps.sunshine_base_port,
-                        },
-                    )
-                    .await?;
-                }
-            }
             ControlMessage::PairRequest {
                 request_id,
                 controller_name,
-                pin,
+                verification_code,
                 ..
             } => {
                 let decision_rx = (hooks.on_pair_approval)(
                     request_id.clone(),
-                    controller_name.clone(),
-                    pin.clone(),
+                    controller_name,
+                    verification_code,
                 );
                 let (approved, reason) = decision_rx
                     .await
@@ -226,40 +186,21 @@ async fn handle_connection(
                 write_frame(
                     &mut tls,
                     &ControlMessage::PairDecision {
-                        request_id: request_id.clone(),
+                        request_id,
                         approved,
                         reason,
                     },
                 )
                 .await?;
-
-                if approved {
-                    let submit_res = (hooks.on_submit_pin)(pin, controller_name)
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("PIN submission canceled")));
-                    let (success, message) = match submit_res {
-                        Ok(()) => (true, None),
-                        Err(e) => (false, Some(e.to_string())),
-                    };
-                    write_frame(
-                        &mut tls,
-                        &ControlMessage::PairResult {
-                            request_id,
-                            success,
-                            message,
-                        },
-                    )
-                    .await?;
-                }
             }
             ControlMessage::PrepareStream { session_id, spec } => {
                 let caps = (hooks.capabilities)();
-                if !caps.host_enabled || !caps.sunshine_running {
+                if !caps.host_enabled {
                     write_frame(
                         &mut tls,
                         &ControlMessage::StreamFailed {
                             session_id,
-                            reason: "remote host Sunshine service is not running".to_string(),
+                            reason: "remote host mode is disabled".to_string(),
                         },
                     )
                     .await?;
@@ -282,12 +223,14 @@ async fn handle_connection(
                             None
                         }
                     };
+                    let negotiated = negotiate_media(&caps, &spec);
+                    (hooks.on_stream_prepared)(peer_device_id.clone(), negotiated.clone());
                     write_frame(
                         &mut tls,
                         &ControlMessage::StreamReady {
                             session_id,
-                            sunshine_base_port: caps.sunshine_base_port,
-                            target_app: spec.target_app,
+                            quic_port: caps.quic_port,
+                            negotiated,
                             virtual_display_id,
                         },
                     )
@@ -376,4 +319,58 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+fn negotiate_media(caps: &NodeCapabilities, spec: &StreamRequestSpec) -> MediaCapabilityAnswer {
+    let primary = caps.displays.iter().find(|d| d.is_primary).or_else(|| caps.displays.first());
+    let width = spec
+        .width
+        .unwrap_or_else(|| primary.map(|d| d.width).unwrap_or(1920))
+        .min(caps.media.max_width);
+    let height = spec
+        .height
+        .unwrap_or_else(|| primary.map(|d| d.height).unwrap_or(1080))
+        .min(caps.media.max_height);
+    let fps = spec
+        .fps
+        .unwrap_or(60)
+        .min(u32::from(caps.media.max_fps)) as u16;
+
+    let want_chroma = if spec.yuv444 {
+        ChromaSubsampling::Yuv444
+    } else {
+        ChromaSubsampling::Yuv420
+    };
+    let selected_codec = caps
+        .media
+        .supported_codecs
+        .iter()
+        .find(|c| {
+            spec.preferred_codec.map(|p| c.codec == p).unwrap_or(true) && c.chroma == want_chroma
+        })
+        .or_else(|| {
+            caps.media
+                .supported_codecs
+                .iter()
+                .find(|c| spec.preferred_codec.map(|p| c.codec == p).unwrap_or(true))
+        })
+        .or_else(|| caps.media.supported_codecs.first())
+        .cloned()
+        .unwrap_or(VideoCodecCap {
+            codec: VideoCodec::H264,
+            bit_depth: 8,
+            chroma: ChromaSubsampling::Yuv420,
+            hardware: true,
+        });
+
+    MediaCapabilityAnswer {
+        selected_codec,
+        width,
+        height,
+        fps,
+        bitrate_kbps: spec.bitrate_kbps,
+        hdr: spec.hdr && caps.media.hdr_supported,
+        audio_opus_frame_ms: caps.media.audio_opus_frame_ms,
+        mtu: caps.media.initial_mtu_hint,
+    }
 }

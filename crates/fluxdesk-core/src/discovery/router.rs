@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use fluxdesk_proto::OsKind;
+use fluxdesk_proto::{DEFAULT_QUIC_PORT, OsKind};
 use serde::{Deserialize, Serialize};
 
 use crate::discovery::lan::LanPeerRecord;
@@ -18,7 +18,7 @@ pub struct DeviceSnapshot {
     pub lat_ms: Option<f64>,
     pub loss_rate: Option<String>,
     pub control_port: u16,
-    pub sunshine_base_port: Option<u16>,
+    pub quic_port: u16,
     pub host_enabled: bool,
 }
 
@@ -44,7 +44,7 @@ pub fn merge_discovered_devices(
                 lat_ms: None,
                 loss_rate: None,
                 control_port: lp.control_port,
-                sunshine_base_port: Some(lp.sunshine_base_port),
+                quic_port: lp.quic_port,
                 host_enabled: lp.host_enabled,
             },
         );
@@ -78,7 +78,7 @@ pub fn merge_discovered_devices(
                     lat_ms: ep.lat_ms,
                     loss_rate: Some(ep.loss_rate),
                     control_port: default_ctrl_port,
-                    sunshine_base_port: None,
+                    quic_port: DEFAULT_QUIC_PORT,
                     host_enabled: true,
                 },
             );
@@ -102,7 +102,7 @@ mod tests {
             os: OsKind::Windows,
             ipv4: "192.168.1.42".to_string(),
             control_port: 39800,
-            sunshine_base_port: 48989,
+            quic_port: 17900,
             host_enabled: true,
         }];
         let et = vec![EasyTierPeer {
@@ -125,6 +125,6 @@ mod tests {
         assert_eq!(merged[0].route, RouteKind::LanDirect);
         assert_eq!(merged[0].lan_ipv4.as_deref(), Some("192.168.1.42"));
         assert_eq!(merged[0].virtual_ipv4.as_deref(), Some("10.144.144.2"));
-        assert_eq!(merged[0].sunshine_base_port, Some(48989));
+        assert_eq!(merged[0].quic_port, 17900);
     }
 }

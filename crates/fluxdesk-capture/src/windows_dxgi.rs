@@ -1,0 +1,685 @@
+use std::mem::size_of;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use tracing::{debug, info, warn};
+use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+};
+use windows::core::Interface;
+
+use crate::{
+    CaptureConfig, CapturePixelFormat, CaptureRotation, CaptureTick, CapturedFrame,
+    CapturedPointerShape, D3D11CapturedFrame, ScreenCapturer,
+};
+
+const DESKTOP_GENERIC_READ_WRITE: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0040 | 0x0080 | 0x0100;
+
+/// GPU zero-copy DXGI Desktop Duplication capturer (`IDXGIOutput5::DuplicateOutput1`).
+/// Creates its D3D11 device on the exact `IDXGIAdapter1` owning the target monitor
+/// to avoid hybrid-GPU cross-adapter duplication failures.
+pub struct DxgiDesktopCapturer {
+    config: CaptureConfig,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: Option<IDXGIOutputDuplication>,
+    staging_gpu_tex: Option<ID3D11Texture2D>,
+    width: u32,
+    height: u32,
+    format: CapturePixelFormat,
+    rotation: CaptureRotation,
+    started_at: Instant,
+    pointer_buf: Vec<u8>,
+    meta_buf: Vec<u8>,
+    last_pointer_hash: u64,
+    last_pointer_visible: Option<bool>,
+    last_pointer_shape: Option<CapturedPointerShape>,
+    center_reset_streak: u8,
+    backoff_ms: u64,
+}
+
+unsafe impl Send for DxgiDesktopCapturer {}
+
+impl DxgiDesktopCapturer {
+    pub fn new(config: CaptureConfig) -> Result<Self> {
+        let init = open_duplication(config.display_id.as_deref())?;
+        Ok(Self {
+            config,
+            device: init.device,
+            context: init.context,
+            duplication: Some(init.duplication),
+            staging_gpu_tex: Some(init.staging_gpu_tex),
+            width: init.width,
+            height: init.height,
+            format: init.format,
+            rotation: init.rotation,
+            started_at: Instant::now(),
+            pointer_buf: Vec::new(),
+            meta_buf: Vec::new(),
+            last_pointer_hash: 0,
+            last_pointer_visible: None,
+            last_pointer_shape: None,
+            center_reset_streak: 0,
+            backoff_ms: 50,
+        })
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
+    }
+
+    fn init_duplication(&mut self) -> Result<()> {
+        self.duplication = None;
+        self.staging_gpu_tex = None;
+        let init = open_duplication(self.config.display_id.as_deref())?;
+        self.device = init.device;
+        self.context = init.context;
+        self.duplication = Some(init.duplication);
+        self.staging_gpu_tex = Some(init.staging_gpu_tex);
+        self.width = init.width;
+        self.height = init.height;
+        self.format = init.format;
+        self.rotation = init.rotation;
+        self.backoff_ms = 50;
+        Ok(())
+    }
+
+    fn recover_from_access_lost(&mut self) {
+        self.duplication = None;
+        self.staging_gpu_tex = None;
+        warn!(
+            "DXGI_ERROR_ACCESS_LOST; switching input desktop and rebuilding in {} ms",
+            self.backoff_ms
+        );
+        std::thread::sleep(std::time::Duration::from_millis(self.backoff_ms));
+        self.backoff_ms = (self.backoff_ms * 2).min(200);
+        if let Err(err) = self.init_duplication() {
+            debug!("DXGI recovery deferred (desktop still transitioning): {err:#}");
+        }
+    }
+}
+
+impl ScreenCapturer for DxgiDesktopCapturer {
+    fn backend_name(&self) -> &'static str {
+        "dxgi-duplicate-output1"
+    }
+
+    fn acquire_next(&mut self, timeout_ms: u32) -> Result<CaptureTick> {
+        if self.duplication.is_none() {
+            self.recover_from_access_lost();
+            if self.duplication.is_none() {
+                return Ok(CaptureTick::default());
+            }
+        }
+
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        let mut access_lost = false;
+        let mut tick = CaptureTick::default();
+
+        {
+            let dupl = self.duplication.as_ref().unwrap();
+            let hr = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
+            if let Err(err) = hr {
+                if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    return Ok(CaptureTick::default());
+                }
+                if err.code() == DXGI_ERROR_ACCESS_LOST {
+                    access_lost = true;
+                } else {
+                    return Err(anyhow::anyhow!("AcquireNextFrame failed: {err}"));
+                }
+            } else {
+                if self.config.capture_cursor_separately && frame_info.LastMouseUpdateTime != 0 {
+                    let px = frame_info.PointerPosition.Position.x;
+                    let py = frame_info.PointerPosition.Position.y;
+                    let visible = frame_info.PointerPosition.Visible.as_bool();
+                    tick.pointer_position = Some((px, py, visible));
+
+                    // Detect FPS/3D cursor confinement (hidden or repeatedly snapped to center).
+                    let cx = (self.width / 2) as i32;
+                    let cy = (self.height / 2) as i32;
+                    if !visible {
+                        self.center_reset_streak = self.center_reset_streak.saturating_add(1).min(4);
+                    } else if (px - cx).abs() <= 4 && (py - cy).abs() <= 4 {
+                        self.center_reset_streak = self.center_reset_streak.saturating_add(1).min(4);
+                    } else {
+                        self.center_reset_streak = 0;
+                    }
+                    let prev_vis = self.last_pointer_visible.replace(visible);
+                    if prev_vis != Some(visible) {
+                        tick.pointer_locked_hint = Some(!visible);
+                    } else if self.center_reset_streak >= 3 && !visible {
+                        tick.pointer_locked_hint = Some(true);
+                    }
+
+                    if frame_info.PointerShapeBufferSize > 0 {
+                        if let Some(shape) = extract_pointer_shape(
+                            dupl,
+                            frame_info.PointerShapeBufferSize,
+                            visible,
+                            &mut self.pointer_buf,
+                            &mut self.last_pointer_hash,
+                        ) {
+                            self.last_pointer_shape = Some(shape.clone());
+                            tick.pointer_shape = Some(shape);
+                        }
+                    } else if prev_vis != Some(visible) {
+                        // Emit visibility-only cursor update even when bitmap did not change.
+                        if let Some(mut cached) = self.last_pointer_shape.clone() {
+                            cached.visible = visible;
+                            tick.pointer_shape = Some(cached);
+                        } else {
+                            tick.pointer_shape = Some(CapturedPointerShape {
+                                shape_hash: 0,
+                                width: 0,
+                                height: 0,
+                                hotspot_x: 0,
+                                hotspot_y: 0,
+                                visible,
+                                rgba32: Vec::new(),
+                            });
+                        }
+                    }
+                }
+
+                // Per DXGI spec, LastPresentTime == 0 indicates no desktop image update occurred.
+                let has_image_update = frame_info.LastPresentTime != 0;
+                if has_image_update {
+                    let dirty_count = query_dirty_and_move_rect_count(
+                        dupl,
+                        frame_info.TotalMetadataBufferSize,
+                        &mut self.meta_buf,
+                    );
+                    if let (Some(res), Some(dst_tex)) = (resource, self.staging_gpu_tex.as_ref()) {
+                        if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
+                            unsafe {
+                                self.context.CopyResource(dst_tex, &src_tex);
+                            }
+                            let pts_us = self.started_at.elapsed().as_micros() as u64;
+                            tick.frame = Some(CapturedFrame::D3D11(D3D11CapturedFrame {
+                                device: self.device.clone(),
+                                context: self.context.clone(),
+                                texture: dst_tex.clone(),
+                                width: self.width,
+                                height: self.height,
+                                format: self.format,
+                                rotation: self.rotation,
+                                pts_us,
+                                dirty_rect_count: dirty_count,
+                            }));
+                        }
+                    }
+                }
+
+                if let Err(err) = unsafe { dupl.ReleaseFrame() } {
+                    if err.code() == DXGI_ERROR_ACCESS_LOST {
+                        access_lost = true;
+                    } else {
+                        debug!("ReleaseFrame warning: {err}");
+                    }
+                }
+            }
+        }
+
+        if access_lost {
+            // `dupl` borrow ended above; self.duplication is dropped cleanly before re-duplicating.
+            self.recover_from_access_lost();
+            return Ok(CaptureTick::default());
+        }
+
+        Ok(tick)
+    }
+
+    fn reconfigure(&mut self, config: CaptureConfig) -> Result<()> {
+        let display_changed = self.config.display_id != config.display_id;
+        self.config = config;
+        if display_changed {
+            self.init_duplication()?;
+        }
+        Ok(())
+    }
+}
+
+struct DuplicationInit {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    staging_gpu_tex: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: CapturePixelFormat,
+    rotation: CaptureRotation,
+}
+
+fn open_duplication(display_id: Option<&str>) -> Result<DuplicationInit> {
+    bind_thread_to_active_input_desktop();
+
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
+
+    let (adapter, output) = find_target_output(&factory, display_id)?;
+    let (device, context) = create_d3d11_device_on_adapter(&adapter)?;
+
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+
+    let duplication = create_output_duplication(&output, &device)?;
+    let desc = unsafe { duplication.GetDesc() };
+    let width = desc.ModeDesc.Width;
+    let height = desc.ModeDesc.Height;
+    let dxgi_fmt = desc.ModeDesc.Format;
+    let format = match dxgi_fmt {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => CapturePixelFormat::Rgba16Float,
+        _ => CapturePixelFormat::Bgra8Unorm,
+    };
+    let rotation = match desc.Rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => CaptureRotation::Rotate90,
+        DXGI_MODE_ROTATION_ROTATE180 => CaptureRotation::Rotate180,
+        DXGI_MODE_ROTATION_ROTATE270 => CaptureRotation::Rotate270,
+        _ => CaptureRotation::Identity,
+    };
+
+    let staging_gpu_tex = create_gpu_copy_texture(&device, width, height, dxgi_fmt)?;
+    info!(
+        "DXGI Desktop Duplication initialized: {}x{} fmt={:?} rot={:?}",
+        width, height, format, rotation
+    );
+
+    Ok(DuplicationInit {
+        device,
+        context,
+        duplication,
+        staging_gpu_tex,
+        width,
+        height,
+        format,
+        rotation,
+    })
+}
+
+fn bind_thread_to_active_input_desktop() {
+    unsafe {
+        if let Ok(hdesk) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_GENERIC_READ_WRITE),
+        ) {
+            if !hdesk.is_invalid() {
+                let _ = SetThreadDesktop(hdesk);
+                let _ = CloseDesktop(hdesk);
+            }
+        }
+    }
+}
+
+fn query_dirty_and_move_rect_count(
+    dupl: &IDXGIOutputDuplication,
+    meta_bytes: u32,
+    scratch: &mut Vec<u8>,
+) -> usize {
+    if meta_bytes == 0 {
+        return 0;
+    }
+    scratch.resize(meta_bytes as usize, 0);
+    let mut total_rects = 0usize;
+
+    let mut move_bytes = 0u32;
+    if unsafe {
+        dupl.GetFrameMoveRects(
+            meta_bytes,
+            scratch.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
+            &mut move_bytes,
+        )
+    }
+    .is_ok()
+    {
+        total_rects += (move_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+    }
+
+    let mut dirty_bytes = 0u32;
+    if unsafe {
+        dupl.GetFrameDirtyRects(
+            meta_bytes,
+            scratch.as_mut_ptr() as *mut RECT,
+            &mut dirty_bytes,
+        )
+    }
+    .is_ok()
+    {
+        total_rects += (dirty_bytes as usize) / size_of::<RECT>();
+    }
+
+    total_rects
+}
+
+fn find_target_output(
+    factory: &IDXGIFactory1,
+    display_id: Option<&str>,
+) -> Result<(IDXGIAdapter1, windows::Win32::Graphics::Dxgi::IDXGIOutput)> {
+    let mut adapter_idx = 0u32;
+    let mut fallback = None;
+
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+        adapter_idx += 1;
+        let mut out_idx = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+            out_idx += 1;
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let name_len = desc
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.DeviceName.len());
+            let name = String::from_utf16_lossy(&desc.DeviceName[..name_len]);
+
+            if let Some(target) = display_id {
+                if name.eq_ignore_ascii_case(target) {
+                    return Ok((adapter, output));
+                }
+            }
+            if fallback.is_none() || (desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0) {
+                fallback = Some((adapter.clone(), output));
+                if display_id.is_none()
+                    && desc.DesktopCoordinates.left == 0
+                    && desc.DesktopCoordinates.top == 0
+                {
+                    return Ok(fallback.unwrap());
+                }
+            }
+        }
+    }
+
+    fallback.context("no attached desktop output found via DXGI")
+}
+
+fn create_d3d11_device_on_adapter(
+    adapter: &IDXGIAdapter1,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    let levels = [D3D_FEATURE_LEVEL_11_0];
+    let with_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let hr = unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            with_video,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    };
+    if hr.is_err() {
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice failed on target DXGI adapter")?;
+        }
+    }
+    Ok((
+        device.context("missing ID3D11Device")?,
+        context.context("missing ID3D11DeviceContext")?,
+    ))
+}
+
+fn create_output_duplication(
+    output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
+    device: &ID3D11Device,
+) -> Result<IDXGIOutputDuplication> {
+    if let Ok(out5) = output.cast::<IDXGIOutput5>() {
+        let formats = [
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ];
+        if let Ok(dupl) = unsafe { out5.DuplicateOutput1(device, 0, &formats) } {
+            return Ok(dupl);
+        }
+    }
+    let out1 = output
+        .cast::<IDXGIOutput1>()
+        .context("IDXGIOutput1 not supported")?;
+    unsafe { out1.DuplicateOutput(device) }.context("IDXGIOutput1::DuplicateOutput failed")
+}
+
+fn create_gpu_copy_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .context("CreateTexture2D for GPU capture copy failed")?;
+    tex.context("CreateTexture2D returned None")
+}
+
+fn extract_pointer_shape(
+    dupl: &IDXGIOutputDuplication,
+    buf_size: u32,
+    visible: bool,
+    scratch: &mut Vec<u8>,
+    last_hash: &mut u64,
+) -> Option<CapturedPointerShape> {
+    scratch.resize(buf_size as usize, 0);
+    let mut required = 0u32;
+    let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+    let res = unsafe {
+        dupl.GetFramePointerShape(
+            buf_size,
+            scratch.as_mut_ptr() as *mut _,
+            &mut required,
+            &mut shape_info,
+        )
+    };
+    if res.is_err() {
+        return None;
+    }
+
+    let actual_height = if shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+        shape_info.Height / 2
+    } else {
+        shape_info.Height
+    };
+    let raw = &scratch[..(required as usize).min(scratch.len())];
+    let rgba32 = convert_pointer_to_rgba32(&shape_info, raw)?;
+    let hash = hash_pointer_state(
+        &rgba32,
+        shape_info.Width as u16,
+        actual_height as u16,
+        shape_info.HotSpot.x as i16,
+        shape_info.HotSpot.y as i16,
+        visible,
+    );
+    if hash == *last_hash {
+        return None;
+    }
+    *last_hash = hash;
+
+    Some(CapturedPointerShape {
+        shape_hash: hash,
+        width: shape_info.Width as u16,
+        height: actual_height as u16,
+        hotspot_x: shape_info.HotSpot.x as i16,
+        hotspot_y: shape_info.HotSpot.y as i16,
+        visible,
+        rgba32,
+    })
+}
+
+fn hash_pointer_state(
+    rgba32: &[u8],
+    width: u16,
+    height: u16,
+    hotspot_x: i16,
+    hotspot_y: i16,
+    visible: bool,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in rgba32 {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in width
+        .to_le_bytes()
+        .into_iter()
+        .chain(height.to_le_bytes())
+        .chain(hotspot_x.to_le_bytes())
+        .chain(hotspot_y.to_le_bytes())
+        .chain([u8::from(visible)])
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn convert_pointer_to_rgba32(
+    info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    raw: &[u8],
+) -> Option<Vec<u8>> {
+    let w = info.Width as usize;
+    let h = info.Height as usize;
+    let pitch = info.Pitch as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32
+        || info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32
+    {
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let row_start = y * pitch;
+            if row_start + w * 4 > raw.len() {
+                return None;
+            }
+            for x in 0..w {
+                let p = &raw[row_start + x * 4..row_start + x * 4 + 4];
+                // BGRA -> RGBA. In DXGI MASKED_COLOR, p[3] == 0 means opaque RGB pixel,
+                // while p[3] == 0xFF means XOR with background (black 0,0,0 = fully transparent).
+                let a = if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+                    if p[3] == 0 {
+                        255
+                    } else if (p[0] | p[1] | p[2]) == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                } else {
+                    p[3]
+                };
+                out.extend_from_slice(&[p[2], p[1], p[0], a]);
+            }
+        }
+        return Some(out);
+    }
+
+    if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+        let actual_h = h / 2;
+        if actual_h == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(w * actual_h * 4);
+        for y in 0..actual_h {
+            let and_row = y * pitch;
+            let xor_row = (y + actual_h) * pitch;
+            if xor_row + (w + 7) / 8 > raw.len() {
+                return None;
+            }
+            for x in 0..w {
+                let byte_idx = x / 8;
+                let mask = 0x80u8 >> (x % 8);
+                let and_bit = (raw[and_row + byte_idx] & mask) != 0;
+                let xor_bit = (raw[xor_row + byte_idx] & mask) != 0;
+                match (and_bit, xor_bit) {
+                    (true, false) => out.extend_from_slice(&[0, 0, 0, 0]),
+                    (false, false) => out.extend_from_slice(&[0, 0, 0, 255]),
+                    (false, true) => out.extend_from_slice(&[255, 255, 255, 255]),
+                    (true, true) => out.extend_from_slice(&[255, 255, 255, 255]),
+                }
+            }
+        }
+        return Some(out);
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxgi_capturer_acquires_live_desktop_frame_on_windows() {
+        // Real desktop check (skips gracefully in headless CI without attached monitor)
+        let Ok(mut cap) = DxgiDesktopCapturer::new(CaptureConfig::default()) else {
+            return;
+        };
+        assert_eq!(cap.backend_name(), "dxgi-duplicate-output1");
+        let tick = cap.acquire_next(100).unwrap();
+        if let Some(frame) = tick.frame {
+            let (w, h) = frame.dimensions();
+            assert!(w > 0 && h > 0);
+        }
+    }
+}
