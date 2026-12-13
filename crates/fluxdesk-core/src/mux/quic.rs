@@ -11,7 +11,11 @@ use fluxdesk_proto::{
 };
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, MtuDiscoveryConfig, ServerConfig, TransportConfig};
+use quinn::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, ServerConfig,
+    TransportConfig,
+};
+use socket2::{Domain, Protocol, Socket, Type};
 use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -61,9 +65,14 @@ pub fn build_quic_transport_config(profile: QuicPathProfile) -> Result<Transport
     mtu_disc.upper_bound(profile.max_udp_payload());
     transport.mtu_discovery_config(Some(mtu_disc));
 
-    // Configure explicit datagram queues; max_datagram_frame_size tracks active PMTU automatically.
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    // Cap QUIC datagram queues to absorb a full high-resolution IDR burst (~250-600 KB)
+    // without accumulating seconds of stale video frames (bufferbloat).
+    let (dg_send_cap, dg_recv_cap) = match profile {
+        QuicPathProfile::LanDirect => (1024 * 1024, 1024 * 1024),
+        QuicPathProfile::EasyTierTunnel => (512 * 1024, 512 * 1024),
+    };
+    transport.datagram_receive_buffer_size(Some(dg_recv_cap));
+    transport.datagram_send_buffer_size(dg_send_cap);
     transport.keep_alive_interval(Some(Duration::from_secs(2)));
     transport.max_idle_timeout(Some(
         Duration::from_secs(10)
@@ -177,6 +186,25 @@ pub struct QuicServer {
     accept_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn bind_high_throughput_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    let domain = if bind_addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .context("failed to create QUIC UDP socket")?;
+    // Enlarge OS kernel UDP socket buffers from Windows' 64 KB default to absorb
+    // high-resolution keyframe bursts (e.g. 3200x2000 / 4K IDR frames) without kernel drops.
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    sock.bind(&bind_addr.into())
+        .with_context(|| format!("failed to bind QUIC UDP socket on {bind_addr}"))?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    std_sock.set_nonblocking(true)?;
+    Ok(std_sock)
+}
+
 impl QuicServer {
     pub async fn start(
         identity: &DeviceIdentity,
@@ -207,8 +235,16 @@ impl QuicServer {
         let easytier_cfg = Arc::new(easytier_server_cfg);
 
         let bind_addr: SocketAddr = format!("0.0.0.0:{port}").parse()?;
-        let endpoint = Endpoint::server(lan_server_cfg, bind_addr)
-            .with_context(|| format!("failed to bind QUIC UDP port {port}"))?;
+        let udp_sock = bind_high_throughput_udp_socket(bind_addr)?;
+        let runtime = quinn::default_runtime()
+            .context("failed to locate Tokio runtime for QUIC server endpoint")?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(lan_server_cfg),
+            udp_sock,
+            runtime,
+        )
+        .with_context(|| format!("failed to bind QUIC UDP port {port}"))?;
         let listen_addr = endpoint.local_addr()?;
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -402,7 +438,10 @@ pub async fn connect_quic_session(
     let mut client_cfg = ClientConfig::new(Arc::new(quic_tls));
     client_cfg.transport_config(Arc::new(build_quic_transport_config(profile)?));
 
-    let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+    let udp_sock = bind_high_throughput_udp_socket("0.0.0.0:0".parse()?)?;
+    let runtime = quinn::default_runtime()
+        .context("failed to locate Tokio runtime for QUIC client endpoint")?;
+    let mut endpoint = Endpoint::new(EndpointConfig::default(), None, udp_sock, runtime)?;
     endpoint.set_default_client_config(client_cfg);
 
     let conn = endpoint

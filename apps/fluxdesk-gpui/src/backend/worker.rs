@@ -20,33 +20,53 @@ pub struct BackendHandle {
 
 impl BackendHandle {
     pub fn spawn() -> anyhow::Result<Self> {
-        let paths = FluxDeskPaths::discover()?;
-        let engine = FluxDeskEngine::init(paths)?;
-        let initial = UiSnapshot {
-            revision: 1,
-            capabilities: engine.build_local_capabilities(),
-            permissions: engine.permissions(),
-            config: engine.config.read().unwrap().clone(),
-            devices: Vec::new(),
-            easytier_peers: Vec::new(),
-            easytier_running: false,
-            transfers: Vec::new(),
-            pending_pair: None,
-            status_message: None,
-            last_error: None,
-            active_stream_device: None,
-            active_stream_session_id: None,
-        };
-
-        let snapshot = Arc::new(Mutex::new(initial));
-        let snapshot_bg = Arc::clone(&snapshot);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendCommand>();
         let stream_bridge = Arc::new(StreamBridge::new());
         let stream_bridge_bg = Arc::clone(&stream_bridge);
-        let (tx, mut rx) = mpsc::unbounded_channel::<BackendCommand>();
+        let snapshot_holder: Arc<Mutex<Option<Arc<Mutex<UiSnapshot>>>>> =
+            Arc::new(Mutex::new(None));
+        let snapshot_holder_bg = Arc::clone(&snapshot_holder);
 
         std::thread::Builder::new()
             .name("fluxdesk-backend".to_string())
             .spawn(move || {
+                // Initialize FluxDeskEngine and hardware capability probes off the GPUI UI thread
+                // so Windows OleInitialize (STA) on the UI thread is never poisoned by COM MTA calls.
+                let init_res = (|| -> anyhow::Result<(FluxDeskEngine, Arc<Mutex<UiSnapshot>>)> {
+                    let paths = FluxDeskPaths::discover()?;
+                    let engine = FluxDeskEngine::init(paths)?;
+                    let initial = UiSnapshot {
+                        revision: 1,
+                        capabilities: engine.build_local_capabilities(),
+                        permissions: engine.permissions(),
+                        config: engine.config.read().unwrap().clone(),
+                        devices: Vec::new(),
+                        easytier_peers: Vec::new(),
+                        easytier_running: false,
+                        transfers: Vec::new(),
+                        pending_pair: None,
+                        status_message: None,
+                        last_error: None,
+                        active_stream_device: None,
+                        active_stream_session_id: None,
+                    };
+                    let snap = Arc::new(Mutex::new(initial));
+                    if let Ok(mut g) = snapshot_holder_bg.lock() {
+                        *g = Some(Arc::clone(&snap));
+                    }
+                    let _ = init_tx.send(Ok(()));
+                    Ok((engine, snap))
+                })();
+
+                let (engine, snapshot_bg) = match init_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
@@ -102,6 +122,17 @@ impl BackendHandle {
                     }
                 });
             })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => anyhow::bail!("fluxdesk-backend initialization thread exited unexpectedly"),
+        }
+        let snapshot = snapshot_holder
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing backend initial snapshot"))?;
 
         Ok(Self {
             snapshot,
@@ -491,6 +522,7 @@ fn poll_active_stream(
         .unwrap_or(false);
 
     if exited {
+        warn!("active stream session ended; closing viewport");
         stream_bridge.set_active_meta(None);
         if let Ok(mut s) = snapshot.lock() {
             s.active_stream_device = None;

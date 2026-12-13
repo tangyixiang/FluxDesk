@@ -7,13 +7,13 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
-    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
+    D3D11_BIND_VIDEO_ENCODER, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
     D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
     D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
     D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
     D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, ID3D11Buffer,
-    ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11SamplerState,
+    ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11SamplerState,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_SAMPLE_DESC,
 };
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
 
-const POOL_SIZE: usize = 3;
+const POOL_SIZE: usize = 12;
 
 /// Target GPU texture layout produced by the single-pass D3D11 Compute Shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -257,11 +257,14 @@ struct TargetSlot {
 pub struct D3D11ColorConverter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
     output_format: CscOutputFormat,
     shader: ID3D11ComputeShader,
     sampler: ID3D11SamplerState,
     const_buf: ID3D11Buffer,
-    pool: Vec<TargetSlot>,
+    cached_src_srv: Option<(usize, CapturePixelFormat, ID3D11ShaderResourceView)>,
+    uav_slot: TargetSlot,
+    output_pool: Vec<ID3D11Texture2D>,
     next_slot: usize,
     width: u32,
     height: u32,
@@ -292,16 +295,26 @@ impl D3D11ColorConverter {
         let shader = compile_compute_shader(&device, output_format)?;
         let sampler = create_linear_sampler(&device)?;
         let const_buf = create_constant_buffer(&device)?;
-        let pool = create_target_pool(&device, aligned_w, aligned_h, output_format)?;
+        let uav_slot = create_target_slot(&device, aligned_w, aligned_h, output_format)?;
+        let output_pool = create_output_pool(&device, aligned_w, aligned_h, output_format)?;
+        let multithread = device.cast::<ID3D11Multithread>().ok();
+        if let Some(mt) = &multithread {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
 
         Ok(Self {
             device,
             context,
+            multithread,
             output_format,
             shader,
             sampler,
             const_buf,
-            pool,
+            cached_src_srv: None,
+            uav_slot,
+            output_pool,
             next_slot: 0,
             width: aligned_w,
             height: aligned_h,
@@ -340,32 +353,44 @@ impl D3D11ColorConverter {
         let aligned_w = ((out_w.max(2)) + 1) & !1;
         let aligned_h = ((out_h.max(2)) + 1) & !1;
         if aligned_w != self.width || aligned_h != self.height {
-            self.pool = create_target_pool(&self.device, aligned_w, aligned_h, self.output_format)?;
+            self.uav_slot = create_target_slot(&self.device, aligned_w, aligned_h, self.output_format)?;
+            self.output_pool = create_output_pool(&self.device, aligned_w, aligned_h, self.output_format)?;
             self.next_slot = 0;
             self.width = aligned_w;
             self.height = aligned_h;
         }
 
-        let srv_fmt = match src_fmt {
-            CapturePixelFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
-            _ => DXGI_FORMAT_B8G8R8A8_UNORM,
-        };
-        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-            Format: srv_fmt,
-            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 1,
+        let src_key = src_tex.as_raw() as usize;
+        let need_srv = self
+            .cached_src_srv
+            .as_ref()
+            .map(|(k, f, _)| *k != src_key || *f != src_fmt)
+            .unwrap_or(true);
+        if need_srv {
+            let srv_fmt = match src_fmt {
+                CapturePixelFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+                _ => DXGI_FORMAT_B8G8R8A8_UNORM,
+            };
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: srv_fmt,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
                 },
-            },
-        };
-        let mut srv: Option<ID3D11ShaderResourceView> = None;
-        unsafe {
-            self.device
-                .CreateShaderResourceView(src_tex, Some(&srv_desc), Some(&mut srv))
+            };
+            let mut created: Option<ID3D11ShaderResourceView> = None;
+            unsafe {
+                self.device
+                    .CreateShaderResourceView(src_tex, Some(&srv_desc), Some(&mut created))
+            }
+            .context("CreateShaderResourceView for CSC source failed")?;
+            let view = created.context("CreateShaderResourceView returned None")?;
+            self.cached_src_srv = Some((src_key, src_fmt, view));
         }
-        .context("CreateShaderResourceView for CSC source failed")?;
+        let srv = self.cached_src_srv.as_ref().map(|(_, _, v)| v.clone());
 
         let rot_id = match rotation {
             CaptureRotation::Identity => 0,
@@ -380,53 +405,70 @@ impl D3D11ColorConverter {
             is_hdr: u32::from(src_fmt == CapturePixelFormat::Rgba16Float),
         };
 
-        let slot = &self.pool[self.next_slot];
-        self.next_slot = (self.next_slot + 1) % self.pool.len();
+        let out_tex = self.output_pool[self.next_slot].clone();
+        self.next_slot = (self.next_slot + 1) % self.output_pool.len();
 
         unsafe {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.const_buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .context("Map CSC constant buffer failed")?;
-            std::ptr::copy_nonoverlapping(&params as *const CscConstants, mapped.pData.cast(), 1);
-            self.context.Unmap(&self.const_buf, 0);
-
-            self.context.CSSetShader(&self.shader, None);
-            let cbs = [Some(self.const_buf.clone())];
-            self.context.CSSetConstantBuffers(0, Some(&cbs));
-            let samplers = [Some(self.sampler.clone())];
-            self.context.CSSetSamplers(0, Some(&samplers));
-            let srvs = [srv];
-            self.context.CSSetShaderResources(0, Some(&srvs));
-
-            if let Some(ref chroma_uav) = slot.uav_chroma {
-                let uavs = [Some(slot.uav_primary.clone()), Some(chroma_uav.clone())];
-                self.context
-                    .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
-                let gx = (self.width / 2).div_ceil(8);
-                let gy = (self.height / 2).div_ceil(8);
-                self.context.Dispatch(gx, gy, 1);
-                let null_uavs = [None, None];
-                self.context
-                    .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
-            } else {
-                let uavs = [Some(slot.uav_primary.clone())];
-                self.context
-                    .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
-                let gx = self.width.div_ceil(8);
-                let gy = self.height.div_ceil(8);
-                self.context.Dispatch(gx, gy, 1);
-                let null_uavs = [None];
-                self.context
-                    .CSSetUnorderedAccessViews(0, 1, Some(null_uavs.as_ptr()), None);
+            // Serialize the entire stateful immediate-context sequence against background async MFT threads.
+            if let Some(mt) = &self.multithread {
+                mt.Enter();
             }
+            let dispatch_res = (|| -> Result<()> {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&self.const_buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .context("Map CSC constant buffer failed")?;
+                std::ptr::copy_nonoverlapping(&params as *const CscConstants, mapped.pData.cast(), 1);
+                self.context.Unmap(&self.const_buf, 0);
 
-            let null_srvs = [None];
-            self.context.CSSetShaderResources(0, Some(&null_srvs));
+                self.context.CSSetShader(&self.shader, None);
+                let cbs = [Some(self.const_buf.clone())];
+                self.context.CSSetConstantBuffers(0, Some(&cbs));
+                let samplers = [Some(self.sampler.clone())];
+                self.context.CSSetSamplers(0, Some(&samplers));
+                let srvs = [srv];
+                self.context.CSSetShaderResources(0, Some(&srvs));
+
+                if let Some(ref chroma_uav) = self.uav_slot.uav_chroma {
+                    let uavs = [Some(self.uav_slot.uav_primary.clone()), Some(chroma_uav.clone())];
+                    self.context
+                        .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+                    let gx = (self.width / 2).div_ceil(8);
+                    let gy = (self.height / 2).div_ceil(8);
+                    self.context.Dispatch(gx, gy, 1);
+                    let null_uavs = [None, None];
+                    self.context
+                        .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
+                } else {
+                    let uavs = [Some(self.uav_slot.uav_primary.clone())];
+                    self.context
+                        .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+                    let gx = self.width.div_ceil(8);
+                    let gy = self.height.div_ceil(8);
+                    self.context.Dispatch(gx, gy, 1);
+                    let null_uavs = [None];
+                    self.context
+                        .CSSetUnorderedAccessViews(0, 1, Some(null_uavs.as_ptr()), None);
+                }
+
+                let null_srvs = [None];
+                self.context.CSSetShaderResources(0, Some(&null_srvs));
+                // Resolve UAV surface into a clean non-UAV texture so fixed-function video encoders
+                // never read compressed/un-resolved UAV memory (e.g. Gen12+ render/compute compression).
+                // The encoder runs on the same D3D11 device so GPU command order is preserved without
+                // stalling the CPU on a D3D11_QUERY_EVENT wait.
+                self.context.CopyResource(&out_tex, &self.uav_slot.tex);
+                self.context.Flush();
+                Ok(())
+            })();
+            if let Some(mt) = &self.multithread {
+                mt.Leave();
+            }
+            dispatch_res?;
         }
 
         let convert_us = t0.elapsed().as_micros() as u32;
-        Ok((slot.tex.clone(), convert_us))
+        Ok((out_tex, convert_us))
     }
 }
 
@@ -510,17 +552,49 @@ fn create_constant_buffer(device: &ID3D11Device) -> Result<ID3D11Buffer> {
     buf.context("CreateBuffer returned None")
 }
 
-fn create_target_pool(
+fn create_output_pool(
     device: &ID3D11Device,
     width: u32,
     height: u32,
     output_format: CscOutputFormat,
-) -> Result<Vec<TargetSlot>> {
-    let mut slots = Vec::with_capacity(POOL_SIZE);
-    for _ in 0..POOL_SIZE {
-        slots.push(create_target_slot(device, width, height, output_format)?);
+) -> Result<Vec<ID3D11Texture2D>> {
+    let tex_fmt = match output_format {
+        CscOutputFormat::Nv12 => DXGI_FORMAT_NV12,
+        CscOutputFormat::P010 => DXGI_FORMAT_P010,
+        CscOutputFormat::Ayuv444 => DXGI_FORMAT_AYUV,
+    };
+    let mut pool = Vec::with_capacity(POOL_SIZE);
+    let preferred_flags = (D3D11_BIND_VIDEO_ENCODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+    let fallback_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+    let mut active_flags = preferred_flags;
+    for idx in 0..POOL_SIZE {
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: tex_fmt,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: active_flags,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        let res = unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) };
+        if res.is_err() && idx == 0 && active_flags != fallback_flags {
+            active_flags = fallback_flags;
+            desc.BindFlags = active_flags;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+                .with_context(|| format!("CreateTexture2D({output_format:?} encoder pool) failed"))?;
+        } else {
+            res.with_context(|| format!("CreateTexture2D({output_format:?} encoder pool) failed"))?;
+        }
+        pool.push(tex.context("CreateTexture2D returned None")?);
     }
-    Ok(slots)
+    Ok(pool)
 }
 
 fn create_target_slot(

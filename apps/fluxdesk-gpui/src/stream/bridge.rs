@@ -29,12 +29,19 @@ pub struct StreamBridge {
     coalescer: Mutex<MouseCoalescer>,
     meta: Mutex<Option<ActiveStreamMeta>>,
     pub cursor_seq: AtomicU64,
+    pub game_mode: AtomicBool,
     pub remote_cursor_hidden: AtomicBool,
     pub pointer_lock_manual: AtomicBool,
     pub cursor_over_overlay: AtomicBool,
     pub intercept_shortcuts: AtomicBool,
     pub stream_hwnd: AtomicIsize,
     pub render_us_ema: AtomicU32,
+    cached_video_w: AtomicU32,
+    cached_video_h: AtomicU32,
+    native_host_w: AtomicU32,
+    native_host_h: AtomicU32,
+    cached_client_w: AtomicU32,
+    cached_client_h: AtomicU32,
 }
 
 impl Default for StreamBridge {
@@ -51,19 +58,36 @@ impl StreamBridge {
             coalescer: Mutex::new(MouseCoalescer::new(std::time::Duration::from_millis(3))),
             meta: Mutex::new(None),
             cursor_seq: AtomicU64::new(0),
+            game_mode: AtomicBool::new(false),
             remote_cursor_hidden: AtomicBool::new(false),
             pointer_lock_manual: AtomicBool::new(false),
             cursor_over_overlay: AtomicBool::new(false),
             intercept_shortcuts: AtomicBool::new(true),
             stream_hwnd: AtomicIsize::new(0),
             render_us_ema: AtomicU32::new(0),
+            cached_video_w: AtomicU32::new(0),
+            cached_video_h: AtomicU32::new(0),
+            native_host_w: AtomicU32::new(0),
+            native_host_h: AtomicU32::new(0),
+            cached_client_w: AtomicU32::new(0),
+            cached_client_h: AtomicU32::new(0),
         }
     }
 
     pub fn set_active_meta(&self, meta: Option<ActiveStreamMeta>) {
-        if meta.is_none() {
+        self.cursor_over_overlay.store(false, Ordering::Relaxed);
+        if let Some(ref m) = meta {
+            self.game_mode.store(m.game_mode, Ordering::Relaxed);
             self.remote_cursor_hidden.store(false, Ordering::Relaxed);
             self.pointer_lock_manual.store(false, Ordering::Relaxed);
+            self.native_host_w.store(m.negotiated.width, Ordering::Relaxed);
+            self.native_host_h.store(m.negotiated.height, Ordering::Relaxed);
+        } else {
+            self.game_mode.store(false, Ordering::Relaxed);
+            self.remote_cursor_hidden.store(false, Ordering::Relaxed);
+            self.pointer_lock_manual.store(false, Ordering::Relaxed);
+            self.native_host_w.store(0, Ordering::Relaxed);
+            self.native_host_h.store(0, Ordering::Relaxed);
             if let Ok(mut g) = self.cursor_shape.lock() {
                 *g = None;
             }
@@ -91,6 +115,8 @@ impl StreamBridge {
     }
 
     pub fn resize_renderer(&self, width: u32, height: u32) {
+        self.cached_client_w.store(width.max(1), Ordering::Relaxed);
+        self.cached_client_h.store(height.max(1), Ordering::Relaxed);
         if let Ok(mut g) = self.video_renderer.lock() {
             if let Some(r) = g.as_mut() {
                 r.resize(width, height);
@@ -99,12 +125,36 @@ impl StreamBridge {
     }
 
     pub fn video_rect(&self, fallback_w: u32, fallback_h: u32) -> (f32, f32, f32, f32) {
-        if let Ok(g) = self.video_renderer.lock() {
-            if let Some(r) = g.as_ref() {
-                return r.video_rect();
-            }
-        }
-        (0.0, 0.0, fallback_w.max(1) as f32, fallback_h.max(1) as f32)
+        let cw = self.cached_client_w.load(Ordering::Relaxed);
+        let ch = self.cached_client_h.load(Ordering::Relaxed);
+        let vw = self.cached_video_w.load(Ordering::Relaxed);
+        let vh = self.cached_video_h.load(Ordering::Relaxed);
+        let view_w = if cw > 0 { cw } else { fallback_w };
+        let view_h = if ch > 0 { ch } else { fallback_h };
+        super::video_renderer::compute_contain_rect(view_w, view_h, vw, vh)
+    }
+
+    /// Cursor bitmap scale factor matching the remote desktop's rendered size inside this window.
+    /// DXGI always captures cursor bitmaps at the host's native display DPI/resolution, not the
+    /// downscaled video encode resolution, so scale against native_host dimensions.
+    pub fn cursor_scale(&self, client_w: u32, client_h: u32) -> f32 {
+        let nw = self.native_host_w.load(Ordering::Relaxed);
+        let nh = self.native_host_h.load(Ordering::Relaxed);
+        let vw = self.cached_video_w.load(Ordering::Relaxed);
+        let vh = self.cached_video_h.load(Ordering::Relaxed);
+        let (host_w, host_h) = if nw > 0 && nh > 0 {
+            (nw, nh)
+        } else if vw > 0 && vh > 0 {
+            (vw, vh)
+        } else if let Some(m) = self.active_meta() {
+            (m.negotiated.width, m.negotiated.height)
+        } else {
+            return 1.0;
+        };
+        let (_, _, draw_w, draw_h) = self.video_rect(client_w, client_h);
+        let sx = draw_w / (host_w.max(1) as f32);
+        let sy = draw_h / (host_h.max(1) as f32);
+        sx.min(sy).clamp(0.35, 1.0)
     }
 
     /// Directly render decoded video frames onto the DirectComposition bottom swapchain.
@@ -112,6 +162,11 @@ impl StreamBridge {
         if let Ok(mut g) = self.video_renderer.lock() {
             if let Some(renderer) = g.as_mut() {
                 renderer.render_frame(frame);
+                let (vw, vh) = renderer.video_size();
+                if vw > 0 && vh > 0 {
+                    self.cached_video_w.store(vw, Ordering::Relaxed);
+                    self.cached_video_h.store(vh, Ordering::Relaxed);
+                }
                 self.render_us_ema
                     .store(renderer.render_p50_us(), Ordering::Relaxed);
             }
@@ -141,7 +196,8 @@ impl StreamBridge {
 
     pub fn is_pointer_locked(&self) -> bool {
         self.pointer_lock_manual.load(Ordering::Relaxed)
-            || self.remote_cursor_hidden.load(Ordering::Relaxed)
+            || (self.game_mode.load(Ordering::Relaxed)
+                && self.remote_cursor_hidden.load(Ordering::Relaxed))
     }
 
     /// Coalesce a relative raw mouse delta and emit when its window elapses.
@@ -184,6 +240,7 @@ impl StreamBridge {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_audio_muted(&self) -> bool {
         self.meta
             .lock()

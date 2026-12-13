@@ -433,7 +433,8 @@ mod win32_impl {
                 }
             }
             WM_INPUT => {
-                if state.focus_active.load(Ordering::Relaxed)
+                let focused = unsafe { GetForegroundWindow() == hwnd };
+                if focused
                     && state.bridge.is_pointer_locked()
                     && !state.bridge.cursor_over_overlay.load(Ordering::Relaxed)
                 {
@@ -442,22 +443,22 @@ mod win32_impl {
             }
             WM_SETCURSOR => {
                 let hit_code = (lparam.0 & 0xFFFF) as u16;
+                let focused = unsafe { GetForegroundWindow() == hwnd };
                 if hit_code == HTCLIENT as u16
                     && !state.bridge.cursor_over_overlay.load(Ordering::Relaxed)
                 {
-                    if state.bridge.is_pointer_locked()
-                        && state.focus_active.load(Ordering::Relaxed)
-                    {
+                    if state.bridge.is_pointer_locked() && focused {
                         unsafe {
                             SetCursor(None);
                         }
                         return LRESULT(1);
                     } else if let Some(shape) = state.bridge.latest_cursor() {
+                        let scale = current_cursor_scale(hwnd, &state.bridge);
                         let lookup = state
                             .cursor_cache
                             .lock()
                             .ok()
-                            .map(|mut c| c.resolve(&shape))
+                            .map(|mut c| c.resolve_scaled(&shape, scale))
                             .unwrap_or(CursorLookup::Failed);
                         match lookup {
                             CursorLookup::Hidden => {
@@ -478,7 +479,8 @@ mod win32_impl {
                 }
             }
             WM_FLUX_CURSOR_SYNC => {
-                let focused = state.focus_active.load(Ordering::Relaxed);
+                let focused = unsafe { GetForegroundWindow() == hwnd };
+                state.focus_active.store(focused, Ordering::Relaxed);
                 sync_pointer_clip(hwnd, &state.bridge, focused);
                 if focused && !state.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
                     if state.bridge.is_pointer_locked() {
@@ -486,11 +488,12 @@ mod win32_impl {
                             SetCursor(None);
                         }
                     } else if let Some(shape) = state.bridge.latest_cursor() {
+                        let scale = current_cursor_scale(hwnd, &state.bridge);
                         let lookup = state
                             .cursor_cache
                             .lock()
                             .ok()
-                            .map(|mut c| c.resolve(&shape))
+                            .map(|mut c| c.resolve_scaled(&shape, scale))
                             .unwrap_or(CursorLookup::Failed);
                         match lookup {
                             CursorLookup::Hidden => unsafe {
@@ -509,6 +512,16 @@ mod win32_impl {
         }
 
         call_prev(prev_wndproc, hwnd, msg, wparam, lparam)
+    }
+
+    fn current_cursor_scale(hwnd: HWND, bridge: &StreamBridge) -> f32 {
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
+            let cw = (rc.right - rc.left).max(1) as u32;
+            let ch = (rc.bottom - rc.top).max(1) as u32;
+            return bridge.cursor_scale(cw, ch);
+        }
+        1.0
     }
 
     fn read_raw_mouse_delta(lparam: LPARAM, bridge: &StreamBridge) {

@@ -106,6 +106,11 @@ pub enum DecodedVideoFrame {
 pub trait VideoEncoder: Send {
     fn backend_name(&self) -> &'static str;
     fn encode(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Option<EncodedVideoFrame>>;
+    /// Drain any additional encoded frames that became ready during `encode` without concatenating
+    /// multiple access units into a single packetized frame.
+    fn drain_pending_encoded(&mut self) -> Option<EncodedVideoFrame> {
+        None
+    }
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u32) -> Result<()>;
     fn reconfigure_resolution(
         &mut self,

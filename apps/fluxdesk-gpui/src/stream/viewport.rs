@@ -1,12 +1,12 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fluxdesk_core::{LiveStreamHudStats, RouteKind, gpui_key_to_hid_usage};
 use fluxdesk_proto::{ControlMessage, InputEvent};
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::backend::{BackendCommand, BackendHandle};
 use crate::theme;
@@ -21,6 +21,7 @@ use super::video_renderer::NativeVideoRenderer;
 pub struct StreamViewport {
     backend: BackendHandle,
     bridge: Arc<StreamBridge>,
+    window_closing: Arc<AtomicBool>,
     meta: ActiveStreamMeta,
     focus_handle: FocusHandle,
     attachment: Option<StreamInputAttachment>,
@@ -112,25 +113,36 @@ impl StreamViewport {
         })
         .detach();
 
+        let window_closing = Arc::new(AtomicBool::new(false));
         let backend_close = backend.clone();
         let bridge_close = Arc::clone(&bridge);
+        let closing_flag = Arc::clone(&window_closing);
         window.on_window_should_close(cx, move |_window, _cx| {
+            closing_flag.store(true, Ordering::Relaxed);
             bridge_close.detach_renderer();
             backend_close.send(BackendCommand::DisconnectStream);
             true
         });
 
         let weak_win = Window::window_handle(window);
+        let timer_closing = Arc::clone(&window_closing);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
+                if timer_closing.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut closed = false;
                 let keep_going = this.update(cx, |view, cx| {
                     if view.bridge.active_meta().is_none() {
-                        let _ = weak_win.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
+                        closed = true;
+                        if !timer_closing.swap(true, Ordering::Relaxed) {
+                            let _ = weak_win.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                        }
                         return;
                     }
                     // Redraw GPUI overlay ONLY when live telemetry UI is visible AND values changed.
@@ -146,7 +158,7 @@ impl StreamViewport {
                         }
                     }
                 });
-                if keep_going.is_err() {
+                if closed || keep_going.is_err() {
                     break;
                 }
             }
@@ -161,13 +173,14 @@ impl StreamViewport {
         Self {
             backend,
             bridge,
+            window_closing,
             meta,
             focus_handle: cx.focus_handle(),
             attachment,
             #[cfg(target_os = "macos")]
             macos_attachment,
-            pill_expanded: true,
-            show_hud: true,
+            pill_expanded: false,
+            show_hud: false,
             game_mode,
             audio_muted,
             privacy_screen: false,
@@ -202,9 +215,17 @@ impl StreamViewport {
     }
 
     fn set_overlay_hovered(&mut self, hovered: bool) {
-        self.bridge
+        let prev = self
+            .bridge
             .cursor_over_overlay
-            .store(hovered, Ordering::Relaxed);
+            .swap(hovered, Ordering::Relaxed);
+        if prev != hovered {
+            info!(
+                "stream overlay hover changed: hovered={} pointer_locked={}",
+                hovered,
+                self.bridge.is_pointer_locked()
+            );
+        }
         if let Some(att) = &self.attachment {
             att.refresh_pointer_lock();
         }
@@ -258,9 +279,23 @@ impl StreamViewport {
 
     fn toggle_game_mode(&mut self) {
         self.game_mode = !self.game_mode;
+        self.bridge
+            .game_mode
+            .store(self.game_mode, Ordering::Relaxed);
+        if !self.game_mode {
+            self.bridge
+                .pointer_lock_manual
+                .store(false, Ordering::Relaxed);
+            self.bridge
+                .remote_cursor_hidden
+                .store(false, Ordering::Relaxed);
+        }
         self.bridge.send_input(InputEvent::KeyMappingModeChanged {
             game_mode: self.game_mode,
         });
+        if let Some(att) = &self.attachment {
+            att.refresh_pointer_lock();
+        }
     }
 
     fn cycle_quality_preset(&mut self) {
@@ -280,6 +315,7 @@ impl StreamViewport {
     }
 
     fn disconnect_and_close(&self, window: &mut Window) {
+        self.window_closing.store(true, Ordering::Relaxed);
         self.bridge.detach_renderer();
         self.backend.send(BackendCommand::DisconnectStream);
         window.remove_window();
@@ -473,8 +509,8 @@ impl Render for StreamViewport {
             format!("{} · -- ms · {} fps", route_label, fps_display)
         };
         let codec_badge = format!(
-            "{:?} · {}p{}",
-            self.meta.negotiated.selected_codec.codec,
+            "{}x{}@{}",
+            self.meta.negotiated.width,
             self.meta.negotiated.height,
             self.meta.negotiated.fps
         );
@@ -593,13 +629,12 @@ impl Render for StreamViewport {
         let pill = if !self.pill_expanded {
             div()
                 .id("stream-pill-collapsed")
-                .cursor_pointer()
-                .px(px(12.0))
-                .py(px(6.0))
+                .h(px(30.0))
+                .px(px(10.0))
                 .rounded(px(999.0))
-                .bg(rgba(0x16191fe0))
+                .bg(rgba(0x11141bd8))
                 .border_1()
-                .border_color(rgba(0xffffff1f))
+                .border_color(rgba(0xffffff22))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -607,57 +642,87 @@ impl Render for StreamViewport {
                     this.set_overlay_hovered(*hovered);
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pill_expanded = true;
-                    cx.notify();
-                }))
-                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(theme::green()))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
                         .child(title.clone()),
                 )
+                .child(div().w(px(1.0)).h(px(12.0)).bg(rgba(0xffffff1f)))
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme::text_secondary())
                         .child(meta_line.clone()),
                 )
+                .child(
+                    div()
+                        .id("pill-expand-btn")
+                        .cursor_pointer()
+                        .h(px(20.0))
+                        .px(px(8.0))
+                        .rounded(px(999.0))
+                        .bg(rgba(0xffffff12))
+                        .hover(|s| s.bg(rgba(0xffffff22)).text_color(theme::text_primary()))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pill_expanded = true;
+                            cx.notify();
+                        }))
+                        .child("控制台"),
+                )
+                .child(
+                    div()
+                        .id("pill-quick-disconnect")
+                        .cursor_pointer()
+                        .h(px(20.0))
+                        .px(px(8.0))
+                        .rounded(px(999.0))
+                        .bg(rgba(0xef444424))
+                        .hover(|s| s.bg(rgba(0xef44443d)))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(theme::red_text())
+                        .on_click(cx.listener(|this, _, window, _cx| {
+                            this.disconnect_and_close(window);
+                        }))
+                        .child("断开"),
+                )
         } else {
             div()
                 .id("stream-pill-expanded")
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(10.0))
-                .bg(rgba(0x16191feb))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(12.0))
+                .bg(rgba(0x11141beb))
                 .border_1()
-                .border_color(rgba(0xffffff2e))
+                .border_color(rgba(0xffffff26))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
                     this.set_overlay_hovered(*hovered);
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(theme::green()))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
                 .child(
                     div()
                         .px(px(4.0))
-                        .text_size(px(12.0))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
                         .child(title.clone()),
                 )
-                .child(div().w(px(1.0)).h(px(18.0)).bg(theme::border()))
+                .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
                 .child(pill_ctl_btn(
                     "btn-scene",
-                    if self.game_mode {
-                        "游戏模式"
-                    } else {
-                        "办公模式"
-                    },
+                    if self.game_mode { "游戏" } else { "办公" },
                     self.game_mode,
                     false,
                     cx.listener(|this, _, _, cx| {
@@ -668,9 +733,9 @@ impl Render for StreamViewport {
                 .child(pill_ctl_btn(
                     "btn-lock",
                     if self.manual_pointer_lock {
-                        "视角锁定: 开启"
+                        "锁定: 开"
                     } else {
-                        "视角锁定: 自动"
+                        "锁定: 自动"
                     },
                     self.bridge.is_pointer_locked(),
                     false,
@@ -681,7 +746,7 @@ impl Render for StreamViewport {
                 ))
                 .child(pill_ctl_btn(
                     "btn-shortcuts",
-                    "快捷键拦截",
+                    "热键拦截",
                     self.intercept_shortcuts,
                     false,
                     cx.listener(|this, _, _, cx| {
@@ -693,19 +758,19 @@ impl Render for StreamViewport {
                     div()
                         .id("btn-quality")
                         .cursor_pointer()
-                        .h(px(28.0))
-                        .px(px(10.0))
+                        .h(px(26.0))
+                        .px(px(9.0))
                         .rounded(px(6.0))
-                        .bg(theme::bg_surface())
+                        .bg(rgba(0xffffff0d))
                         .border_1()
-                        .border_color(theme::border())
+                        .border_color(rgba(0xffffff1c))
                         .hover(|s| {
-                            s.bg(theme::bg_surface_hover())
+                            s.bg(rgba(0xffffff1c))
                                 .text_color(theme::text_primary())
                         })
                         .flex()
                         .items_center()
-                        .text_size(px(12.0))
+                        .text_size(px(11.5))
                         .text_color(theme::text_secondary())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cycle_quality_preset();
@@ -715,7 +780,7 @@ impl Render for StreamViewport {
                 )
                 .child(pill_ctl_btn(
                     "btn-audio",
-                    if self.audio_muted { "已静音" } else { "声音" },
+                    if self.audio_muted { "静音" } else { "声音" },
                     !self.audio_muted && self.meta.negotiated.audio_opus_frame_ms > 0,
                     false,
                     cx.listener(|this, _, _, cx| {
@@ -735,7 +800,7 @@ impl Render for StreamViewport {
                 ))
                 .child(pill_ctl_btn(
                     "btn-cad",
-                    "Ctrl+Alt+Del",
+                    "CAD",
                     false,
                     false,
                     cx.listener(|this, _, _, _cx| {
@@ -744,7 +809,7 @@ impl Render for StreamViewport {
                 ))
                 .child(pill_ctl_btn(
                     "btn-hud",
-                    "HUD",
+                    "遥测",
                     self.show_hud,
                     false,
                     cx.listener(|this, _, _, cx| {
@@ -752,7 +817,7 @@ impl Render for StreamViewport {
                         cx.notify();
                     }),
                 ))
-                .child(div().w(px(1.0)).h(px(18.0)).bg(theme::border()))
+                .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
                 .child(pill_ctl_btn(
                     "btn-collapse",
                     "收起",
@@ -778,7 +843,7 @@ impl Render for StreamViewport {
         root = root.child(
             div()
                 .absolute()
-                .top(px(12.0))
+                .top(px(8.0))
                 .left_0()
                 .right_0()
                 .flex()
@@ -825,14 +890,14 @@ impl Render for StreamViewport {
                 div()
                     .id("stream-hud-card")
                     .absolute()
-                    .top(px(14.0))
-                    .right(px(14.0))
-                    .w(px(286.0))
-                    .p(px(12.0))
+                    .top(px(52.0))
+                    .right(px(12.0))
+                    .w(px(254.0))
+                    .p(px(11.0))
                     .rounded(px(10.0))
-                    .bg(rgba(0x16191fe0))
+                    .bg(rgba(0x11141be6))
                     .border_1()
-                    .border_color(rgba(0xffffff2e))
+                    .border_color(rgba(0xffffff24))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -922,25 +987,25 @@ fn pill_ctl_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let (bg, border, text): (Hsla, Hsla, Hsla) = if danger {
-        (rgba(0xef444426).into(), rgba(0xef444466).into(), theme::red_text())
+        (rgba(0xef444424).into(), rgba(0xef444455).into(), theme::red_text())
     } else if active {
-        (rgba(0x3b82f62e).into(), theme::accent(), theme::text_primary())
+        (rgba(0x3b82f636).into(), rgba(0x60a5fa99).into(), theme::text_primary())
     } else {
-        (theme::bg_surface(), theme::border(), theme::text_secondary())
+        (rgba(0xffffff0d).into(), rgba(0xffffff1a).into(), theme::text_secondary())
     };
     div()
         .id(id)
         .cursor_pointer()
-        .h(px(28.0))
-        .px(px(10.0))
+        .h(px(26.0))
+        .px(px(9.0))
         .rounded(px(6.0))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .hover(|s| s.bg(theme::bg_surface_hover()).text_color(theme::text_primary()))
+        .hover(|s| s.bg(rgba(0xffffff1c)).text_color(theme::text_primary()))
         .flex()
         .items_center()
-        .text_size(px(12.0))
+        .text_size(px(11.5))
         .text_color(text)
         .on_click(on_click)
         .child(label)

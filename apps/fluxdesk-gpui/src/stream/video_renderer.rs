@@ -31,7 +31,7 @@ mod win32_impl {
 
     use anyhow::{Context, Result};
     use fluxdesk_core::{D3D11DecodedFrame, DecodedVideoFrame};
-    use tracing::{debug, warn};
+    use tracing::{debug, info, warn};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{
@@ -45,9 +45,9 @@ mod win32_impl {
         D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
         D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP,
         D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
-        D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-        ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-        ID3D11VertexShader,
+        D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+        ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+        ID3D11Texture2D, ID3D11VertexShader,
     };
     use windows::Win32::Graphics::DirectComposition::{
         DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -128,6 +128,7 @@ float4 main(VSOut input) : SV_TARGET {
         device_raw: usize,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
+        multithread: Option<ID3D11Multithread>,
         comp_device: IDCompositionDevice,
         comp_target: IDCompositionTarget,
         _comp_visual: IDCompositionVisual,
@@ -167,6 +168,10 @@ float4 main(VSOut input) : SV_TARGET {
         last_uv_max: (f32, f32),
         pipeline: Option<PipelineState>,
         render_us_ema: AtomicU32,
+        last_diag_at: Instant,
+        diag_ok: u32,
+        diag_last_sub: u32,
+        diag_last_hr: i32,
     }
 
     unsafe impl Send for DirectCompositionVideoLayer {}
@@ -187,6 +192,10 @@ float4 main(VSOut input) : SV_TARGET {
                 last_uv_max: (1.0, 1.0),
                 pipeline,
                 render_us_ema: AtomicU32::new(0),
+                last_diag_at: Instant::now(),
+                diag_ok: 0,
+                diag_last_sub: 0,
+                diag_last_hr: 0,
             };
             layer.clear_matte()?;
             Ok(layer)
@@ -244,6 +253,7 @@ float4 main(VSOut input) : SV_TARGET {
             }
         }
 
+        #[allow(dead_code)]
         pub fn video_rect(&self) -> (f32, f32, f32, f32) {
             compute_contain_rect(self.client_w, self.client_h, self.video_w, self.video_h)
         }
@@ -302,6 +312,9 @@ float4 main(VSOut input) : SV_TARGET {
 
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { frame.texture.GetDesc(&mut src_desc) };
+            if src_desc.Format != DXGI_FORMAT_NV12 {
+                anyhow::bail!("unexpected D3D11 decoded texture format: {:?}", src_desc.Format);
+            }
             let tex_w = src_desc.Width.max(2);
             let tex_h = src_desc.Height.max(2);
 
@@ -313,6 +326,9 @@ float4 main(VSOut input) : SV_TARGET {
                 .context("nv12 staging srv texture missing")?;
 
             unsafe {
+                if let Some(mt) = &p.multithread {
+                    mt.Enter();
+                }
                 p.context.CopySubresourceRegion(
                     dst_tex,
                     0,
@@ -323,7 +339,12 @@ float4 main(VSOut input) : SV_TARGET {
                     frame.subresource_index,
                     None,
                 );
+                if let Some(mt) = &p.multithread {
+                    mt.Leave();
+                }
             }
+            self.diag_last_sub = frame.subresource_index;
+            self.diag_ok = self.diag_ok.saturating_add(1);
 
             self.video_w = frame.width.max(1);
             self.video_h = frame.height.max(1);
@@ -333,7 +354,23 @@ float4 main(VSOut input) : SV_TARGET {
             let uv_max_y = (uv_y - 0.5 / tex_h as f32).max(0.0);
             self.last_uv_scale = (uv_x, uv_y);
             self.last_uv_max = (uv_max_x, uv_max_y);
-            self.draw_current_nv12(uv_x, uv_y, uv_max_x, uv_max_y)
+            let res = self.draw_current_nv12(uv_x, uv_y, uv_max_x, uv_max_y);
+            if self.last_diag_at.elapsed() >= std::time::Duration::from_secs(2) {
+                self.last_diag_at = Instant::now();
+                info!(
+                    "client render stats (2s): ok={} sub={} present_hr=0x{:08x} ren={:.1}ms video={}x{} client={}x{}",
+                    self.diag_ok,
+                    self.diag_last_sub,
+                    self.diag_last_hr as u32,
+                    self.render_us_ema.load(Ordering::Relaxed) as f32 / 1000.0,
+                    self.video_w,
+                    self.video_h,
+                    self.client_w,
+                    self.client_h
+                );
+                self.diag_ok = 0;
+            }
+            res
         }
 
         fn render_cpu_nv12(&mut self, width: u32, height: u32, data: &[u8]) -> Result<()> {
@@ -397,43 +434,56 @@ float4 main(VSOut input) : SV_TARGET {
             }];
 
             unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                p.context
-                    .Map(&p.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                    .context("map video constant buffer")?;
-                let params = VideoParamsCbuf {
-                    uv_scale: [uv_x, uv_y],
-                    uv_max: [uv_max_x, uv_max_y],
-                };
-                std::ptr::copy_nonoverlapping(
-                    &params as *const VideoParamsCbuf as *const u8,
-                    mapped.pData.cast(),
-                    size_of::<VideoParamsCbuf>(),
-                );
-                p.context.Unmap(&p.cbuffer, 0);
+                if let Some(mt) = &p.multithread {
+                    mt.Enter();
+                }
+                let draw_res = (|| -> Result<()> {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    p.context
+                        .Map(&p.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                        .context("map video constant buffer")?;
+                    let params = VideoParamsCbuf {
+                        uv_scale: [uv_x, uv_y],
+                        uv_max: [uv_max_x, uv_max_y],
+                    };
+                    std::ptr::copy_nonoverlapping(
+                        &params as *const VideoParamsCbuf as *const u8,
+                        mapped.pData.cast(),
+                        size_of::<VideoParamsCbuf>(),
+                    );
+                    p.context.Unmap(&p.cbuffer, 0);
 
-                let ctx = &p.context;
-                ctx.ClearRenderTargetView(rtv, &MATTE_BG_RGBA);
-                let rtvs = [Some(rtv.clone())];
-                ctx.OMSetRenderTargets(Some(&rtvs), None);
-                ctx.RSSetViewports(Some(&viewport));
-                ctx.IASetInputLayout(None);
-                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                ctx.VSSetShader(&p.vs, None);
-                let cbufs = [Some(p.cbuffer.clone())];
-                ctx.VSSetConstantBuffers(0, Some(&cbufs));
-                ctx.PSSetShader(&p.ps, None);
-                ctx.PSSetConstantBuffers(0, Some(&cbufs));
-                let srvs = [Some(y_srv.clone()), Some(uv_srv.clone())];
-                ctx.PSSetShaderResources(0, Some(&srvs));
-                let samplers = [Some(p.sampler.clone())];
-                ctx.PSSetSamplers(0, Some(&samplers));
-                ctx.Draw(3, 0);
+                    let ctx = &p.context;
+                    ctx.ClearRenderTargetView(rtv, &MATTE_BG_RGBA);
+                    let rtvs = [Some(rtv.clone())];
+                    ctx.OMSetRenderTargets(Some(&rtvs), None);
+                    ctx.RSSetViewports(Some(&viewport));
+                    ctx.IASetInputLayout(None);
+                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx.VSSetShader(&p.vs, None);
+                    let cbufs = [Some(p.cbuffer.clone())];
+                    ctx.VSSetConstantBuffers(0, Some(&cbufs));
+                    ctx.PSSetShader(&p.ps, None);
+                    ctx.PSSetConstantBuffers(0, Some(&cbufs));
+                    let srvs = [Some(y_srv.clone()), Some(uv_srv.clone())];
+                    ctx.PSSetShaderResources(0, Some(&srvs));
+                    let samplers = [Some(p.sampler.clone())];
+                    ctx.PSSetSamplers(0, Some(&samplers));
+                    ctx.Draw(3, 0);
 
-                let empty_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
-                ctx.PSSetShaderResources(0, Some(&empty_srvs));
+                    let empty_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                    ctx.PSSetShaderResources(0, Some(&empty_srvs));
+                    Ok(())
+                })();
+                if let Some(mt) = &p.multithread {
+                    mt.Leave();
+                }
+                draw_res?;
 
-                p.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+                let present_hr = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                self.diag_last_hr = present_hr.0;
+                present_hr.ok()?;
+                let _ = p.comp_device.Commit();
             }
             Ok(())
         }
@@ -468,7 +518,7 @@ float4 main(VSOut input) : SV_TARGET {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -537,10 +587,17 @@ float4 main(VSOut input) : SV_TARGET {
                 out.context("CreateBuffer returned None")?
             };
 
+            let multithread = device.cast::<ID3D11Multithread>().ok();
+            if let Some(mt) = &multithread {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+            }
             Ok(Self {
                 device_raw,
                 device,
                 context,
+                multithread,
                 comp_device,
                 comp_target,
                 _comp_visual,
@@ -917,6 +974,7 @@ pub struct NativeVideoRenderer {
     inner: metal_impl::MetalDualLayerRenderer,
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     client_size: (u32, u32),
+    last_video_size: (u32, u32),
 }
 
 impl NativeVideoRenderer {
@@ -925,6 +983,7 @@ impl NativeVideoRenderer {
         let hwnd = windows::Win32::Foundation::HWND(hwnd_isize as *mut std::ffi::c_void);
         Ok(Self {
             inner: win32_impl::DirectCompositionVideoLayer::new(hwnd, client_w, client_h)?,
+            last_video_size: (0, 0),
         })
     }
 
@@ -932,6 +991,7 @@ impl NativeVideoRenderer {
     pub fn from_raw_hwnd(ns_view_isize: isize, client_w: u32, client_h: u32) -> Result<Self> {
         Ok(Self {
             inner: metal_impl::MetalDualLayerRenderer::new(ns_view_isize, client_w, client_h)?,
+            last_video_size: (0, 0),
         })
     }
 
@@ -939,6 +999,7 @@ impl NativeVideoRenderer {
     pub fn from_raw_hwnd(_hwnd_isize: isize, client_w: u32, client_h: u32) -> Result<Self> {
         Ok(Self {
             client_size: (client_w.max(1), client_h.max(1)),
+            last_video_size: (0, 0),
         })
     }
 
@@ -952,10 +1013,22 @@ impl NativeVideoRenderer {
     }
 
     pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
+        match frame {
+            #[cfg(target_os = "windows")]
+            DecodedVideoFrame::D3D11(f) => self.last_video_size = (f.width.max(1), f.height.max(1)),
+            DecodedVideoFrame::CpuNv12 { width, height, .. }
+            | DecodedVideoFrame::GpuTexture { width, height, .. } => {
+                self.last_video_size = ((*width).max(1), (*height).max(1));
+            }
+        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.inner.render_frame(frame);
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = frame;
+    }
+
+    pub fn video_size(&self) -> (u32, u32) {
+        self.last_video_size
     }
 
     pub fn video_rect(&self) -> (f32, f32, f32, f32) {

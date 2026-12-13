@@ -36,6 +36,7 @@ pub enum BackendCommand {
         preset: Option<StreamPreset>,
     },
     DisconnectStream,
+    #[allow(dead_code)]
     PairDevice(DeviceSnapshot),
     RespondPair {
         request_id: String,

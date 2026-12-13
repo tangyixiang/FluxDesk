@@ -70,12 +70,7 @@ fn open_or_focus_main_window(backend: BackendHandle, keep_alive_in_tray: bool, c
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
 
     let backend = BackendHandle::spawn().expect("failed to initialize FluxDesk backend engine");
 

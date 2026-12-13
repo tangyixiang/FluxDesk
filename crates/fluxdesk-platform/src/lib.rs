@@ -1,5 +1,6 @@
 pub mod desktop;
 pub mod display;
+pub mod logging;
 pub mod network;
 pub mod paths;
 pub mod permissions;
@@ -7,6 +8,8 @@ pub mod power;
 pub mod privacy;
 pub mod process;
 pub mod secrets;
+
+pub use logging::{init_daily_file_logging, DailyFileLogMakeWriter};
 
 pub use desktop::{
     SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,

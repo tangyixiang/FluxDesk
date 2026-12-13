@@ -17,6 +17,10 @@ pub struct ClipboardSink {
 }
 
 impl ClipboardSink {
+    pub fn shared_hash(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.last_hash)
+    }
+
     fn should_apply(&self, sha256: &str) -> bool {
         self.last_hash
             .lock()
@@ -71,21 +75,34 @@ pub fn spawn_clipboard_watcher(
     origin_device_id: String,
     tx: mpsc::UnboundedSender<ClipboardPayload>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_clipboard_watcher_with_hash(origin_device_id, tx, Arc::new(Mutex::new(None)))
+}
+
+/// Spawn a local clipboard watcher sharing a `last_hash` cell with `ClipboardSink` so incoming
+/// remote clipboard writes are not echoed back to the peer.
+pub fn spawn_clipboard_watcher_with_hash(
+    origin_device_id: String,
+    tx: mpsc::UnboundedSender<ClipboardPayload>,
+    shared_hash: Arc<Mutex<Option<String>>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_hash: Option<String> = None;
         let mut ticker = tokio::time::interval(Duration::from_millis(600));
         loop {
             ticker.tick().await;
             let origin = origin_device_id.clone();
-            let prev_hash = last_hash.clone();
+            let prev_hash = shared_hash.lock().ok().and_then(|g| g.clone());
             let snapshot = tokio::task::spawn_blocking(move || read_clipboard_payload(origin, prev_hash))
                 .await
                 .ok()
                 .flatten();
 
             if let Some((payload, sha)) = snapshot {
-                last_hash = Some(sha);
-                let _ = tx.send(payload);
+                if let Ok(mut g) = shared_hash.lock() {
+                    *g = Some(sha);
+                }
+                if tx.send(payload).is_err() {
+                    break;
+                }
             }
         }
     })

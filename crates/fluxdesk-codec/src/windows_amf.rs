@@ -14,22 +14,49 @@ use crate::windows_csc::{CscOutputFormat, D3D11ColorConverter};
 use crate::{EncodedVideoFrame, EncoderConfig, VideoEncoder};
 
 const AMF_OK: i32 = 0;
-const AMF_REPEAT: i32 = 1;
+const AMF_EOF: i32 = 23;
+const AMF_REPEAT: i32 = 24;
+const AMF_INPUT_FULL: i32 = 25;
 const AMF_VARIANT_INT64: u32 = 2;
 const AMF_SURFACE_NV12: u32 = 1;
 const AMF_SURFACE_P010: u32 = 10;
 
-// Standard MIT AMD AMF C-API vtable entrypoints (`amfrt64.dll`).
+// Standard MIT AMD AMF C-API vtable indices (`amfrt64.dll`).
+// AMFInterface: Acquire=0, Release=1, QueryInterface=2
+const VTBL_AMF_RELEASE: usize = 1;
+// AMFFactory: CreateContext=0, CreateComponent=1
+const VTBL_FACTORY_CREATE_CONTEXT: usize = 0;
+const VTBL_FACTORY_CREATE_COMPONENT: usize = 1;
+// AMFPropertyStorage: SetProperty=3..RemoveObserver=12
+const VTBL_PROP_SET_PROPERTY: usize = 3;
+// AMFContext: Terminate=13, DX9(14..17), InitDX11=18..UnlockDX11=21,
+// OpenCL(22..29), OpenGL(30..34), XV(35..38), Gralloc(39..42),
+// AllocBuffer=43..CreateSurfaceFromDX9Native=48, CreateSurfaceFromDX11Native=49
+const VTBL_CONTEXT_TERMINATE: usize = 13;
+const VTBL_CONTEXT_INIT_DX11: usize = 18;
+const VTBL_CONTEXT_CREATE_SURFACE_FROM_DX11_NATIVE: usize = 49;
+// AMFComponent: AMFPropertyStorageEx(13..16), Init=17, ReInit=18, Terminate=19, Drain=20, Flush=21,
+// SubmitInput=22, QueryOutput=23
+const VTBL_COMPONENT_INIT: usize = 17;
+const VTBL_COMPONENT_TERMINATE: usize = 19;
+const VTBL_COMPONENT_SUBMIT_INPUT: usize = 22;
+const VTBL_COMPONENT_QUERY_OUTPUT: usize = 23;
+// AMFBuffer: AMFData(13..22), SetSize=23, GetSize=24, GetNative=25
+const VTBL_BUFFER_GET_SIZE: usize = 24;
+const VTBL_BUFFER_GET_NATIVE: usize = 25;
+
+// Standard MIT AMD AMF C-API exports (`amfrt64.dll`).
 type AmfQueryVersionFn = unsafe extern "C" fn(version: *mut u64) -> i32;
 type AmfInitFn = unsafe extern "C" fn(version: u64, factory: *mut *mut c_void) -> i32;
 
+// Exact 24-byte `AMFVariantStruct` layout on x64 Windows (4-byte enum + 4-byte pad + 16-byte union).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AmfVariant {
     ty: u32,
     _pad: u32,
     val_i64: i64,
-    _extra: [u64; 2],
+    _union_tail: u64,
 }
 
 impl AmfVariant {
@@ -38,7 +65,7 @@ impl AmfVariant {
             ty: AMF_VARIANT_INT64,
             _pad: 0,
             val_i64: v,
-            _extra: [0; 2],
+            _union_tail: 0,
         }
     }
 }
@@ -123,7 +150,8 @@ unsafe fn amf_release(obj: *mut c_void) {
         return;
     }
     unsafe {
-        let f: extern "C" fn(*mut c_void) -> i64 = std::mem::transmute(*vtbl_ptr(obj).add(1));
+        let f: extern "C" fn(*mut c_void) -> i64 =
+            std::mem::transmute(*vtbl_ptr(obj).add(VTBL_AMF_RELEASE));
         let _ = f(obj);
     }
 }
@@ -132,9 +160,8 @@ unsafe fn amf_set_property_i64(prop_storage: *mut c_void, name: &str, value: i64
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let var = AmfVariant::from_i64(value);
     unsafe {
-        // AMFPropertyStorage::SetProperty is at vtable index 3 (Acquire=0, Release=1, QueryInterface=2, SetProperty=3)
         let f: extern "C" fn(*mut c_void, *const u16, AmfVariant) -> i32 =
-            std::mem::transmute(*vtbl_ptr(prop_storage).add(3));
+            std::mem::transmute(*vtbl_ptr(prop_storage).add(VTBL_PROP_SET_PROPERTY));
         f(prop_storage, wide.as_ptr(), var)
     }
 }
@@ -154,9 +181,15 @@ impl Drop for AmfSession {
     fn drop(&mut self) {
         unsafe {
             if !self.encoder.is_null() {
+                let term: extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(self.encoder).add(VTBL_COMPONENT_TERMINATE));
+                let _ = term(self.encoder);
                 amf_release(self.encoder);
             }
             if !self.context.is_null() {
+                let term: extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(self.context).add(VTBL_CONTEXT_TERMINATE));
+                let _ = term(self.context);
                 amf_release(self.context);
             }
         }
@@ -168,8 +201,9 @@ impl Drop for AmfSession {
 /// periodic Intra Refresh, 4-slice output, and instant online bitrate/FPS reconfiguration.
 pub struct AmfD3D11Encoder {
     config: EncoderConfig,
-    lib: AmfLibrary,
+    // Drop `session` (AMF encoder/context COM objects) before `lib` calls `FreeLibrary`.
     session: Option<AmfSession>,
+    lib: AmfLibrary,
 }
 
 unsafe impl Send for AmfD3D11Encoder {}
@@ -177,8 +211,52 @@ unsafe impl Send for AmfD3D11Encoder {}
 impl AmfD3D11Encoder {
     pub fn new(config: EncoderConfig) -> Result<Self> {
         let lib = AmfLibrary::load()?;
+        let comp_name = Self::component_name(config.codec)?;
+        let comp_w: Vec<u16> = comp_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+        // Probe whether this GPU actually supports the requested codec component
+        // up front so `create_encoder_with_preference` can fall back cleanly to MFT.
+        unsafe {
+            let mut probe_ctx: *mut c_void = null_mut();
+            let create_ctx: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vtbl_ptr(lib.factory).add(VTBL_FACTORY_CREATE_CONTEXT));
+            let rc_ctx = create_ctx(lib.factory, &mut probe_ctx);
+            if rc_ctx != AMF_OK || probe_ctx.is_null() {
+                bail!("AMFFactory::CreateContext failed during probe: rc={rc_ctx}");
+            }
+            let init_dx11: extern "C" fn(*mut c_void, *mut c_void, u32) -> i32 =
+                std::mem::transmute(*vtbl_ptr(probe_ctx).add(VTBL_CONTEXT_INIT_DX11));
+            let rc_dx11 = init_dx11(probe_ctx, null_mut(), 0);
+            let mut probe_comp: *mut c_void = null_mut();
+            let rc_comp = if rc_dx11 == AMF_OK {
+                let create_comp: extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const u16,
+                    *mut *mut c_void,
+                ) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(lib.factory).add(VTBL_FACTORY_CREATE_COMPONENT));
+                create_comp(lib.factory, probe_ctx, comp_w.as_ptr(), &mut probe_comp)
+            } else {
+                rc_dx11
+            };
+            if !probe_comp.is_null() {
+                let term: extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(probe_comp).add(VTBL_COMPONENT_TERMINATE));
+                let _ = term(probe_comp);
+                amf_release(probe_comp);
+            }
+            let term_ctx: extern "C" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*vtbl_ptr(probe_ctx).add(VTBL_CONTEXT_TERMINATE));
+            let _ = term_ctx(probe_ctx);
+            amf_release(probe_ctx);
+            if rc_comp != AMF_OK {
+                bail!("AMD AMF component {comp_name} unavailable on GPU: rc={rc_comp}");
+            }
+        }
+
         info!(
-            "AMD AMF runtime loaded (ver=0x{:x}) for {:?} {}x{}@{}fps",
+            "AMD AMF runtime loaded (ver=0x{:x}, component={comp_name}) for {:?} {}x{}@{}fps",
             lib.version, config.codec, config.width, config.height, config.fps
         );
         Ok(Self {
@@ -191,8 +269,8 @@ impl AmfD3D11Encoder {
     fn component_name(codec: VideoCodec) -> Result<&'static str> {
         match codec {
             VideoCodec::H264 => Ok("AMFVideoEncoderVCE_AVC"),
-            VideoCodec::Hevc => Ok("AMFVideoEncoder_HEVC"),
-            VideoCodec::Av1 => Ok("AMFVideoEncoder_AV1"),
+            VideoCodec::Hevc => Ok("AMFVideoEncoderHW_HEVC"),
+            VideoCodec::Av1 => Ok("AMFVideoEncoderHW_AV1"),
             other => bail!("AMD AMF does not support hardware encoding for {other:?}"),
         }
     }
@@ -221,32 +299,41 @@ impl AmfD3D11Encoder {
         let mut amf_ctx: *mut c_void = null_mut();
         let rc = unsafe {
             let create_ctx: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*vtbl_ptr(self.lib.factory).add(0));
+                std::mem::transmute(*vtbl_ptr(self.lib.factory).add(VTBL_FACTORY_CREATE_CONTEXT));
             create_ctx(self.lib.factory, &mut amf_ctx)
         };
         if rc != AMF_OK || amf_ctx.is_null() {
             bail!("AMFFactory::CreateContext failed: rc={rc}");
         }
 
-        // AMFContext::InitDX11 (vtbl idx 17 in AMF 1.4.x)
         let rc_dx11 = unsafe {
             let init_dx11: extern "C" fn(*mut c_void, *mut c_void, u32) -> i32 =
-                std::mem::transmute(*vtbl_ptr(amf_ctx).add(17));
+                std::mem::transmute(*vtbl_ptr(amf_ctx).add(VTBL_CONTEXT_INIT_DX11));
             init_dx11(amf_ctx, device.as_raw(), 0)
         };
         if rc_dx11 != AMF_OK {
-            unsafe { amf_release(amf_ctx) };
+            unsafe {
+                let term: extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(amf_ctx).add(VTBL_CONTEXT_TERMINATE));
+                let _ = term(amf_ctx);
+                amf_release(amf_ctx);
+            }
             bail!("AMFContext::InitDX11 failed: rc={rc_dx11}");
         }
 
         let mut encoder: *mut c_void = null_mut();
         let rc_comp = unsafe {
             let create_comp: extern "C" fn(*mut c_void, *mut c_void, *const u16, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*vtbl_ptr(self.lib.factory).add(1));
+                std::mem::transmute(*vtbl_ptr(self.lib.factory).add(VTBL_FACTORY_CREATE_COMPONENT));
             create_comp(self.lib.factory, amf_ctx, comp_w.as_ptr(), &mut encoder)
         };
         if rc_comp != AMF_OK || encoder.is_null() {
-            unsafe { amf_release(amf_ctx) };
+            unsafe {
+                let term: extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(amf_ctx).add(VTBL_CONTEXT_TERMINATE));
+                let _ = term(amf_ctx);
+                amf_release(amf_ctx);
+            }
             bail!("AMFFactory::CreateComponent({comp_name}) failed: rc={rc_comp}");
         }
 
@@ -286,12 +373,14 @@ impl AmfD3D11Encoder {
                 );
             }
 
-            // AMFComponent::Init(format, width, height) at vtbl idx 16
             let init_fn: extern "C" fn(*mut c_void, u32, i32, i32) -> i32 =
-                std::mem::transmute(*vtbl_ptr(encoder).add(16));
+                std::mem::transmute(*vtbl_ptr(encoder).add(VTBL_COMPONENT_INIT));
             let rc_init = init_fn(encoder, amf_fmt, aligned_w as i32, aligned_h as i32);
             if rc_init != AMF_OK {
                 amf_release(encoder);
+                let term: extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(amf_ctx).add(VTBL_CONTEXT_TERMINATE));
+                let _ = term(amf_ctx);
                 amf_release(amf_ctx);
                 bail!("AMFComponent::Init failed: rc={rc_init}");
             }
@@ -346,11 +435,13 @@ impl VideoEncoder for AmfD3D11Encoder {
             sess.csc
                 .convert(&d3d.texture, d3d.format, d3d.rotation, target_w, target_h)?;
 
-        // Wrap D3D11 texture zero-copy into AMFSurface via AMFContext::CreateSurfaceFromDX11Native (vtbl idx 22)
+        // Wrap D3D11 texture zero-copy into AMFSurface via AMFContext::CreateSurfaceFromDX11Native
         let mut surface: *mut c_void = null_mut();
         let rc_wrap = unsafe {
             let wrap_fn: extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void, *mut c_void) -> i32 =
-                std::mem::transmute(*vtbl_ptr(sess.context).add(22));
+                std::mem::transmute(
+                    *vtbl_ptr(sess.context).add(VTBL_CONTEXT_CREATE_SURFACE_FROM_DX11_NATIVE),
+                );
             wrap_fn(sess.context, yuv_tex.as_raw(), &mut surface, null_mut())
         };
         if rc_wrap != AMF_OK || surface.is_null() {
@@ -368,33 +459,61 @@ impl VideoEncoder for AmfD3D11Encoder {
             }
         }
 
-        // AMFComponent::SubmitInput (vtbl idx 23) & QueryOutput (vtbl idx 24)
-        let rc_sub = unsafe {
+        let mut rc_sub = unsafe {
             let submit: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
-                std::mem::transmute(*vtbl_ptr(sess.encoder).add(23));
+                std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_SUBMIT_INPUT));
             submit(sess.encoder, surface)
         };
+        if rc_sub == AMF_INPUT_FULL {
+            // Drain one pending output buffer first before retrying submission.
+            let mut drain_buf: *mut c_void = null_mut();
+            let rc_drain = unsafe {
+                let query: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_QUERY_OUTPUT));
+                query(sess.encoder, &mut drain_buf)
+            };
+            if rc_drain == AMF_OK && !drain_buf.is_null() {
+                unsafe { amf_release(drain_buf) };
+            }
+            rc_sub = unsafe {
+                let submit: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_SUBMIT_INPUT));
+                submit(sess.encoder, surface)
+            };
+        }
         unsafe { amf_release(surface) };
         if rc_sub != AMF_OK && rc_sub != AMF_REPEAT {
             bail!("AMFComponent::SubmitInput failed: rc={rc_sub}");
         }
 
         let mut out_data: *mut c_void = null_mut();
-        let rc_out = unsafe {
-            let query: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*vtbl_ptr(sess.encoder).add(24));
-            query(sess.encoder, &mut out_data)
-        };
-        if rc_out != AMF_OK || out_data.is_null() {
+        let poll_attempts = if force_idr { 30 } else { 4 };
+        for attempt in 0..poll_attempts {
+            let rc_out = unsafe {
+                let query: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_QUERY_OUTPUT));
+                query(sess.encoder, &mut out_data)
+            };
+            if rc_out == AMF_OK && !out_data.is_null() {
+                break;
+            }
+            if rc_out != AMF_REPEAT || attempt + 1 >= poll_attempts {
+                if rc_out != AMF_REPEAT && rc_out != AMF_EOF {
+                    bail!("AMFComponent::QueryOutput failed: rc={rc_out}");
+                }
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if out_data.is_null() {
             return Ok(None);
         }
 
-        // AMFBuffer::GetNative (vtbl idx 19) & GetSize (vtbl idx 20)
         let bytes = unsafe {
             let get_native: extern "C" fn(*mut c_void) -> *const u8 =
-                std::mem::transmute(*vtbl_ptr(out_data).add(19));
+                std::mem::transmute(*vtbl_ptr(out_data).add(VTBL_BUFFER_GET_NATIVE));
             let get_size: extern "C" fn(*mut c_void) -> usize =
-                std::mem::transmute(*vtbl_ptr(out_data).add(20));
+                std::mem::transmute(*vtbl_ptr(out_data).add(VTBL_BUFFER_GET_SIZE));
             let ptr = get_native(out_data);
             let len = get_size(out_data);
             let v = if !ptr.is_null() && len > 0 {
@@ -451,5 +570,117 @@ impl VideoEncoder for AmfD3D11Encoder {
         self.config.bitrate_kbps = bitrate_kbps;
         self.session = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxdesk_capture::{CapturePixelFormat, D3D11CapturedFrame};
+    use fluxdesk_proto::ChromaSubsampling;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
+        ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn amf_d3d11_encodes_live_rgba_frame_when_runtime_present() {
+        if !probe_amf_dll_present() {
+            return;
+        }
+        let width = 320u32;
+        let height = 240u32;
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .expect("create hardware D3D11 device for AMF test");
+        }
+        let device = device.expect("D3D11 device");
+        let context = context.expect("D3D11 context");
+
+        let pixels = vec![0x7fu8; (width * height * 4) as usize];
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr() as *const _,
+            SysMemPitch: width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex))
+                .expect("create BGRA test texture");
+        }
+        let tex = tex.expect("BGRA texture");
+
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let mut enc = AmfD3D11Encoder::new(EncoderConfig {
+                codec,
+                width,
+                height,
+                fps: 60,
+                bitrate_kbps: 2000,
+                hdr: false,
+                chroma: ChromaSubsampling::Yuv420,
+                intra_refresh: true,
+                slices: 4,
+            })
+            .expect("create AmfD3D11Encoder");
+
+            let mut encoded = None;
+            for i in 0..5 {
+                let frame = CapturedFrame::D3D11(D3D11CapturedFrame {
+                    device: device.clone(),
+                    context: context.clone(),
+                    texture: tex.clone(),
+                    width,
+                    height,
+                    format: CapturePixelFormat::Bgra8Unorm,
+                    rotation: CaptureRotation::Identity,
+                    pts_us: (i as u64) * 16_666,
+                    dirty_rect_count: 1,
+                });
+                if let Some(pkt) = enc.encode(&frame, i == 0).expect("AMF encode frame") {
+                    encoded = Some(pkt);
+                    break;
+                }
+            }
+            let pkt = encoded.expect("AMF must output an encoded bitstream packet");
+            assert!(
+                pkt.data.starts_with(&[0, 0, 0, 1]) || pkt.data.starts_with(&[0, 0, 1]),
+                "unexpected {:?} Annex-B start code: {:02x?}",
+                codec,
+                &pkt.data[..pkt.data.len().min(16)]
+            );
+        }
     }
 }

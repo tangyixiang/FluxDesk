@@ -594,7 +594,13 @@ async fn handle_incoming_quic_session(
             }
         }
         msg_res = sess.recv_control() => {
-            let Ok(first_msg) = msg_res else { return; };
+            let first_msg = match msg_res {
+                Ok(m) => m,
+                Err(err) => {
+                    warn!("incoming QUIC control read failed for {peer_name} ({peer_id}): {err:#}");
+                    return;
+                }
+            };
             match first_msg {
                 ControlMessage::PairRequest {
                     request_id,
@@ -628,6 +634,7 @@ async fn handle_incoming_quic_session(
                         c.admit_controller(&peer_id, &peer_name, route, take_over, Instant::now())
                     });
                     let Some(Ok((_sid, preempted_by))) = admit_res else {
+                        warn!("rejecting PrepareStream from {peer_name} ({peer_id}): active session refuses preemption");
                         let _ = sess.send_control(&ControlMessage::StreamFailed {
                             session_id,
                             reason: "another controller is active and preemption is disabled".to_string(),
@@ -654,17 +661,26 @@ async fn handle_incoming_quic_session(
                         *ln = Some((negotiated.clone(), spec.game_mode));
                     }
 
-                    if sess.send_control(&ControlMessage::StreamReady {
+                    if let Err(err) = sess.send_control(&ControlMessage::StreamReady {
                         session_id: session_id.clone(),
                         quic_port,
                         negotiated: negotiated.clone(),
                         virtual_display_id: None,
-                    }).await.is_err() {
+                    }).await {
+                        warn!("failed to send StreamReady to {peer_name} ({peer_id}): {err:#}");
                         if let Ok(mut c) = coord.lock() {
                             c.close(CloseReason::PeerClosed);
                         }
                         return;
                     }
+                    info!(
+                        "host launching streaming pipeline for {peer_name} ({peer_id}): session_id={} {:?} {}x{}@{}fps",
+                        session_id,
+                        negotiated.selected_codec.codec,
+                        negotiated.width,
+                        negotiated.height,
+                        negotiated.fps
+                    );
 
                     launch_host_pipeline(
                         sess,
@@ -906,5 +922,357 @@ fn default_fallback_answer(route: RouteKind) -> MediaCapabilityAnswer {
             RouteKind::LanDirect => 1452,
             RouteKind::EasyTierP2p | RouteKind::EasyTierRelay | RouteKind::Offline => 1260,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mux::{QuicPathProfile, connect_quic_session};
+    use std::net::SocketAddr;
+
+    fn test_capabilities(device_id: &str, name: &str) -> NodeCapabilities {
+        NodeCapabilities {
+            device_id: device_id.to_string(),
+            hostname: name.to_string(),
+            os: OsKind::current(),
+            arch: std::env::consts::ARCH.to_string(),
+            control_port: 0,
+            quic_port: 0,
+            host_enabled: true,
+            virtual_display_supported: false,
+            displays: Vec::new(),
+            media: MediaCapabilityOffer {
+                supported_codecs: vec![VideoCodecCap {
+                    codec: VideoCodec::H264,
+                    bit_depth: 8,
+                    chroma: ChromaSubsampling::Yuv420,
+                    hardware: true,
+                }],
+                ..Default::default()
+            },
+            lan_addrs: vec!["127.0.0.1".to_string()],
+            versions: RuntimeVersions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_prepare_stream_handshake_and_pipeline_stay_alive_without_pairing() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("debug")
+            .with_test_writer()
+            .try_init();
+        let host_id = DeviceIdentity::generate();
+        let client_id = DeviceIdentity::generate();
+        let host_caps = test_capabilities(host_id.device_id(), "host-loopback");
+        let client_caps = test_capabilities(client_id.device_id(), "client-loopback");
+
+        let (sess_tx, sess_rx) = oneshot::channel::<UnifiedQuicSession>();
+        let sess_tx = Arc::new(Mutex::new(Some(sess_tx)));
+        let host_caps_srv = host_caps.clone();
+
+        let srv = QuicServer::start(
+            &host_id,
+            "host-loopback",
+            0,
+            "loopback-net".to_string(),
+            "loopback-secret".to_string(),
+            Arc::new(move || host_caps_srv.clone()),
+            Arc::new(move |sess| {
+                if let Some(ch) = sess_tx.lock().unwrap().take() {
+                    let _ = ch.send(sess);
+                }
+            }),
+        )
+        .await
+        .expect("start loopback QuicServer");
+        let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), srv.listen_addr().port());
+
+        let server_task = tokio::spawn(async move {
+            let mut sess = sess_rx
+                .await
+                .expect("authenticate client mTLS + HMAC without prior pairing");
+            let msg = sess.recv_control().await.expect("recv PrepareStream");
+            let ControlMessage::PrepareStream { session_id, spec } = msg else {
+                panic!("unexpected first message: {msg:?}");
+            };
+            let negotiated = negotiate_media_intersection(
+                &host_caps,
+                &sess.peer_capabilities,
+                &spec,
+                RouteKind::LanDirect,
+            );
+            sess.send_control(&ControlMessage::StreamReady {
+                session_id,
+                quic_port: addr.port(),
+                negotiated,
+                virtual_display_id: None,
+            })
+            .await
+            .expect("send StreamReady");
+            sess
+        });
+
+        let (_ep, mut client_sess) = connect_quic_session(
+            &client_id,
+            Some(host_id.device_id().to_string()),
+            addr,
+            QuicPathProfile::LanDirect,
+            client_caps,
+            "loopback-net",
+            "loopback-secret",
+        )
+        .await
+        .expect("connect_quic_session without pairing");
+
+        let session_id = "loopback-test-1".to_string();
+        client_sess
+            .send_control(&ControlMessage::PrepareStream {
+                session_id: session_id.clone(),
+                spec: StreamRequestSpec {
+                    display_id: None,
+                    width: Some(1280),
+                    height: Some(720),
+                    fps: Some(60),
+                    bitrate_kbps: 15_000,
+                    preferred_codec: Some(VideoCodec::H264),
+                    hdr: false,
+                    yuv444: false,
+                    game_mode: false,
+                    use_virtual_display: false,
+                    enable_clipboard_sync: false,
+                    enable_audio: false,
+                },
+            })
+            .await
+            .expect("send PrepareStream");
+
+        let ready = client_sess.recv_control().await.expect("recv StreamReady");
+        let ControlMessage::StreamReady { negotiated, .. } = ready else {
+            panic!("unexpected response to PrepareStream: {ready:?}");
+        };
+
+        let host_sess = server_task.await.expect("server handshake task");
+
+        // Verify bidirectional Stream 0/1 keepalive without prior pairing unconditionally.
+        let (events_tx, _) = broadcast::channel(8);
+        let coord = Arc::new(Mutex::new(HostSessionCoordinator::new()));
+        coord
+            .lock()
+            .unwrap()
+            .admit_controller(
+                client_id.device_id(),
+                "client-loopback",
+                RouteKind::LanDirect,
+                true,
+                Instant::now(),
+            )
+            .expect("admit controller");
+
+        let capture_permitted = fluxdesk_capture::create_default_capturer(
+            fluxdesk_capture::CaptureConfig {
+                display_id: None,
+                target_fps: 60,
+                capture_cursor_separately: true,
+                allow_wgc_fallback: true,
+            },
+        )
+        .is_ok();
+        if !capture_permitted {
+            // In restricted/sandboxed sessions without desktop capture rights (0x80070005),
+            // still verify the QUIC session stays live across Stream 0/1 message exchange until EndStream.
+            let mut host_sess = host_sess;
+            let mut client_sess = client_sess;
+            client_sess
+                .send_control(&ControlMessage::Ping {
+                    nonce: 99,
+                    sent_at_ms: 1,
+                })
+                .await
+                .expect("send Ping after StreamReady without pairing");
+            let ping = host_sess.recv_control().await.expect("host recv Ping");
+            assert!(matches!(ping, ControlMessage::Ping { nonce: 99, .. }));
+            client_sess
+                .send_control(&ControlMessage::EndStream { session_id })
+                .await
+                .expect("send EndStream");
+            let end = host_sess.recv_control().await.expect("host recv EndStream");
+            assert!(matches!(end, ControlMessage::EndStream { .. }));
+            drop(srv);
+            return;
+        }
+
+        let shutdown_slot = Arc::new(Mutex::new(None));
+        let preempt_slot = Arc::new(Mutex::new(None));
+        let temp_dir = std::env::temp_dir().join(format!("fluxdesk-loopback-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        launch_host_pipeline(
+            host_sess,
+            session_id.clone(),
+            negotiated.clone(),
+            false,
+            false,
+            true,
+            1,
+            RouteKind::LanDirect,
+            OsKind::current(),
+            "client-loopback".to_string(),
+            coord,
+            Arc::clone(&shutdown_slot),
+            preempt_slot,
+            events_tx,
+            temp_dir.clone(),
+            temp_dir.clone(),
+        );
+
+        let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctrl_cmd_tx, ctrl_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let preempted = Arc::new(AtomicBool::new(false));
+        let hud_stats = Arc::new(Mutex::new(crate::pipeline::LiveStreamHudStats::default()));
+        let audio_muted = Arc::new(AtomicBool::new(false));
+
+        let client_task = crate::pipeline::spawn_client_media_pipeline(
+            client_sess,
+            negotiated,
+            RouteKind::LanDirect,
+            input_rx,
+            ctrl_cmd_rx,
+            clip_rx,
+            session_id.clone(),
+            Arc::new(|_frame| {}),
+            Arc::new(|_cursor| {}),
+            hud_stats,
+            audio_muted,
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+        );
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !ended.load(Ordering::Relaxed),
+            "loopback media pipeline exited prematurely within 600ms"
+        );
+
+        let _ = ctrl_cmd_tx.send(ControlMessage::EndStream { session_id });
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+        if let Some(flag) = shutdown_slot.lock().unwrap().take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn client_pipeline_handles_large_cursor_updates_concurrent_with_datagrams() {
+        let host_id = DeviceIdentity::generate();
+        let client_id = DeviceIdentity::generate();
+        let host_caps = test_capabilities(host_id.device_id(), "host-cursor-test");
+        let client_caps = test_capabilities(client_id.device_id(), "client-cursor-test");
+
+        let (sess_tx, sess_rx) = oneshot::channel::<UnifiedQuicSession>();
+        let sess_tx = Arc::new(Mutex::new(Some(sess_tx)));
+        let host_caps_srv = host_caps.clone();
+
+        let srv = QuicServer::start(
+            &host_id,
+            "host-cursor-test",
+            0,
+            "cursor-net".to_string(),
+            "cursor-secret".to_string(),
+            Arc::new(move || host_caps_srv.clone()),
+            Arc::new(move |sess| {
+                if let Some(ch) = sess_tx.lock().unwrap().take() {
+                    let _ = ch.send(sess);
+                }
+            }),
+        )
+        .await
+        .expect("start QuicServer");
+        let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), srv.listen_addr().port());
+
+        let (_ep, client_sess) = connect_quic_session(
+            &client_id,
+            Some(host_id.device_id().to_string()),
+            addr,
+            QuicPathProfile::LanDirect,
+            client_caps,
+            "cursor-net",
+            "cursor-secret",
+        )
+        .await
+        .expect("connect client");
+        let mut host_sess = sess_rx.await.expect("accept host");
+
+        let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctrl_cmd_tx, ctrl_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let preempted = Arc::new(AtomicBool::new(false));
+        let hud_stats = Arc::new(Mutex::new(crate::pipeline::LiveStreamHudStats::default()));
+        let audio_muted = Arc::new(AtomicBool::new(false));
+        let cursor_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cursor_count_sink = Arc::clone(&cursor_count);
+
+        let negotiated = default_fallback_answer(RouteKind::LanDirect);
+        let client_task = crate::pipeline::spawn_client_media_pipeline(
+            client_sess,
+            negotiated,
+            RouteKind::LanDirect,
+            input_rx,
+            ctrl_cmd_rx,
+            clip_rx,
+            "cursor-cancel-safety".to_string(),
+            Arc::new(|_| {}),
+            Arc::new(move |_| {
+                cursor_count_sink.fetch_add(1, Ordering::Relaxed);
+            }),
+            hud_stats,
+            audio_muted,
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+        );
+
+        // Hammer client select loop concurrently with datagrams + 64x64 zero-padded RGBA cursors.
+        let large_rgba = vec![0u8; 64 * 64 * 4];
+        let conn = host_sess.connection.clone();
+        let dg_flood = tokio::spawn(async move {
+            let pkt = bytes::Bytes::from_static(&[0xAA; 200]);
+            for _ in 0..80 {
+                let _ = conn.send_datagram(pkt.clone());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        for i in 0..20u64 {
+            host_sess
+                .send_aux(&ControlMessage::CursorShape(fluxdesk_proto::CursorShapeUpdate {
+                    shape_hash: 1000 + i,
+                    width: 64,
+                    height: 64,
+                    hotspot_x: 4,
+                    hotspot_y: 4,
+                    visible: true,
+                    rgba32: large_rgba.clone(),
+                }))
+                .await
+                .expect("send large CursorShape");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = dg_flood.await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(
+            !ended.load(Ordering::Relaxed),
+            "client pipeline must not suffer select! cancellation frame corruption"
+        );
+        assert_eq!(cursor_count.load(Ordering::Relaxed), 20);
+
+        let _ = ctrl_cmd_tx.send(ControlMessage::EndStream {
+            session_id: "cursor-cancel-safety".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+        drop(srv);
     }
 }
