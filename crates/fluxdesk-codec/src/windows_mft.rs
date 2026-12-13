@@ -608,6 +608,8 @@ pub struct MftVideoEncoder {
     pending_outputs: VecDeque<EncodedVideoFrame>,
     sample_duration_100ns: i64,
     frame_index: u64,
+    in_flight: u32,
+    last_pts_us: u64,
     last_warn_at: std::time::Instant,
     _timer_guard: WinTimerPeriodGuard,
 }
@@ -625,6 +627,8 @@ impl MftVideoEncoder {
             pending_outputs: VecDeque::new(),
             sample_duration_100ns: 10_000_000 / i64::from(fps),
             frame_index: 0,
+            in_flight: 0,
+            last_pts_us: 0,
             last_warn_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
             _timer_guard: WinTimerPeriodGuard::acquire(),
         })
@@ -773,10 +777,12 @@ impl VideoEncoder for MftVideoEncoder {
         }
 
         let pts_us = frame.pts_us();
+        self.last_pts_us = pts_us;
         let transform = rt.transform.clone();
         let provides = &mut rt.output_provides_samples;
         let min_size = &mut rt.output_min_size;
         let pending_outputs = &mut self.pending_outputs;
+        let in_flight = &mut self.in_flight;
         let accepted = submit_mft_input(
             &transform,
             &mut rt.async_state,
@@ -793,8 +799,14 @@ impl VideoEncoder for MftVideoEncoder {
                     min_size,
                 )
             },
-            |item| pending_outputs.push_back(item),
+            |item| {
+                *in_flight = in_flight.saturating_sub(1);
+                pending_outputs.push_back(item);
+            },
         )?;
+        if accepted {
+            self.in_flight = self.in_flight.saturating_add(1);
+        }
 
         if !accepted && self.last_warn_at.elapsed() >= std::time::Duration::from_secs(1) {
             self.last_warn_at = std::time::Instant::now();
@@ -805,11 +817,13 @@ impl VideoEncoder for MftVideoEncoder {
             );
         }
 
+        // Overlap capture & async GPU encoding: wait briefly (2 ms) on normal frames so the
+        // capture loop stays inside the 16.67 ms 60 Hz budget while draining ready frames.
         if let Some(state) = rt.async_state.as_mut() {
             let wait_ms = if force_idr && accepted {
-                40
+                35
             } else if accepted {
-                24
+                2
             } else {
                 0
             };
@@ -832,6 +846,7 @@ impl VideoEncoder for MftVideoEncoder {
             else {
                 break;
             };
+            self.in_flight = self.in_flight.saturating_sub(1);
             self.pending_outputs.push_back(out);
             if !accepted && self.last_warn_at.elapsed() >= std::time::Duration::from_secs(1) {
             self.last_warn_at = std::time::Instant::now();
@@ -867,7 +882,38 @@ impl VideoEncoder for MftVideoEncoder {
     }
 
     fn drain_pending_encoded(&mut self) -> Option<EncodedVideoFrame> {
-        self.pending_outputs.pop_front()
+        if let Some(frame) = self.pending_outputs.pop_front() {
+            return Some(frame);
+        }
+        if self.in_flight == 0 {
+            return None;
+        }
+        let rt = self.runtime.as_mut()?;
+        if let Some(state) = rt.async_state.as_mut() {
+            state.pump();
+            if state.have_output == 0 {
+                return None;
+            }
+        }
+        match drain_encoder_output(
+            &rt.transform,
+            rt.async_state.as_mut(),
+            self.config.codec,
+            self.last_pts_us,
+            0,
+            &mut rt.output_provides_samples,
+            &mut rt.output_min_size,
+        ) {
+            Ok(Some(out)) => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        !self.pending_outputs.is_empty() || self.in_flight > 0
     }
 
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u32) -> Result<()> {
@@ -902,6 +948,7 @@ impl VideoEncoder for MftVideoEncoder {
             // Re-initialized cleanly on the next frame with the live D3D11 device.
             self.runtime = None;
             self.pending_outputs.clear();
+            self.in_flight = 0;
         }
         Ok(())
     }
@@ -1295,7 +1342,7 @@ fn configure_encoder_codec_api(api: Option<&ICodecAPI>, config: &EncoderConfig) 
     let bitrate = variant_u32(config.bitrate_kbps.saturating_mul(1000));
     let zero_b = variant_u32(0);
     let gop = variant_u32(u32::MAX);
-    let fast_speed = variant_u32(33);
+    let fast_speed = variant_u32(15);
     let single_ref = variant_u32(1);
 
     unsafe {

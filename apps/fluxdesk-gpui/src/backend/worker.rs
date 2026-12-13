@@ -231,10 +231,15 @@ async fn dispatch_command(
                 });
                 let res = {
                     let eng = eng_arc.read().await;
-                    let game_mode = preset
-                        .as_ref()
-                        .map(|p| p.game_mode)
-                        .unwrap_or(eng.config.read().unwrap().stream_defaults.game_mode);
+                    let effective_preset = preset.clone().unwrap_or_else(|| {
+                        let cfg = eng.config.read().unwrap();
+                        cfg.device_presets
+                            .get(&device.device_id)
+                            .cloned()
+                            .unwrap_or_else(|| cfg.stream_defaults.clone())
+                    });
+                    let game_mode = effective_preset.game_mode;
+                    let scale_mode = effective_preset.scale_mode;
                     let r = match preset {
                         Some(ref p) => {
                             eng.connect_device_with_preset(&device, p, frame_sink, cursor_sink)
@@ -242,10 +247,10 @@ async fn dispatch_command(
                         }
                         None => eng.connect_device(&device, frame_sink, cursor_sink).await,
                     };
-                    r.map(|s| (s, game_mode))
+                    r.map(|s| (s, game_mode, scale_mode))
                 };
                 match res {
-                    Ok((session, game_mode)) => {
+                    Ok((session, game_mode, scale_mode)) => {
                         let codec = session.negotiated.selected_codec.codec;
                         let w = session.negotiated.width;
                         let h = session.negotiated.height;
@@ -257,6 +262,7 @@ async fn dispatch_command(
                             device: device.clone(),
                             negotiated: session.negotiated.clone(),
                             game_mode,
+                            scale_mode,
                             route_label,
                             input_tx: session.input_tx.clone(),
                             ctrl_cmd_tx: session.ctrl_cmd_tx.clone(),
@@ -483,6 +489,7 @@ fn reconcile_active_stream_route(
                 device: dev.clone(),
                 negotiated: new_session.negotiated.clone(),
                 game_mode: prev_game_mode,
+                scale_mode: bridge.scale_mode(),
                 route_label: route_kind_label(new_session.endpoint.route),
                 input_tx: new_session.input_tx.clone(),
                 ctrl_cmd_tx: new_session.ctrl_cmd_tx.clone(),

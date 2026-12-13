@@ -1,26 +1,42 @@
 use anyhow::Result;
-use fluxdesk_core::DecodedVideoFrame;
+use fluxdesk_core::{DecodedVideoFrame, VideoScaleMode};
+
+/// Compute destination rectangle `[x, y, w, h]` inside a viewport according to the chosen scale mode.
+pub fn compute_video_rect(
+    view_w: u32,
+    view_h: u32,
+    video_w: u32,
+    video_h: u32,
+    mode: VideoScaleMode,
+) -> (f32, f32, f32, f32) {
+    let vw = view_w.max(1) as f32;
+    let vh = view_h.max(1) as f32;
+    if video_w == 0 || video_h == 0 || mode == VideoScaleMode::Stretch {
+        return (0.0, 0.0, vw, vh);
+    }
+    let fw = video_w as f32;
+    let fh = video_h as f32;
+    let scale = match mode {
+        VideoScaleMode::Contain => (vw / fw).min(vh / fh),
+        VideoScaleMode::Cover => (vw / fw).max(vh / fh),
+        VideoScaleMode::Stretch => return (0.0, 0.0, vw, vh),
+    };
+    let draw_w = (fw * scale).max(1.0);
+    let draw_h = (fh * scale).max(1.0);
+    let draw_x = (vw - draw_w) * 0.5;
+    let draw_y = (vh - draw_h) * 0.5;
+    (draw_x, draw_y, draw_w, draw_h)
+}
 
 /// Compute aspect-ratio-preserving destination rectangle `[x, y, w, h]` inside a viewport.
+#[allow(dead_code)]
 pub fn compute_contain_rect(
     view_w: u32,
     view_h: u32,
     video_w: u32,
     video_h: u32,
 ) -> (f32, f32, f32, f32) {
-    let vw = view_w.max(1) as f32;
-    let vh = view_h.max(1) as f32;
-    if video_w == 0 || video_h == 0 {
-        return (0.0, 0.0, vw, vh);
-    }
-    let fw = video_w as f32;
-    let fh = video_h as f32;
-    let scale = (vw / fw).min(vh / fh);
-    let draw_w = (fw * scale).max(1.0);
-    let draw_h = (fh * scale).max(1.0);
-    let draw_x = (vw - draw_w) * 0.5;
-    let draw_y = (vh - draw_h) * 0.5;
-    (draw_x, draw_y, draw_w, draw_h)
+    compute_video_rect(view_w, view_h, video_w, video_h, VideoScaleMode::Contain)
 }
 
 #[cfg(target_os = "windows")]
@@ -30,7 +46,7 @@ mod win32_impl {
     use std::time::Instant;
 
     use anyhow::{Context, Result};
-    use fluxdesk_core::{D3D11DecodedFrame, DecodedVideoFrame};
+    use fluxdesk_core::{D3D11DecodedFrame, DecodedVideoFrame, VideoScaleMode};
     use tracing::{debug, info, warn};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -64,7 +80,7 @@ mod win32_impl {
     use windows::Win32::System::Threading::WaitForSingleObjectEx;
     use windows::core::{Interface, PCSTR};
 
-    use super::compute_contain_rect;
+    use super::compute_video_rect;
 
     const MATTE_BG_RGBA: [f32; 4] = [0.0667, 0.0745, 0.0902, 1.0];
 
@@ -164,6 +180,7 @@ float4 main(VSOut input) : SV_TARGET {
         client_h: u32,
         video_w: u32,
         video_h: u32,
+        scale_mode: VideoScaleMode,
         last_uv_scale: (f32, f32),
         last_uv_max: (f32, f32),
         pipeline: Option<PipelineState>,
@@ -188,6 +205,7 @@ float4 main(VSOut input) : SV_TARGET {
                 client_h: h,
                 video_w: 0,
                 video_h: 0,
+                scale_mode: VideoScaleMode::Contain,
                 last_uv_scale: (1.0, 1.0),
                 last_uv_max: (1.0, 1.0),
                 pipeline,
@@ -253,9 +271,27 @@ float4 main(VSOut input) : SV_TARGET {
             }
         }
 
+        pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+            if self.scale_mode == mode {
+                return;
+            }
+            self.scale_mode = mode;
+            if self.video_w > 0 && self.video_h > 0 {
+                let (ux, uy) = self.last_uv_scale;
+                let (mx, my) = self.last_uv_max;
+                let _ = self.draw_current_nv12(ux, uy, mx, my);
+            }
+        }
+
         #[allow(dead_code)]
         pub fn video_rect(&self) -> (f32, f32, f32, f32) {
-            compute_contain_rect(self.client_w, self.client_h, self.video_w, self.video_h)
+            compute_video_rect(
+                self.client_w,
+                self.client_h,
+                self.video_w,
+                self.video_h,
+                self.scale_mode,
+            )
         }
 
         pub fn render_p50_us(&self) -> u32 {
@@ -422,8 +458,13 @@ float4 main(VSOut input) : SV_TARGET {
                 }
             }
 
-            let (vx, vy, vw, vh) =
-                compute_contain_rect(self.client_w, self.client_h, self.video_w, self.video_h);
+            let (vx, vy, vw, vh) = compute_video_rect(
+                self.client_w,
+                self.client_h,
+                self.video_w,
+                self.video_h,
+                self.scale_mode,
+            );
             let viewport = [D3D11_VIEWPORT {
                 TopLeftX: vx,
                 TopLeftY: vy,
@@ -781,7 +822,7 @@ mod metal_impl {
     use fluxdesk_core::DecodedVideoFrame;
     use tracing::info;
 
-    use super::compute_contain_rect;
+    use super::compute_video_rect;
 
     type CVMetalTextureCacheRef = *mut c_void;
     type CVMetalTextureRef = *mut c_void;
@@ -1027,10 +1068,18 @@ impl NativeVideoRenderer {
         let _ = frame;
     }
 
+    pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+        #[cfg(target_os = "windows")]
+        self.inner.set_scale_mode(mode);
+        #[cfg(not(target_os = "windows"))]
+        let _ = mode;
+    }
+
     pub fn video_size(&self) -> (u32, u32) {
         self.last_video_size
     }
 
+    #[allow(dead_code)]
     pub fn video_rect(&self) -> (f32, f32, f32, f32) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {

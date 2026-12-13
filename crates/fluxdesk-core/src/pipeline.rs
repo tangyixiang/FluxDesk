@@ -698,8 +698,16 @@ fn run_host_capture_encode_loop(
                     fps,
                     bitrate_kbps,
                 } => {
-                    let aligned_w = ((width.max(320)) + 1) & !1;
-                    let aligned_h = ((height.max(180)) + 1) & !1;
+                    let (req_w, req_h) = if width == 0 || height == 0 {
+                        last_frame
+                            .as_ref()
+                            .map(|f| f.dimensions())
+                            .unwrap_or((negotiated.width, negotiated.height))
+                    } else {
+                        (width, height)
+                    };
+                    let aligned_w = ((req_w.max(320)) + 1) & !1;
+                    let aligned_h = ((req_h.max(180)) + 1) & !1;
                     if encoder
                         .reconfigure_resolution(aligned_w, aligned_h, u32::from(fps), bitrate_kbps)
                         .is_ok()
@@ -729,7 +737,8 @@ fn run_host_capture_encode_loop(
         }
 
         let t_cap0 = Instant::now();
-        let tick = capturer.acquire_next(16)?;
+        let cap_timeout_ms = if encoder.has_in_flight() { 2 } else { 16 };
+        let tick = capturer.acquire_next(cap_timeout_ms)?;
         let cap_us = t_cap0.elapsed().as_micros() as u32;
 
         if let Some(shape) = tick.pointer_shape {
@@ -760,72 +769,74 @@ fn run_host_capture_encode_loop(
         } else {
             None
         };
-        if let Some(frame) = frame_to_encode {
-            let t_enc0 = Instant::now();
+        let t_enc0 = Instant::now();
+        let mut current = if let Some(frame) = frame_to_encode {
             let force_idr = need_idr;
-            if let Some(encoded) = encoder.encode(frame, force_idr)? {
-                let mut current = Some(encoded);
-                while let Some(pkt) = current {
-                    diag_enc = diag_enc.saturating_add(1);
-                    let total_enc_us = t_enc0.elapsed().as_micros() as u32;
-                    let pure_enc_us = total_enc_us.saturating_sub(pkt.convert_us);
-                    csc_samples.push(pkt.convert_us);
-                    enc_samples.push(pure_enc_us);
-                    if pkt.is_keyframe {
-                        diag_idr = diag_idr.saturating_add(1);
-                        need_idr = false;
-                    }
+            encoder.encode(frame, force_idr)?
+        } else {
+            encoder.drain_pending_encoded()
+        };
+        while let Some(pkt) = current {
+            diag_enc = diag_enc.saturating_add(1);
+            let total_enc_us = t_enc0.elapsed().as_micros() as u32;
+            let pure_enc_us = total_enc_us.saturating_sub(pkt.convert_us);
+            if pkt.convert_us > 0 {
+                csc_samples.push(pkt.convert_us);
+            }
+            enc_samples.push(pure_enc_us);
+            if pkt.is_keyframe {
+                diag_idr = diag_idr.saturating_add(1);
+                need_idr = false;
+            }
 
-                    let t_pack0 = Instant::now();
-                    if let Some(max_dg) = conn.max_datagram_size() {
-                        let effective = max_dg
-                            .saturating_sub(MEDIA_DATAGRAM_HEADER_LEN)
-                            .min(max_route_payload);
-                        packetizer.set_max_payload_bytes(effective);
-                    }
-                    let loss_rate = (live_loss_bps.load(Ordering::Relaxed) as f32) / 10_000.0;
-                    let shards = packetizer.packetize_video_frame(
-                        &pkt.data,
-                        pkt.is_keyframe,
-                        (pkt.pts_us & 0xffff_ffff) as u32,
-                        loss_rate,
-                    )?;
-                    diag_max_shards = diag_max_shards.max(shards.len());
-                    let pack_us = t_pack0.elapsed().as_micros() as u32;
-                    pack_samples.push(pack_us);
+            let t_pack0 = Instant::now();
+            if let Some(max_dg) = conn.max_datagram_size() {
+                let effective = max_dg
+                    .saturating_sub(MEDIA_DATAGRAM_HEADER_LEN)
+                    .min(max_route_payload);
+                packetizer.set_max_payload_bytes(effective);
+            }
+            let loss_rate = (live_loss_bps.load(Ordering::Relaxed) as f32) / 10_000.0;
+            let shards = packetizer.packetize_video_frame(
+                &pkt.data,
+                pkt.is_keyframe,
+                (pkt.pts_us & 0xffff_ffff) as u32,
+                loss_rate,
+            )?;
+            diag_max_shards = diag_max_shards.max(shards.len());
+            let pack_us = t_pack0.elapsed().as_micros() as u32;
+            pack_samples.push(pack_us);
 
-                    let fid = packetizer.current_frame_id();
-                    if sent_pts_ring.len() >= 64 {
-                        sent_pts_ring.pop_front();
-                    }
-                    sent_pts_ring.push_back((fid, pkt.pts_us));
-                    let mut sent_all = true;
-                    for dg in &shards {
-                        window_bytes_sent += dg.len() as u64;
-                        if let Err(err) = conn.send_datagram(bytes::Bytes::copy_from_slice(dg)) {
-                            // Drop remaining shards of this frame on immediate QUIC queue saturation
-                            // to prevent EasyTier relay bufferbloat.
-                            debug!("send_datagram backpressure drop: {err}");
-                            sent_all = false;
-                            break;
-                        }
-                    }
-                    if sent_all {
-                        diag_send_ok = diag_send_ok.saturating_add(1);
-                        window_frames_sent = window_frames_sent.saturating_add(1);
-                    } else {
-                        diag_send_drop = diag_send_drop.saturating_add(1);
-                    }
-
-                    if let Ok(mut ring) = nack_ring.lock() {
-                        if ring.len() >= 4 {
-                            ring.pop_front();
-                        }
-                        ring.push_back((fid, shards));
-                    }
-                    current = encoder.drain_pending_encoded();
+            let fid = packetizer.current_frame_id();
+            if sent_pts_ring.len() >= 64 {
+                sent_pts_ring.pop_front();
+            }
+            sent_pts_ring.push_back((fid, pkt.pts_us));
+            let mut sent_all = true;
+            for dg in &shards {
+                window_bytes_sent += dg.len() as u64;
+                if let Err(err) = conn.send_datagram(bytes::Bytes::copy_from_slice(dg)) {
+                    // Drop remaining shards of this frame on immediate QUIC queue saturation
+                    // to prevent EasyTier relay bufferbloat.
+                    debug!("send_datagram backpressure drop: {err}");
+                    sent_all = false;
+                    break;
                 }
             }
+            if sent_all {
+                diag_send_ok = diag_send_ok.saturating_add(1);
+                window_frames_sent = window_frames_sent.saturating_add(1);
+            } else {
+                diag_send_drop = diag_send_drop.saturating_add(1);
+            }
+
+            if let Ok(mut ring) = nack_ring.lock() {
+                if ring.len() >= 4 {
+                    ring.pop_front();
+                }
+                ring.push_back((fid, shards));
+            }
+            current = encoder.drain_pending_encoded();
         }
 
         let elapsed = last_telemetry.elapsed();

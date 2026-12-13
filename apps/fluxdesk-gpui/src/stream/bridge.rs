@@ -1,8 +1,10 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use fluxdesk_core::{DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer};
+use fluxdesk_core::{
+    DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, VideoScaleMode,
+};
 use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, InputEvent, MediaCapabilityAnswer};
 use tokio::sync::mpsc;
 
@@ -15,6 +17,7 @@ pub struct ActiveStreamMeta {
     pub device: DeviceSnapshot,
     pub negotiated: MediaCapabilityAnswer,
     pub game_mode: bool,
+    pub scale_mode: VideoScaleMode,
     pub route_label: String,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -42,6 +45,7 @@ pub struct StreamBridge {
     native_host_h: AtomicU32,
     cached_client_w: AtomicU32,
     cached_client_h: AtomicU32,
+    scale_mode: AtomicU8,
 }
 
 impl Default for StreamBridge {
@@ -71,6 +75,7 @@ impl StreamBridge {
             native_host_h: AtomicU32::new(0),
             cached_client_w: AtomicU32::new(0),
             cached_client_h: AtomicU32::new(0),
+            scale_mode: AtomicU8::new(VideoScaleMode::Contain.to_u8()),
         }
     }
 
@@ -78,6 +83,7 @@ impl StreamBridge {
         self.cursor_over_overlay.store(false, Ordering::Relaxed);
         if let Some(ref m) = meta {
             self.game_mode.store(m.game_mode, Ordering::Relaxed);
+            self.scale_mode.store(m.scale_mode.to_u8(), Ordering::Relaxed);
             self.remote_cursor_hidden.store(false, Ordering::Relaxed);
             self.pointer_lock_manual.store(false, Ordering::Relaxed);
             self.native_host_w.store(m.negotiated.width, Ordering::Relaxed);
@@ -101,9 +107,23 @@ impl StreamBridge {
         self.meta.lock().ok().and_then(|g| g.clone())
     }
 
-    pub fn attach_renderer(&self, renderer: NativeVideoRenderer) {
+    pub fn attach_renderer(&self, mut renderer: NativeVideoRenderer) {
+        renderer.set_scale_mode(self.scale_mode());
         if let Ok(mut g) = self.video_renderer.lock() {
             *g = Some(renderer);
+        }
+    }
+
+    pub fn scale_mode(&self) -> VideoScaleMode {
+        VideoScaleMode::from_u8(self.scale_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_scale_mode(&self, mode: VideoScaleMode) {
+        self.scale_mode.store(mode.to_u8(), Ordering::Relaxed);
+        if let Ok(mut g) = self.video_renderer.lock() {
+            if let Some(r) = g.as_mut() {
+                r.set_scale_mode(mode);
+            }
         }
     }
 
@@ -131,7 +151,7 @@ impl StreamBridge {
         let vh = self.cached_video_h.load(Ordering::Relaxed);
         let view_w = if cw > 0 { cw } else { fallback_w };
         let view_h = if ch > 0 { ch } else { fallback_h };
-        super::video_renderer::compute_contain_rect(view_w, view_h, vw, vh)
+        super::video_renderer::compute_video_rect(view_w, view_h, vw, vh, self.scale_mode())
     }
 
     /// Cursor bitmap scale factor matching the remote desktop's rendered size inside this window.

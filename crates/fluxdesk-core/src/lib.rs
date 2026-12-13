@@ -10,7 +10,7 @@ pub mod session;
 pub mod transport;
 
 pub use config::{
-    AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, TransportMode,
+    AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, TransportMode, VideoScaleMode,
 };
 pub use control::{TransferDirection, TransferRecord, TransferStatus};
 pub use discovery::DeviceSnapshot;

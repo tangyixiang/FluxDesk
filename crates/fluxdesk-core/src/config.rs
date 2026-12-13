@@ -128,6 +128,36 @@ impl Default for HostConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoScaleMode {
+    /// Preserve aspect ratio inside the window (letterbox/pillarbox if needed).
+    #[default]
+    Contain,
+    /// Preserve aspect ratio and fill the entire window (cropping overflow).
+    Cover,
+    /// Stretch video to fill the window completely.
+    Stretch,
+}
+
+impl VideoScaleMode {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Contain => 0,
+            Self::Cover => 1,
+            Self::Stretch => 2,
+        }
+    }
+
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Cover,
+            2 => Self::Stretch,
+            _ => Self::Contain,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamPreset {
     pub width: Option<u32>,
@@ -143,6 +173,8 @@ pub struct StreamPreset {
     pub clipboard_sync: bool,
     #[serde(default = "default_true")]
     pub enable_audio: bool,
+    #[serde(default)]
+    pub scale_mode: VideoScaleMode,
 }
 
 impl Default for StreamPreset {
@@ -159,6 +191,7 @@ impl Default for StreamPreset {
             game_mode: false,
             clipboard_sync: true,
             enable_audio: true,
+            scale_mode: VideoScaleMode::Contain,
         }
     }
 }

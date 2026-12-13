@@ -111,6 +111,10 @@ pub trait VideoEncoder: Send {
     fn drain_pending_encoded(&mut self) -> Option<EncodedVideoFrame> {
         None
     }
+    /// Returns true when asynchronous hardware encoding has submitted frames awaiting output.
+    fn has_in_flight(&self) -> bool {
+        false
+    }
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u32) -> Result<()>;
     fn reconfigure_resolution(
         &mut self,

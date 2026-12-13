@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fluxdesk_core::{LiveStreamHudStats, RouteKind, gpui_key_to_hid_usage};
+use fluxdesk_core::{LiveStreamHudStats, RouteKind, VideoScaleMode, gpui_key_to_hid_usage};
 use fluxdesk_proto::{ControlMessage, InputEvent};
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -28,25 +28,35 @@ pub struct StreamViewport {
     #[cfg(target_os = "macos")]
     macos_attachment: Option<MacOsInputAttachment>,
     pill_expanded: bool,
+    show_display_menu: bool,
     show_hud: bool,
     game_mode: bool,
+    scale_mode: VideoScaleMode,
+    selected_native_res: bool,
     audio_muted: bool,
     privacy_screen: bool,
     manual_pointer_lock: bool,
     intercept_shortcuts: bool,
     file_drag_over: bool,
-    quality_preset_idx: usize,
     suppressed_hotkey_hid: Option<u16>,
     last_modifiers: Modifiers,
     last_hud_fingerprint: (u32, u32, u32, u32, u32, u32, u16, u32),
     hud: LiveStreamHudStats,
 }
 
-const QUALITY_PRESETS: &[(u32, u32, u16, u32)] = &[
-    (1920, 1080, 60, 25_000),
-    (1280, 720, 60, 10_000),
-    (1920, 1080, 30, 12_000),
-    (1920, 1080, 120, 40_000),
+const RES_OPTIONS: &[(&str, Option<(u32, u32)>)] = &[
+    ("原生", None),
+    ("2560x1440", Some((2560, 1440))),
+    ("1920x1080", Some((1920, 1080))),
+    ("1280x720", Some((1280, 720))),
+];
+
+const FPS_OPTIONS: &[u16] = &[30, 60, 120];
+
+const SCALE_OPTIONS: &[(&str, VideoScaleMode)] = &[
+    ("适应窗口", VideoScaleMode::Contain),
+    ("铺满画面", VideoScaleMode::Cover),
+    ("拉伸填充", VideoScaleMode::Stretch),
 ];
 
 fn hud_fingerprint(hud: &LiveStreamHudStats) -> (u32, u32, u32, u32, u32, u32, u16, u32) {
@@ -166,9 +176,21 @@ impl StreamViewport {
         .detach();
 
         let game_mode = meta.game_mode;
+        let scale_mode = meta.scale_mode;
         let audio_muted = meta.audio_muted.load(Ordering::Relaxed);
         let manual_pointer_lock = bridge.pointer_lock_manual.load(Ordering::Relaxed);
         let intercept_shortcuts = bridge.intercept_shortcuts.load(Ordering::Relaxed);
+        let selected_native_res = backend
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.config
+                    .device_presets
+                    .get(&meta.device.device_id)
+                    .map(|p| p.width.is_none() || p.height.is_none())
+            })
+            .unwrap_or(true);
 
         Self {
             backend,
@@ -180,14 +202,16 @@ impl StreamViewport {
             #[cfg(target_os = "macos")]
             macos_attachment,
             pill_expanded: false,
+            show_display_menu: false,
             show_hud: false,
             game_mode,
+            scale_mode,
+            selected_native_res,
             audio_muted,
             privacy_screen: false,
             manual_pointer_lock,
             intercept_shortcuts,
             file_drag_over: false,
-            quality_preset_idx: 0,
             suppressed_hotkey_hid: None,
             last_modifiers: Modifiers::default(),
             last_hud_fingerprint: (0, 0, 0, 0, 0, 0, 0, 0),
@@ -296,13 +320,80 @@ impl StreamViewport {
         if let Some(att) = &self.attachment {
             att.refresh_pointer_lock();
         }
+        self.persist_device_preset();
     }
 
-    fn cycle_quality_preset(&mut self) {
-        self.quality_preset_idx = (self.quality_preset_idx + 1) % QUALITY_PRESETS.len();
-        let (width, height, fps, bitrate_kbps) = QUALITY_PRESETS[self.quality_preset_idx];
-        self.meta.negotiated.width = width;
-        self.meta.negotiated.height = height;
+    fn recommend_bitrate_kbps(width: u32, height: u32, fps: u16) -> u32 {
+        let pixels = u64::from(width) * u64::from(height);
+        let base_60 = if pixels <= 1280 * 720 {
+            10_000
+        } else if pixels <= 1920 * 1200 {
+            22_000
+        } else if pixels <= 2560 * 1600 {
+            28_000
+        } else {
+            32_000
+        };
+        match fps {
+            0..=35 => (base_60 * 6) / 10,
+            36..=75 => base_60,
+            _ => (base_60 * 14) / 10,
+        }
+    }
+
+    fn persist_device_preset(&self) {
+        let Ok(mut cfg) = self.backend.snapshot.lock().map(|s| s.config.clone()) else {
+            return;
+        };
+        let device_id = self.meta.device.device_id.clone();
+        let mut preset = cfg
+            .device_presets
+            .get(&device_id)
+            .cloned()
+            .unwrap_or_else(|| cfg.stream_defaults.clone());
+        if self.selected_native_res {
+            preset.width = None;
+            preset.height = None;
+        } else {
+            preset.width = Some(self.meta.negotiated.width);
+            preset.height = Some(self.meta.negotiated.height);
+        }
+        preset.fps = u32::from(self.meta.negotiated.fps);
+        preset.bitrate_kbps = self.meta.negotiated.bitrate_kbps;
+        preset.game_mode = self.game_mode;
+        preset.scale_mode = self.scale_mode;
+        cfg.device_presets.insert(device_id, preset);
+        self.backend.send(BackendCommand::SaveConfig(cfg));
+    }
+
+    fn apply_resolution(&mut self, dims: Option<(u32, u32)>) {
+        self.selected_native_res = dims.is_none();
+        let (width, height) = dims.unwrap_or((0, 0));
+        let fps = self.meta.negotiated.fps.max(30);
+        let bitrate_kbps = if width == 0 || height == 0 {
+            Self::recommend_bitrate_kbps(2560, 1440, fps)
+        } else {
+            Self::recommend_bitrate_kbps(width, height, fps)
+        };
+        if width > 0 && height > 0 {
+            self.meta.negotiated.width = width;
+            self.meta.negotiated.height = height;
+        }
+        self.meta.negotiated.bitrate_kbps = bitrate_kbps;
+        self.bridge
+            .send_control_cmd(ControlMessage::RequestStreamReconfig {
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+            });
+        self.persist_device_preset();
+    }
+
+    fn apply_fps(&mut self, fps: u16) {
+        let width = self.meta.negotiated.width;
+        let height = self.meta.negotiated.height;
+        let bitrate_kbps = Self::recommend_bitrate_kbps(width, height, fps);
         self.meta.negotiated.fps = fps;
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
         self.bridge
@@ -312,6 +403,13 @@ impl StreamViewport {
                 fps,
                 bitrate_kbps,
             });
+        self.persist_device_preset();
+    }
+
+    fn apply_scale_mode(&mut self, mode: VideoScaleMode) {
+        self.scale_mode = mode;
+        self.bridge.set_scale_mode(mode);
+        self.persist_device_preset();
     }
 
     fn disconnect_and_close(&self, window: &mut Window) {
@@ -491,25 +589,25 @@ impl Render for StreamViewport {
         let ren_ms = ren_us as f32 / 1000.0;
         let total_ms = cap_ms + enc_ms + one_way_ms + dec_ms + ren_ms;
 
-        let has_telemetry = total_ms > 0.0 || self.hud.stats.fps > 0;
+        let has_telemetry = total_ms > 0.0 || self.hud.stats.fps > 0 || rtt_ms > 0.0;
         let fps_display = if self.hud.stats.fps > 0 {
             self.hud.stats.fps
         } else {
             self.meta.negotiated.fps
         };
         let route_label = match self.hud.route {
-            Some(RouteKind::LanDirect) => "LAN 直连".to_string(),
-            Some(RouteKind::EasyTierP2p) => "EasyTier P2P".to_string(),
-            Some(RouteKind::EasyTierRelay) => "EasyTier Relay".to_string(),
+            Some(RouteKind::LanDirect) => "LAN".to_string(),
+            Some(RouteKind::EasyTierP2p) => "P2P".to_string(),
+            Some(RouteKind::EasyTierRelay) => "Relay".to_string(),
             _ => self.meta.route_label.clone(),
         };
-        let meta_line = if has_telemetry {
-            format!("{} · {:.0} ms · {} fps", route_label, total_ms, fps_display)
+        let compact_meta = if has_telemetry {
+            format!("{} · {:.0} ms · {} fps", route_label, rtt_ms, fps_display)
         } else {
             format!("{} · -- ms · {} fps", route_label, fps_display)
         };
         let codec_badge = format!(
-            "{}x{}@{}",
+            "{}x{} · {}fps ▾",
             self.meta.negotiated.width,
             self.meta.negotiated.height,
             self.meta.negotiated.fps
@@ -529,8 +627,15 @@ impl Render for StreamViewport {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, window, _cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle);
+                    if !this.bridge.cursor_over_overlay.load(Ordering::Relaxed)
+                        && (this.pill_expanded || this.show_display_menu)
+                    {
+                        this.pill_expanded = false;
+                        this.show_display_menu = false;
+                        cx.notify();
+                    }
                     this.handle_mouse_button(ev.button, true, ev.position, window);
                 }),
             )
@@ -625,231 +730,301 @@ impl Render for StreamViewport {
             );
         }
 
-        // Top centered floating pill.
-        let pill = if !self.pill_expanded {
-            div()
-                .id("stream-pill-collapsed")
-                .h(px(30.0))
-                .px(px(10.0))
-                .rounded(px(999.0))
-                .bg(rgba(0x11141bd8))
-                .border_1()
-                .border_color(rgba(0xffffff22))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                    this.set_overlay_hovered(*hovered);
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(title.clone()),
-                )
-                .child(div().w(px(1.0)).h(px(12.0)).bg(rgba(0xffffff1f)))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme::text_secondary())
-                        .child(meta_line.clone()),
-                )
-                .child(
-                    div()
-                        .id("pill-expand-btn")
-                        .cursor_pointer()
-                        .h(px(20.0))
-                        .px(px(8.0))
-                        .rounded(px(999.0))
-                        .bg(rgba(0xffffff12))
-                        .hover(|s| s.bg(rgba(0xffffff22)).text_color(theme::text_primary()))
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.0))
-                        .text_color(theme::text_primary())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pill_expanded = true;
-                            cx.notify();
-                        }))
-                        .child("控制台"),
-                )
-                .child(
-                    div()
-                        .id("pill-quick-disconnect")
-                        .cursor_pointer()
-                        .h(px(20.0))
-                        .px(px(8.0))
-                        .rounded(px(999.0))
-                        .bg(rgba(0xef444424))
-                        .hover(|s| s.bg(rgba(0xef44443d)))
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.0))
-                        .text_color(theme::red_text())
-                        .on_click(cx.listener(|this, _, window, _cx| {
-                            this.disconnect_and_close(window);
-                        }))
-                        .child("断开"),
-                )
-        } else {
-            div()
-                .id("stream-pill-expanded")
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(12.0))
-                .bg(rgba(0x11141beb))
-                .border_1()
-                .border_color(rgba(0xffffff26))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                    this.set_overlay_hovered(*hovered);
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
-                .child(
-                    div()
-                        .px(px(4.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(title.clone()),
-                )
-                .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
-                .child(pill_ctl_btn(
-                    "btn-scene",
-                    if self.game_mode { "游戏" } else { "办公" },
-                    self.game_mode,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_game_mode();
-                        cx.notify();
-                    }),
-                ))
-                .child(pill_ctl_btn(
-                    "btn-lock",
-                    if self.manual_pointer_lock {
-                        "锁定: 开"
-                    } else {
-                        "锁定: 自动"
-                    },
-                    self.bridge.is_pointer_locked(),
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_pointer_lock();
-                        cx.notify();
-                    }),
-                ))
-                .child(pill_ctl_btn(
-                    "btn-shortcuts",
-                    "热键拦截",
-                    self.intercept_shortcuts,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_shortcuts();
-                        cx.notify();
-                    }),
-                ))
-                .child(
-                    div()
-                        .id("btn-quality")
-                        .cursor_pointer()
-                        .h(px(26.0))
-                        .px(px(9.0))
-                        .rounded(px(6.0))
-                        .bg(rgba(0xffffff0d))
-                        .border_1()
-                        .border_color(rgba(0xffffff1c))
-                        .hover(|s| {
-                            s.bg(rgba(0xffffff1c))
-                                .text_color(theme::text_primary())
-                        })
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.5))
-                        .text_color(theme::text_secondary())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cycle_quality_preset();
-                            cx.notify();
-                        }))
-                        .child(codec_badge),
-                )
-                .child(pill_ctl_btn(
-                    "btn-audio",
-                    if self.audio_muted { "静音" } else { "声音" },
-                    !self.audio_muted && self.meta.negotiated.audio_opus_frame_ms > 0,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_audio_muted();
-                        cx.notify();
-                    }),
-                ))
-                .child(pill_ctl_btn(
-                    "btn-privacy",
-                    "隐私屏",
-                    self.privacy_screen,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_privacy_screen();
-                        cx.notify();
-                    }),
-                ))
-                .child(pill_ctl_btn(
-                    "btn-cad",
-                    "CAD",
-                    false,
-                    false,
-                    cx.listener(|this, _, _, _cx| {
-                        this.send_ctrl_alt_del();
-                    }),
-                ))
-                .child(pill_ctl_btn(
-                    "btn-hud",
-                    "遥测",
-                    self.show_hud,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.show_hud = !this.show_hud;
-                        cx.notify();
-                    }),
-                ))
-                .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
-                .child(pill_ctl_btn(
-                    "btn-collapse",
-                    "收起",
-                    false,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.pill_expanded = false;
-                        this.set_overlay_hovered(false);
-                        cx.notify();
-                    }),
-                ))
-                .child(pill_ctl_btn(
-                    "btn-disconnect",
-                    "断开",
-                    false,
-                    true,
-                    cx.listener(|this, _, window, _cx| {
-                        this.disconnect_and_close(window);
-                    }),
-                ))
-        };
-
-        root = root.child(
+        // Top centered unobtrusive floating tab / expanded bar.
+        let top_overlay = if !self.pill_expanded {
             div()
                 .absolute()
-                .top(px(8.0))
+                .top_0()
                 .left_0()
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(pill),
-        );
+                .child(
+                    div()
+                        .id("stream-pill-collapsed")
+                        .cursor_pointer()
+                        .h(px(20.0))
+                        .px(px(10.0))
+                        .rounded_b(px(8.0))
+                        .bg(rgba(0x11141bb8))
+                        .border_b_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(rgba(0xffffff1f))
+                        .hover(|s| s.bg(rgba(0x11141be6)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                            this.set_overlay_hovered(*hovered);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pill_expanded = true;
+                            cx.notify();
+                        }))
+                        .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(theme::green()))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::text_secondary())
+                                .child(compact_meta.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme::text_muted())
+                                .child("▾"),
+                        ),
+                )
+        } else {
+            let mut container = div()
+                .absolute()
+                .top(px(6.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("stream-pill-expanded")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(12.0))
+                        .bg(rgba(0x11141beb))
+                        .border_1()
+                        .border_color(rgba(0xffffff26))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                            this.set_overlay_hovered(*hovered);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(title.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(theme::text_secondary())
+                                .child(compact_meta.clone()),
+                        )
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
+                        .child(pill_ctl_btn(
+                            "btn-scene",
+                            if self.game_mode { "游戏" } else { "办公" },
+                            self.game_mode,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_game_mode();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-display-menu",
+                            codec_badge,
+                            self.show_display_menu,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_display_menu = !this.show_display_menu;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-lock",
+                            if self.manual_pointer_lock {
+                                "锁定: 开"
+                            } else {
+                                "锁定: 自动"
+                            },
+                            self.bridge.is_pointer_locked(),
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_pointer_lock();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-shortcuts",
+                            "热键",
+                            self.intercept_shortcuts,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_shortcuts();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-audio",
+                            if self.audio_muted { "静音" } else { "声音" },
+                            !self.audio_muted && self.meta.negotiated.audio_opus_frame_ms > 0,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_audio_muted();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-privacy",
+                            "隐私屏",
+                            self.privacy_screen,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_privacy_screen();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-cad",
+                            "CAD",
+                            false,
+                            false,
+                            cx.listener(|this, _, _, _cx| {
+                                this.send_ctrl_alt_del();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-hud",
+                            "遥测",
+                            self.show_hud,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_hud = !this.show_hud;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
+                        .child(pill_ctl_btn(
+                            "btn-collapse",
+                            "收起",
+                            false,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.pill_expanded = false;
+                                this.show_display_menu = false;
+                                this.set_overlay_hovered(false);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(pill_ctl_btn(
+                            "btn-disconnect",
+                            "断开",
+                            false,
+                            true,
+                            cx.listener(|this, _, window, _cx| {
+                                this.disconnect_and_close(window);
+                            }),
+                        )),
+                );
+
+            if self.show_display_menu {
+                let mut res_row = div().flex().items_center().gap(px(5.0)).child(
+                    div()
+                        .w(px(54.0))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted())
+                        .child("分辨率"),
+                );
+                for (idx, (label, dims)) in RES_OPTIONS.iter().enumerate() {
+                    let active = match dims {
+                        None => self.selected_native_res,
+                        Some((w, h)) => {
+                            !self.selected_native_res
+                                && self.meta.negotiated.width == *w
+                                && self.meta.negotiated.height == *h
+                        }
+                    };
+                    let dims_val = *dims;
+                    res_row = res_row.child(pill_ctl_btn(
+                        ("opt-res", idx),
+                        *label,
+                        active,
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.apply_resolution(dims_val);
+                            cx.notify();
+                        }),
+                    ));
+                }
+
+                let mut fps_row = div().flex().items_center().gap(px(5.0)).child(
+                    div()
+                        .w(px(54.0))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted())
+                        .child("帧率"),
+                );
+                for (idx, &fps_val) in FPS_OPTIONS.iter().enumerate() {
+                    let active = self.meta.negotiated.fps == fps_val;
+                    let label = format!("{fps_val} fps");
+                    fps_row = fps_row.child(pill_ctl_btn(
+                        ("opt-fps", idx),
+                        label,
+                        active,
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.apply_fps(fps_val);
+                            cx.notify();
+                        }),
+                    ));
+                }
+
+                let mut scale_row = div().flex().items_center().gap(px(5.0)).child(
+                    div()
+                        .w(px(54.0))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_muted())
+                        .child("画面比例"),
+                );
+                for (idx, (label, mode_val)) in SCALE_OPTIONS.iter().enumerate() {
+                    let active = self.scale_mode == *mode_val;
+                    let m = *mode_val;
+                    scale_row = scale_row.child(pill_ctl_btn(
+                        ("opt-scale", idx),
+                        *label,
+                        active,
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.apply_scale_mode(m);
+                            cx.notify();
+                        }),
+                    ));
+                }
+
+                container = container.child(
+                    div()
+                        .id("stream-display-popover")
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(rgba(0x11141bf2))
+                        .border_1()
+                        .border_color(rgba(0xffffff26))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                            this.set_overlay_hovered(*hovered);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(res_row)
+                        .child(fps_row)
+                        .child(scale_row),
+                );
+            }
+            container
+        };
+
+        root = root.child(top_overlay);
 
         if self.show_hud {
             let total_str = if has_telemetry {
@@ -980,12 +1155,13 @@ impl Render for StreamViewport {
 }
 
 fn pill_ctl_btn(
-    id: &'static str,
-    label: &'static str,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
     active: bool,
     danger: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let label_str: SharedString = label.into();
     let (bg, border, text): (Hsla, Hsla, Hsla) = if danger {
         (rgba(0xef444424).into(), rgba(0xef444455).into(), theme::red_text())
     } else if active {
@@ -994,7 +1170,7 @@ fn pill_ctl_btn(
         (rgba(0xffffff0d).into(), rgba(0xffffff1a).into(), theme::text_secondary())
     };
     div()
-        .id(id)
+        .id(id.into())
         .cursor_pointer()
         .h(px(26.0))
         .px(px(9.0))
@@ -1008,7 +1184,7 @@ fn pill_ctl_btn(
         .text_size(px(11.5))
         .text_color(text)
         .on_click(on_click)
-        .child(label)
+        .child(label_str)
 }
 
 fn hud_pair_row(k1: &str, v1: String, k2: &str, v2: String) -> Div {
