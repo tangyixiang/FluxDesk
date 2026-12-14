@@ -6,6 +6,8 @@ pub mod windows_amf;
 pub mod windows_csc;
 #[cfg(target_os = "windows")]
 pub mod windows_mft;
+#[cfg(any(target_os = "windows", test))]
+pub mod windows_nvdec;
 #[cfg(target_os = "windows")]
 pub mod windows_nvenc;
 #[cfg(target_os = "windows")]
@@ -341,9 +343,97 @@ pub fn create_encoder_with_preference(
     }
 }
 
+#[cfg(target_os = "windows")]
+struct FallbackVideoDecoder {
+    primary: Option<Box<dyn VideoDecoder>>,
+    fallback: Option<Box<dyn VideoDecoder>>,
+    fallback_config: DecoderConfig,
+    primary_succeeded: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl FallbackVideoDecoder {
+    fn new(primary: Box<dyn VideoDecoder>, fallback_config: DecoderConfig) -> Self {
+        Self {
+            primary: Some(primary),
+            fallback: None,
+            fallback_config,
+            primary_succeeded: false,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl VideoDecoder for FallbackVideoDecoder {
+    fn backend_name(&self) -> &'static str {
+        if let Some(fb) = self.fallback.as_ref() {
+            fb.backend_name()
+        } else if let Some(pri) = self.primary.as_ref() {
+            pri.backend_name()
+        } else {
+            "windows-mft-d3d11va"
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<DecodedVideoFrame>> {
+        if let Some(fb) = self.fallback.as_mut() {
+            return fb.decode(packet, pts_us);
+        }
+        if let Some(pri) = self.primary.as_mut() {
+            match pri.decode(packet, pts_us) {
+                Ok(out) => {
+                    if out.is_some() {
+                        self.primary_succeeded = true;
+                    }
+                    return Ok(out);
+                }
+                Err(err) if !self.primary_succeeded => {
+                    tracing::warn!(
+                        "{} failed during initial decode ({err:#}); falling back to windows-mft-d3d11va",
+                        pri.backend_name()
+                    );
+                    self.primary = None;
+                    let mut fb = Box::new(windows_mft::MftVideoDecoder::new(
+                        self.fallback_config.clone(),
+                    )?);
+                    let res = fb.decode(packet, pts_us);
+                    self.fallback = Some(fb);
+                    return res;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        anyhow::bail!("no active video decoder available")
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        if let Some(dec) = self.fallback.as_mut().or(self.primary.as_mut()) {
+            dec.reset()
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub fn create_default_decoder(config: DecoderConfig) -> Result<Box<dyn VideoDecoder>> {
     #[cfg(target_os = "windows")]
     {
+        if windows_nvdec::probe_nvdec_dll_present() {
+            match windows_nvdec::NvdecDecoder::new(config.clone()) {
+                Ok(dec) => {
+                    return Ok(Box::new(FallbackVideoDecoder::new(
+                        Box::new(dec),
+                        config,
+                    )));
+                }
+                Err(err) => {
+                    tracing::info!(
+                        "NVDEC native backend unavailable for {:?} ({err:#}); falling back to MFT D3D11VA",
+                        config.codec
+                    );
+                }
+            }
+        }
         Ok(Box::new(windows_mft::MftVideoDecoder::new(config)?))
     }
     #[cfg(target_os = "macos")]
@@ -433,7 +523,16 @@ pub fn probe_supported_codecs() -> Vec<VideoCodecCap> {
 pub fn probe_hardware_decoders() -> Vec<VideoCodecCap> {
     #[cfg(target_os = "windows")]
     {
-        windows_mft::probe_hardware_decoders()
+        let mut caps = windows_nvdec::probe_nvdec_codecs();
+        for cap in windows_mft::probe_hardware_decoders() {
+            if !caps
+                .iter()
+                .any(|c| c.codec == cap.codec && c.bit_depth == cap.bit_depth && c.chroma == cap.chroma)
+            {
+                caps.push(cap);
+            }
+        }
+        caps
     }
     #[cfg(target_os = "macos")]
     {

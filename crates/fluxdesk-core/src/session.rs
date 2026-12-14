@@ -200,6 +200,7 @@ pub async fn start_stream_session(
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
 ) -> Result<ActiveStreamSession> {
+    let local_caps = client_stream_capabilities(local_caps);
     let (stream_guard, quic_endpoint, mut quic_session, endpoint) = connect_quic_parallel(
         identity,
         device,
@@ -323,6 +324,7 @@ pub async fn promote_stream_to_lan(
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
 ) -> Result<ActiveStreamSession> {
+    let local_caps = client_stream_capabilities(local_caps);
     let lan_addr: SocketAddr = format!("{lan_ipv4}:{}", device.quic_port)
         .parse()
         .with_context(|| format!("invalid LAN promote address {lan_ipv4}:{}", device.quic_port))?;
@@ -466,6 +468,16 @@ where
         on_progress,
     )
     .await
+}
+
+/// Override `supported_codecs` with the client's available decoders before opening a
+/// remote stream so host negotiation never picks a codec this machine cannot decode.
+fn client_stream_capabilities(mut local_caps: NodeCapabilities) -> NodeCapabilities {
+    let dec_caps = fluxdesk_codec::probe_hardware_decoders();
+    if !dec_caps.is_empty() {
+        local_caps.media.supported_codecs = dec_caps;
+    }
+    local_caps
 }
 
 /// Probe LAN direct (80 ms preference window) vs EasyTier single-UDP forward in parallel.
@@ -661,5 +673,41 @@ fn parse_codec_preference(raw: &str) -> Option<VideoCodec> {
         "av1" => Some(VideoCodec::Av1),
         "vp9" => Some(VideoCodec::Vp9),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxdesk_proto::{
+        ChromaSubsampling, MediaCapabilityOffer, OsKind, RuntimeVersions, VideoCodecCap,
+    };
+
+    #[test]
+    fn client_stream_capabilities_uses_probed_decoders() {
+        let caps = NodeCapabilities {
+            device_id: "c1".to_string(),
+            hostname: "client".to_string(),
+            os: OsKind::current(),
+            arch: std::env::consts::ARCH.to_string(),
+            control_port: 0,
+            quic_port: 0,
+            host_enabled: true,
+            virtual_display_supported: false,
+            displays: Vec::new(),
+            media: MediaCapabilityOffer {
+                supported_codecs: vec![VideoCodecCap {
+                    codec: VideoCodec::Vp9,
+                    bit_depth: 8,
+                    chroma: ChromaSubsampling::Yuv420,
+                    hardware: true,
+                }],
+                ..Default::default()
+            },
+            lan_addrs: Vec::new(),
+            versions: RuntimeVersions::default(),
+        };
+        let out = client_stream_capabilities(caps);
+        assert_eq!(out.media.supported_codecs, fluxdesk_codec::probe_hardware_decoders());
     }
 }

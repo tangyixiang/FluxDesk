@@ -1292,4 +1292,40 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
         drop(srv);
     }
+
+    #[test]
+    fn negotiate_media_intersection_avoids_undecodable_hevc() {
+        let mut host_caps = test_capabilities("host-1", "host");
+        host_caps.media.supported_codecs = vec![
+            VideoCodecCap {
+                codec: VideoCodec::Hevc,
+                bit_depth: 8,
+                chroma: ChromaSubsampling::Yuv420,
+                hardware: true,
+            },
+            VideoCodecCap {
+                codec: VideoCodec::H264,
+                bit_depth: 8,
+                chroma: ChromaSubsampling::Yuv420,
+                hardware: true,
+            },
+        ];
+        let client_caps = test_capabilities("client-1", "client");
+        let spec = StreamRequestSpec {
+            display_id: None,
+            width: None,
+            height: None,
+            fps: None,
+            bitrate_kbps: 25_000,
+            preferred_codec: None,
+            hdr: false,
+            yuv444: false,
+            game_mode: false,
+            use_virtual_display: true,
+            enable_clipboard_sync: true,
+            enable_audio: true,
+        };
+        let answer = negotiate_media_intersection(&host_caps, &client_caps, &spec, RouteKind::EasyTierP2p);
+        assert_eq!(answer.selected_codec.codec, VideoCodec::H264);
+    }
 }

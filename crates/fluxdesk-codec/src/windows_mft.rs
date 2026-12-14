@@ -31,7 +31,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFStartup, MFSTARTUP_NOSOCKET,
     MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_INCOMPLETE, MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
@@ -144,7 +145,7 @@ pub fn probe_hardware_codecs() -> Vec<VideoCodecCap> {
                     }
                 }
             }
-            if out.is_empty() {
+            if !out.iter().any(|c| c.codec == VideoCodec::H264) {
                 out.push(VideoCodecCap {
                     codec: VideoCodec::H264,
                     bit_depth: 8,
@@ -186,7 +187,7 @@ pub fn probe_hardware_decoders() -> Vec<VideoCodecCap> {
                     });
                 }
             }
-            if out.is_empty() {
+            if !out.iter().any(|c| c.codec == VideoCodec::H264) {
                 out.push(VideoCodecCap {
                     codec: VideoCodec::H264,
                     bit_depth: 8,
@@ -987,7 +988,10 @@ impl MftVideoDecoder {
         );
         let sw_candidates = enumerate_mfts(
             MFT_CATEGORY_VIDEO_DECODER,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_SYNCMFT
+                | MFT_ENUM_FLAG_ASYNCMFT
+                | MFT_ENUM_FLAG_LOCALMFT
+                | MFT_ENUM_FLAG_SORTANDFILTER,
             Some(&in_info),
             None,
         );
