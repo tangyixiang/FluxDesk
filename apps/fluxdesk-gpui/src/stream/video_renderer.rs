@@ -1,0 +1,1770 @@
+use anyhow::Result;
+use fluxdesk_core::{DecodedVideoFrame, VideoScaleMode};
+
+/// Compute destination rectangle `[x, y, w, h]` inside a viewport according to the chosen scale mode.
+pub fn compute_video_rect(
+    view_w: u32,
+    view_h: u32,
+    video_w: u32,
+    video_h: u32,
+    mode: VideoScaleMode,
+) -> (f32, f32, f32, f32) {
+    let vw = view_w.max(1) as f32;
+    let vh = view_h.max(1) as f32;
+    if video_w == 0 || video_h == 0 || mode == VideoScaleMode::Stretch {
+        return (0.0, 0.0, vw, vh);
+    }
+    let fw = video_w as f32;
+    let fh = video_h as f32;
+    let scale = match mode {
+        VideoScaleMode::Contain => (vw / fw).min(vh / fh),
+        VideoScaleMode::Cover => (vw / fw).max(vh / fh),
+        VideoScaleMode::Stretch => return (0.0, 0.0, vw, vh),
+    };
+    let draw_w = (fw * scale).max(1.0);
+    let draw_h = (fh * scale).max(1.0);
+    let draw_x = (vw - draw_w) * 0.5;
+    let draw_y = (vh - draw_h) * 0.5;
+    (draw_x, draw_y, draw_w, draw_h)
+}
+
+/// Compute aspect-ratio-preserving destination rectangle `[x, y, w, h]` inside a viewport.
+#[allow(dead_code)]
+pub fn compute_contain_rect(
+    view_w: u32,
+    view_h: u32,
+    video_w: u32,
+    video_h: u32,
+) -> (f32, f32, f32, f32) {
+    compute_video_rect(view_w, view_h, video_w, video_h, VideoScaleMode::Contain)
+}
+
+#[cfg(target_os = "windows")]
+mod win32_impl {
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    use anyhow::{Context, Result};
+    use fluxdesk_core::{D3D11DecodedFrame, DecodedVideoFrame, VideoScaleMode};
+    use tracing::{debug, info, warn};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+        D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+        D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+        ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+        ID3D11Texture2D, ID3D11VertexShader,
+    };
+    use windows::Win32::Graphics::DirectComposition::{
+        DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain2,
+    };
+    use windows::Win32::System::Threading::WaitForSingleObjectEx;
+    use windows::core::{Interface, PCSTR};
+
+    use super::compute_video_rect;
+
+    const MATTE_BG_RGBA: [f32; 4] = [0.0667, 0.0745, 0.0902, 1.0];
+
+    const HLSL_VIDEO_VS: &str = r#"
+cbuffer VideoParams : register(b0) {
+    float2 uv_scale;
+    float2 uv_max;
+};
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+VSOut main(uint id : SV_VertexID) {
+    VSOut o;
+    float2 grid = float2((id << 1) & 2, id & 2);
+    o.pos = float4(grid * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = grid * uv_scale;
+    return o;
+}
+"#;
+
+    const HLSL_NV12_TO_RGBA_PS: &str = r#"
+cbuffer VideoParams : register(b0) {
+    float2 uv_scale;
+    float2 uv_max;
+};
+Texture2D<float> YTex : register(t0);
+Texture2D<float2> UVTex : register(t1);
+SamplerState LinearClamp : register(s0);
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+float4 main(VSOut input) : SV_TARGET {
+    float2 uv_clamped = clamp(input.uv, float2(0.0, 0.0), uv_max);
+    float y = YTex.Sample(LinearClamp, uv_clamped);
+    float2 uv = UVTex.Sample(LinearClamp, uv_clamped) - float2(0.5, 0.5);
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VideoParamsCbuf {
+        uv_scale: [f32; 2],
+        uv_max: [f32; 2],
+    }
+
+    pub(crate) fn compile_video_shaders() -> Result<(ID3DBlob, ID3DBlob)> {
+        let vs_blob = compile_hlsl(HLSL_VIDEO_VS, b"main\0", b"vs_5_0\0")?;
+        let ps_blob = compile_hlsl(HLSL_NV12_TO_RGBA_PS, b"main\0", b"ps_5_0\0")?;
+        Ok((vs_blob, ps_blob))
+    }
+
+    struct PipelineState {
+        device_raw: usize,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        multithread: Option<ID3D11Multithread>,
+        comp_device: IDCompositionDevice,
+        comp_target: IDCompositionTarget,
+        _comp_visual: IDCompositionVisual,
+        swap_chain: IDXGISwapChain2,
+        waitable_object: HANDLE,
+        rtv: Option<ID3D11RenderTargetView>,
+        vs: ID3D11VertexShader,
+        ps: ID3D11PixelShader,
+        sampler: ID3D11SamplerState,
+        cbuffer: ID3D11Buffer,
+        nv12_tex: Option<ID3D11Texture2D>,
+        y_srv: Option<ID3D11ShaderResourceView>,
+        uv_srv: Option<ID3D11ShaderResourceView>,
+        nv12_tex_size: (u32, u32),
+        cpu_y_tex: Option<ID3D11Texture2D>,
+        cpu_uv_tex: Option<ID3D11Texture2D>,
+        cpu_y_srv: Option<ID3D11ShaderResourceView>,
+        cpu_uv_srv: Option<ID3D11ShaderResourceView>,
+        cpu_tex_size: (u32, u32),
+        use_cpu_srvs: bool,
+    }
+
+    impl Drop for PipelineState {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.comp_target.SetRoot(None);
+                let _ = self.comp_device.Commit();
+                if !self.waitable_object.is_invalid() {
+                    let _ = CloseHandle(self.waitable_object);
+                }
+            }
+        }
+    }
+
+    /// DirectComposition bottom-layer video renderer bound below GPUI's topmost visual.
+    pub struct DirectCompositionVideoLayer {
+        hwnd: HWND,
+        client_w: u32,
+        client_h: u32,
+        video_w: u32,
+        video_h: u32,
+        scale_mode: VideoScaleMode,
+        last_uv_scale: (f32, f32),
+        last_uv_max: (f32, f32),
+        pipeline: Option<PipelineState>,
+        render_us_ema: AtomicU32,
+        last_diag_at: Instant,
+        diag_ok: u32,
+        diag_last_sub: u32,
+        diag_last_hr: i32,
+    }
+
+    unsafe impl Send for DirectCompositionVideoLayer {}
+
+    impl DirectCompositionVideoLayer {
+        pub fn new(hwnd: HWND, client_w: u32, client_h: u32) -> Result<Self> {
+            let (device, context) = create_fallback_d3d11_device()?;
+            let w = client_w.max(1);
+            let h = client_h.max(1);
+            let pipeline = Some(PipelineState::new(hwnd, device, context, w, h)?);
+            let mut layer = Self {
+                hwnd,
+                client_w: w,
+                client_h: h,
+                video_w: 0,
+                video_h: 0,
+                scale_mode: VideoScaleMode::Contain,
+                last_uv_scale: (1.0, 1.0),
+                last_uv_max: (1.0, 1.0),
+                pipeline,
+                render_us_ema: AtomicU32::new(0),
+                last_diag_at: Instant::now(),
+                diag_ok: 0,
+                diag_last_sub: 0,
+                diag_last_hr: 0,
+            };
+            layer.clear_matte()?;
+            Ok(layer)
+        }
+
+        pub fn resize(&mut self, width: u32, height: u32) {
+            let w = width.max(1);
+            let h = height.max(1);
+            if self.client_w == w && self.client_h == h {
+                return;
+            }
+            self.client_w = w;
+            self.client_h = h;
+            if let Some(p) = self.pipeline.as_mut() {
+                if let Err(err) = p.resize(w, h) {
+                    warn!("video swapchain resize failed: {err:#}");
+                    return;
+                }
+            }
+            if self.video_w == 0 || self.video_h == 0 {
+                let _ = self.clear_matte();
+            } else {
+                let (ux, uy) = self.last_uv_scale;
+                let (mx, my) = self.last_uv_max;
+                let _ = self.draw_current_nv12(ux, uy, mx, my);
+            }
+        }
+
+        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
+            let t0 = Instant::now();
+            let res = match frame {
+                DecodedVideoFrame::D3D11(d3d) => self.render_d3d11(d3d),
+                DecodedVideoFrame::CpuNv12 {
+                    width,
+                    height,
+                    data,
+                    ..
+                } => self.render_cpu_nv12(*width, *height, data),
+                DecodedVideoFrame::GpuTexture { .. } => return,
+            };
+            match res {
+                Ok(()) => {
+                    let us = t0.elapsed().as_micros() as u32;
+                    let prev = self.render_us_ema.load(Ordering::Relaxed);
+                    let next = if prev == 0 {
+                        us
+                    } else {
+                        ((prev as u64 * 3 + us as u64) / 4) as u32
+                    };
+                    self.render_us_ema.store(next, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    warn!("video layer render failed: {err:#}");
+                }
+            }
+        }
+
+        pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+            if self.scale_mode == mode {
+                return;
+            }
+            self.scale_mode = mode;
+            if self.video_w > 0 && self.video_h > 0 {
+                let (ux, uy) = self.last_uv_scale;
+                let (mx, my) = self.last_uv_max;
+                let _ = self.draw_current_nv12(ux, uy, mx, my);
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn video_rect(&self) -> (f32, f32, f32, f32) {
+            compute_video_rect(
+                self.client_w,
+                self.client_h,
+                self.video_w,
+                self.video_h,
+                self.scale_mode,
+            )
+        }
+
+        pub fn render_p50_us(&self) -> u32 {
+            self.render_us_ema.load(Ordering::Relaxed)
+        }
+
+        fn clear_matte(&mut self) -> Result<()> {
+            let Some(p) = self.pipeline.as_ref() else {
+                return Ok(());
+            };
+            let Some(rtv) = p.rtv.as_ref() else {
+                return Ok(());
+            };
+            unsafe {
+                p.context.ClearRenderTargetView(rtv, &MATTE_BG_RGBA);
+                p.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+                p.comp_device.Commit()?;
+            }
+            Ok(())
+        }
+
+        fn render_d3d11(&mut self, frame: &D3D11DecodedFrame) -> Result<()> {
+            let incoming_raw = frame.device.as_raw() as usize;
+            let same_device = self
+                .pipeline
+                .as_ref()
+                .is_some_and(|p| p.device_raw == incoming_raw);
+            if !same_device {
+                let old_raw = self.pipeline.as_ref().map(|p| p.device_raw).unwrap_or(0);
+                debug!(
+                    old = old_raw,
+                    new = incoming_raw,
+                    "adopting MFT decoder D3D11 device for zero-copy DirectComposition swapchain"
+                );
+                self.pipeline = None;
+                match PipelineState::new(
+                    self.hwnd,
+                    frame.device.clone(),
+                    frame.context.clone(),
+                    self.client_w,
+                    self.client_h,
+                ) {
+                    Ok(p) => self.pipeline = Some(p),
+                    Err(err) => {
+                        if let Ok((fb_dev, fb_ctx)) = create_fallback_d3d11_device() {
+                            self.pipeline =
+                                PipelineState::new(self.hwnd, fb_dev, fb_ctx, self.client_w, self.client_h)
+                                    .ok();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { frame.texture.GetDesc(&mut src_desc) };
+            if src_desc.Format != DXGI_FORMAT_NV12 {
+                anyhow::bail!("unexpected D3D11 decoded texture format: {:?}", src_desc.Format);
+            }
+            let tex_w = src_desc.Width.max(2);
+            let tex_h = src_desc.Height.max(2);
+
+            let p = self.pipeline.as_mut().context("video pipeline missing")?;
+            p.ensure_nv12_texture(tex_w, tex_h)?;
+            let dst_tex = p
+                .nv12_tex
+                .as_ref()
+                .context("nv12 staging srv texture missing")?;
+
+            unsafe {
+                if let Some(mt) = &p.multithread {
+                    mt.Enter();
+                }
+                p.context.CopySubresourceRegion(
+                    dst_tex,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &frame.texture,
+                    frame.subresource_index,
+                    None,
+                );
+                if let Some(mt) = &p.multithread {
+                    mt.Leave();
+                }
+            }
+            if let Some(p) = self.pipeline.as_mut() {
+                p.use_cpu_srvs = false;
+            }
+            self.diag_last_sub = frame.subresource_index;
+            self.diag_ok = self.diag_ok.saturating_add(1);
+
+            self.video_w = frame.width.max(1);
+            self.video_h = frame.height.max(1);
+            let uv_x = (self.video_w as f32 / tex_w as f32).clamp(0.01, 1.0);
+            let uv_y = (self.video_h as f32 / tex_h as f32).clamp(0.01, 1.0);
+            let uv_max_x = (uv_x - 0.5 / tex_w as f32).max(0.0);
+            let uv_max_y = (uv_y - 0.5 / tex_h as f32).max(0.0);
+            self.last_uv_scale = (uv_x, uv_y);
+            self.last_uv_max = (uv_max_x, uv_max_y);
+            let res = self.draw_current_nv12(uv_x, uv_y, uv_max_x, uv_max_y);
+            if self.last_diag_at.elapsed() >= std::time::Duration::from_secs(2) {
+                self.last_diag_at = Instant::now();
+                info!(
+                    "client render stats (2s): ok={} sub={} present_hr=0x{:08x} ren={:.1}ms video={}x{} client={}x{}",
+                    self.diag_ok,
+                    self.diag_last_sub,
+                    self.diag_last_hr as u32,
+                    self.render_us_ema.load(Ordering::Relaxed) as f32 / 1000.0,
+                    self.video_w,
+                    self.video_h,
+                    self.client_w,
+                    self.client_h
+                );
+                self.diag_ok = 0;
+            }
+            res
+        }
+
+        fn render_cpu_nv12(&mut self, width: u32, height: u32, data: &[u8]) -> Result<()> {
+            let w = (width & !1).max(2);
+            let h = (height & !1).max(2);
+            let y_len = (w as usize) * (h as usize);
+            let expected = y_len * 3 / 2;
+            if data.len() < expected {
+                return Ok(());
+            }
+            let p = self.pipeline.as_mut().context("video pipeline missing")?;
+            p.ensure_cpu_nv12_textures(w, h)?;
+            let y_tex = p
+                .cpu_y_tex
+                .as_ref()
+                .context("cpu nv12 y texture missing")?;
+            let uv_tex = p
+                .cpu_uv_tex
+                .as_ref()
+                .context("cpu nv12 uv texture missing")?;
+
+            unsafe {
+                if let Some(mt) = &p.multithread {
+                    mt.Enter();
+                }
+                let upload_res = (|| -> Result<()> {
+                    upload_dynamic_plane(&p.context, y_tex, &data[..y_len], w as usize, h as usize)?;
+                    upload_dynamic_plane(
+                        &p.context,
+                        uv_tex,
+                        &data[y_len..expected],
+                        w as usize,
+                        (h / 2) as usize,
+                    )?;
+                    Ok(())
+                })();
+                if let Some(mt) = &p.multithread {
+                    mt.Leave();
+                }
+                upload_res?;
+            }
+            p.use_cpu_srvs = true;
+            self.video_w = width.max(1);
+            self.video_h = height.max(1);
+            let uv_max_x = (1.0 - 0.5 / w as f32).max(0.0);
+            let uv_max_y = (1.0 - 0.5 / h as f32).max(0.0);
+            self.last_uv_scale = (1.0, 1.0);
+            self.last_uv_max = (uv_max_x, uv_max_y);
+            self.draw_current_nv12(1.0, 1.0, uv_max_x, uv_max_y)
+        }
+
+        fn draw_current_nv12(&mut self, uv_x: f32, uv_y: f32, uv_max_x: f32, uv_max_y: f32) -> Result<()> {
+            let Some(p) = self.pipeline.as_ref() else {
+                return Ok(());
+            };
+            let (y_opt, uv_opt) = if p.use_cpu_srvs {
+                (p.cpu_y_srv.as_ref(), p.cpu_uv_srv.as_ref())
+            } else {
+                (p.y_srv.as_ref(), p.uv_srv.as_ref())
+            };
+            let (Some(y_srv), Some(uv_srv), Some(rtv)) = (y_opt, uv_opt, p.rtv.as_ref()) else {
+                return Ok(());
+            };
+
+            if !p.waitable_object.is_invalid() {
+                unsafe {
+                    let _ = WaitForSingleObjectEx(p.waitable_object, 16, false);
+                }
+            }
+
+            let (vx, vy, vw, vh) = compute_video_rect(
+                self.client_w,
+                self.client_h,
+                self.video_w,
+                self.video_h,
+                self.scale_mode,
+            );
+            let viewport = [D3D11_VIEWPORT {
+                TopLeftX: vx,
+                TopLeftY: vy,
+                Width: vw,
+                Height: vh,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }];
+
+            unsafe {
+                if let Some(mt) = &p.multithread {
+                    mt.Enter();
+                }
+                let draw_res = (|| -> Result<()> {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    p.context
+                        .Map(&p.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                        .context("map video constant buffer")?;
+                    let params = VideoParamsCbuf {
+                        uv_scale: [uv_x, uv_y],
+                        uv_max: [uv_max_x, uv_max_y],
+                    };
+                    std::ptr::copy_nonoverlapping(
+                        &params as *const VideoParamsCbuf as *const u8,
+                        mapped.pData.cast(),
+                        size_of::<VideoParamsCbuf>(),
+                    );
+                    p.context.Unmap(&p.cbuffer, 0);
+
+                    let ctx = &p.context;
+                    ctx.ClearRenderTargetView(rtv, &MATTE_BG_RGBA);
+                    let rtvs = [Some(rtv.clone())];
+                    ctx.OMSetRenderTargets(Some(&rtvs), None);
+                    ctx.RSSetViewports(Some(&viewport));
+                    ctx.IASetInputLayout(None);
+                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx.VSSetShader(&p.vs, None);
+                    let cbufs = [Some(p.cbuffer.clone())];
+                    ctx.VSSetConstantBuffers(0, Some(&cbufs));
+                    ctx.PSSetShader(&p.ps, None);
+                    ctx.PSSetConstantBuffers(0, Some(&cbufs));
+                    let srvs = [Some(y_srv.clone()), Some(uv_srv.clone())];
+                    ctx.PSSetShaderResources(0, Some(&srvs));
+                    let samplers = [Some(p.sampler.clone())];
+                    ctx.PSSetSamplers(0, Some(&samplers));
+                    ctx.Draw(3, 0);
+
+                    let empty_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                    ctx.PSSetShaderResources(0, Some(&empty_srvs));
+                    Ok(())
+                })();
+                if let Some(mt) = &p.multithread {
+                    mt.Leave();
+                }
+                draw_res?;
+
+                let present_hr = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                self.diag_last_hr = present_hr.0;
+                present_hr.ok()?;
+                let _ = p.comp_device.Commit();
+            }
+            Ok(())
+        }
+    }
+
+    impl PipelineState {
+        fn new(
+            hwnd: HWND,
+            device: ID3D11Device,
+            context: ID3D11DeviceContext,
+            width: u32,
+            height: u32,
+        ) -> Result<Self> {
+            let device_raw = device.as_raw() as usize;
+            let dxgi_device: IDXGIDevice = device.cast()?;
+            let adapter = unsafe { dxgi_device.GetAdapter() }?;
+            let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }?;
+
+            let comp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
+                .context("DCompositionCreateDevice failed")?;
+            let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }
+                .context("CreateTargetForHwnd(topmost=false) failed")?;
+            let _comp_visual = unsafe { comp_device.CreateVisual() }?;
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width.max(1),
+                Height: height.max(1),
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 3,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+            };
+            let sc1 = unsafe { factory.CreateSwapChainForComposition(&device, &desc, None) }
+                .context("CreateSwapChainForComposition failed")?;
+            let swap_chain: IDXGISwapChain2 = sc1.cast()?;
+            let waitable_object = unsafe {
+                swap_chain
+                    .SetMaximumFrameLatency(1)
+                    .context("SetMaximumFrameLatency(1) failed")?;
+                let h = swap_chain.GetFrameLatencyWaitableObject();
+                _comp_visual.SetContent(&swap_chain)?;
+                comp_target.SetRoot(&_comp_visual)?;
+                comp_device.Commit()?;
+                h
+            };
+
+            let rtv = create_backbuffer_rtv(&device, &swap_chain)?;
+            let (vs_blob, ps_blob) = compile_video_shaders()?;
+            let vs = unsafe {
+                let slice = std::slice::from_raw_parts(
+                    vs_blob.GetBufferPointer() as *const u8,
+                    vs_blob.GetBufferSize(),
+                );
+                let mut out = None;
+                device.CreateVertexShader(slice, None, Some(&mut out))?;
+                out.context("CreateVertexShader returned None")?
+            };
+            let ps = unsafe {
+                let slice = std::slice::from_raw_parts(
+                    ps_blob.GetBufferPointer() as *const u8,
+                    ps_blob.GetBufferSize(),
+                );
+                let mut out = None;
+                device.CreatePixelShader(slice, None, Some(&mut out))?;
+                out.context("CreatePixelShader returned None")?
+            };
+
+            let sampler = unsafe {
+                let mut out = None;
+                let sdesc = D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                };
+                device.CreateSamplerState(&sdesc, Some(&mut out))?;
+                out.context("CreateSamplerState returned None")?
+            };
+
+            let cbuffer = unsafe {
+                let mut out = None;
+                let bdesc = D3D11_BUFFER_DESC {
+                    ByteWidth: size_of::<VideoParamsCbuf>() as u32,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                device.CreateBuffer(&bdesc, None, Some(&mut out))?;
+                out.context("CreateBuffer returned None")?
+            };
+
+            let multithread = device.cast::<ID3D11Multithread>().ok();
+            if let Some(mt) = &multithread {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+            }
+            Ok(Self {
+                device_raw,
+                device,
+                context,
+                multithread,
+                comp_device,
+                comp_target,
+                _comp_visual,
+                swap_chain,
+                waitable_object,
+                rtv: Some(rtv),
+                vs,
+                ps,
+                sampler,
+                cbuffer,
+                nv12_tex: None,
+                y_srv: None,
+                uv_srv: None,
+                nv12_tex_size: (0, 0),
+                cpu_y_tex: None,
+                cpu_uv_tex: None,
+                cpu_y_srv: None,
+                cpu_uv_srv: None,
+                cpu_tex_size: (0, 0),
+                use_cpu_srvs: false,
+            })
+        }
+
+        fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+            unsafe {
+                self.context.OMSetRenderTargets(None, None);
+            }
+            self.rtv = None;
+            unsafe {
+                self.context.Flush();
+                self.swap_chain.ResizeBuffers(
+                    0,
+                    width.max(1),
+                    height.max(1),
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                )?;
+            }
+            self.rtv = Some(create_backbuffer_rtv(&self.device, &self.swap_chain)?);
+            unsafe {
+                self.comp_device.Commit()?;
+            }
+            Ok(())
+        }
+
+        fn ensure_nv12_texture(&mut self, width: u32, height: u32) -> Result<()> {
+            if self.nv12_tex.is_some() && self.nv12_tex_size == (width, height) {
+                return Ok(());
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let tex = unsafe {
+                let mut out = None;
+                self.device.CreateTexture2D(&desc, None, Some(&mut out))?;
+                out.context("CreateTexture2D(NV12) returned None")?
+            };
+
+            let y_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8_UNORM,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            let uv_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8_UNORM,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+
+            let y_srv = unsafe {
+                let mut out = None;
+                self.device
+                    .CreateShaderResourceView(&tex, Some(&y_srv_desc), Some(&mut out))?;
+                out.context("CreateShaderResourceView(Y) returned None")?
+            };
+            let uv_srv = unsafe {
+                let mut out = None;
+                self.device
+                    .CreateShaderResourceView(&tex, Some(&uv_srv_desc), Some(&mut out))?;
+                out.context("CreateShaderResourceView(UV) returned None")?
+            };
+
+            self.nv12_tex = Some(tex);
+            self.y_srv = Some(y_srv);
+            self.uv_srv = Some(uv_srv);
+            self.nv12_tex_size = (width, height);
+            Ok(())
+        }
+
+        fn ensure_cpu_nv12_textures(&mut self, width: u32, height: u32) -> Result<()> {
+            if self.cpu_y_tex.is_some()
+                && self.cpu_uv_tex.is_some()
+                && self.cpu_tex_size == (width, height)
+            {
+                return Ok(());
+            }
+            let make_plane = |pw: u32,
+                              ph: u32,
+                              fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT|
+             -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: pw,
+                    Height: ph,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                let tex = unsafe {
+                    let mut out = None;
+                    self.device.CreateTexture2D(&desc, None, Some(&mut out))?;
+                    out.context("CreateTexture2D(dynamic NV12 plane) returned None")?
+                };
+                let srv = unsafe {
+                    let mut out = None;
+                    self.device
+                        .CreateShaderResourceView(&tex, None, Some(&mut out))?;
+                    out.context("CreateShaderResourceView(dynamic NV12 plane) returned None")?
+                };
+                Ok((tex, srv))
+            };
+
+            let (y_tex, y_srv) = make_plane(width, height, DXGI_FORMAT_R8_UNORM)?;
+            let (uv_tex, uv_srv) = make_plane(width / 2, height / 2, DXGI_FORMAT_R8G8_UNORM)?;
+            self.cpu_y_tex = Some(y_tex);
+            self.cpu_uv_tex = Some(uv_tex);
+            self.cpu_y_srv = Some(y_srv);
+            self.cpu_uv_srv = Some(uv_srv);
+            self.cpu_tex_size = (width, height);
+            Ok(())
+        }
+    }
+
+    unsafe fn upload_dynamic_plane(
+        ctx: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+        src: &[u8],
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            ctx.Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .context("Map dynamic NV12 plane failed")?;
+        }
+        let dst_pitch = mapped.RowPitch as usize;
+        let dst_base = mapped.pData as *mut u8;
+        if dst_pitch >= row_bytes && !dst_base.is_null() {
+            for r in 0..rows {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(r * row_bytes),
+                        dst_base.add(r * dst_pitch),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+        unsafe {
+            ctx.Unmap(tex, 0);
+        }
+        Ok(())
+    }
+
+    fn create_fallback_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+        Ok((
+            device.context("D3D11CreateDevice returned no device")?,
+            context.context("D3D11CreateDevice returned no context")?,
+        ))
+    }
+
+    fn create_backbuffer_rtv(
+        device: &ID3D11Device,
+        swap_chain: &IDXGISwapChain2,
+    ) -> Result<ID3D11RenderTargetView> {
+        let backbuffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&backbuffer, None, Some(&mut rtv)) }?;
+        rtv.context("CreateRenderTargetView returned None")
+    }
+
+    fn compile_hlsl(source: &str, entry: &[u8], target: &[u8]) -> Result<ID3DBlob> {
+        let mut code = None;
+        let mut err_blob = None;
+        let hr = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                None,
+                None,
+                None,
+                PCSTR(entry.as_ptr()),
+                PCSTR(target.as_ptr()),
+                0,
+                0,
+                &mut code,
+                Some(&mut err_blob),
+            )
+        };
+        if let Err(err) = hr {
+            let msg = err_blob
+                .map(|b| unsafe {
+                    std::str::from_utf8(std::slice::from_raw_parts(
+                        b.GetBufferPointer() as *const u8,
+                        b.GetBufferSize(),
+                    ))
+                    .unwrap_or("unknown hlsl error")
+                    .to_string()
+                })
+                .unwrap_or_default();
+            anyhow::bail!("D3DCompile failed ({err}): {msg}");
+        }
+        code.context("D3DCompile produced no bytecode")
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod metal_impl {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    use anyhow::{Result, bail};
+    use block2::RcBlock;
+    use fluxdesk_core::{DecodedVideoFrame, VideoScaleMode};
+    use objc2::encode::{Encode, Encoding};
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::msg_send;
+    use objc2_foundation::{NSError, NSString};
+    use tracing::info;
+
+    use super::compute_video_rect;
+
+    type CVMetalTextureCacheRef = *mut c_void;
+    type CVMetalTextureRef = *mut c_void;
+    type CVPixelBufferRef = *mut c_void;
+
+    // MTLPixelFormat constants
+    const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
+    const MTL_PIXEL_FORMAT_R16_UNORM: usize = 20;
+    const MTL_PIXEL_FORMAT_RG8_UNORM: usize = 30;
+    const MTL_PIXEL_FORMAT_RG16_UNORM: usize = 60;
+    const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+    // MTLPrimitiveTypeTriangle = 3, MTLLoadActionClear = 2, MTLStoreActionStore = 1
+    const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
+    const MTL_LOAD_ACTION_CLEAR: usize = 2;
+    const MTL_STORE_ACTION_STORE: usize = 1;
+    // kCALayerWidthSizable (1 << 1) | kCALayerHeightSizable (1 << 4)
+    const CA_LAYER_FLEXIBLE_SIZE_MASK: u32 = (1 << 1) | (1 << 4);
+    // NSViewWidthSizable (2) | NSViewHeightSizable (16)
+    const NS_VIEW_FLEXIBLE_SIZE_MASK: usize = 2 | 16;
+    // NSWindowOrderingMode::NSWindowBelow (-1)
+    const NS_WINDOW_BELOW: isize = -1;
+    // P010 pixel format FourCCs ('xf20' full range, 'x420' video range)
+    const K_CV_PIXEL_FORMAT_P010_FULL: u32 = 0x7866_3230;
+    const K_CV_PIXEL_FORMAT_P010_VIDEO: u32 = 0x7834_3230;
+
+    const MSL_VIDEO_SHADERS: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex VSOut video_vs(uint vid [[vertex_id]]) {
+    VSOut out;
+    float2 grid = float2((vid << 1) & 2, vid & 2);
+    out.position = float4(grid * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    out.uv = grid;
+    return out;
+}
+
+fragment float4 nv12_fs(
+    VSOut in [[stage_in]],
+    texture2d<float> y_tex [[texture(0)]],
+    texture2d<float> uv_tex [[texture(1)]]
+) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float y = y_tex.sample(s, in.uv).r;
+    float2 uv = uv_tex.sample(s, in.uv).rg - float2(0.5, 0.5);
+    // BT.709 Full Range (0..255) -> RGB
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
+
+static inline float3 pq_to_linear(float3 pq) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(pq, float3(0.0)), float3(1.0 / m2));
+    float3 num = max(p - c1, float3(0.0));
+    float3 den = max(c2 - c3 * p, float3(1e-6));
+    return pow(num / den, float3(1.0 / m1));
+}
+
+fragment float4 p010_fs(
+    VSOut in [[stage_in]],
+    texture2d<float> y_tex [[texture(0)]],
+    texture2d<float> uv_tex [[texture(1)]]
+) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float y = y_tex.sample(s, in.uv).r;
+    float2 uv = uv_tex.sample(s, in.uv).rg - float2(0.5, 0.5);
+    // BT.2020 YCbCr -> PQ RGB -> lightweight Reinhard tone-map to SDR sRGB
+    float r = y + 1.4746 * uv.y;
+    float g = y - 0.164553 * uv.x - 0.571353 * uv.y;
+    float b = y + 1.8814 * uv.x;
+    float3 lin = pq_to_linear(saturate(float3(r, g, b))) * 12.0;
+    float3 mapped = lin / (1.0 + lin);
+    float3 srgb = pow(saturate(mapped), float3(1.0 / 2.2));
+    return float4(srgb, 1.0);
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    unsafe impl Encode for CgPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+
+    unsafe impl Encode for CgSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    unsafe impl Encode for CgRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[CgPoint::ENCODING, CgSize::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlClearColor {
+        red: f64,
+        green: f64,
+        blue: f64,
+        alpha: f64,
+    }
+
+    unsafe impl Encode for MtlClearColor {
+        const ENCODING: Encoding = Encoding::Struct(
+            "?",
+            &[f64::ENCODING, f64::ENCODING, f64::ENCODING, f64::ENCODING],
+        );
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlViewport {
+        origin_x: f64,
+        origin_y: f64,
+        width: f64,
+        height: f64,
+        znear: f64,
+        zfar: f64,
+    }
+
+    unsafe impl Encode for MtlViewport {
+        const ENCODING: Encoding = Encoding::Struct(
+            "?",
+            &[
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+            ],
+        );
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGColorSpaceSRGB: *const c_void;
+        fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut AnyObject;
+    }
+
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
+        fn CVMetalTextureCacheCreate(
+            allocator: *const c_void,
+            cache_attributes: *const c_void,
+            metal_device: *mut AnyObject,
+            texture_attributes: *const c_void,
+            cache_out: *mut CVMetalTextureCacheRef,
+        ) -> i32;
+        fn CVMetalTextureCacheCreateTextureFromImage(
+            allocator: *const c_void,
+            texture_cache: CVMetalTextureCacheRef,
+            source_image: CVPixelBufferRef,
+            texture_attributes: *const c_void,
+            pixel_format: usize,
+            width: usize,
+            height: usize,
+            plane_index: usize,
+            texture_out: *mut CVMetalTextureRef,
+        ) -> i32;
+        fn CVMetalTextureGetTexture(image: CVMetalTextureRef) -> *mut AnyObject;
+        fn CVMetalTextureCacheFlush(texture_cache: CVMetalTextureCacheRef, options: u64);
+    }
+
+    pub(crate) fn compile_metal_pipelines(
+        mtl_device: &AnyObject,
+    ) -> Result<(Retained<AnyObject>, Retained<AnyObject>)> {
+        autoreleasepool(|_| unsafe {
+            let source = NSString::from_str(MSL_VIDEO_SHADERS);
+            let mut err: *mut NSError = std::ptr::null_mut();
+            let library_raw: *mut AnyObject = msg_send![
+                mtl_device,
+                newLibraryWithSource: &*source,
+                options: std::ptr::null_mut::<AnyObject>(),
+                error: &mut err
+            ];
+            let Some(library) = Retained::from_raw(library_raw) else {
+                bail!("Metal shader compilation failed: {}", describe_ns_error(err));
+            };
+
+            let vs_name = NSString::from_str("video_vs");
+            let nv12_name = NSString::from_str("nv12_fs");
+            let p010_name = NSString::from_str("p010_fs");
+
+            let vs_fn: Retained<AnyObject> =
+                Retained::from_raw(msg_send![&*library, newFunctionWithName: &*vs_name])
+                    .ok_or_else(|| anyhow::anyhow!("Metal function video_vs not found"))?;
+            let nv12_fn: Retained<AnyObject> =
+                Retained::from_raw(msg_send![&*library, newFunctionWithName: &*nv12_name])
+                    .ok_or_else(|| anyhow::anyhow!("Metal function nv12_fs not found"))?;
+            let p010_fn: Retained<AnyObject> =
+                Retained::from_raw(msg_send![&*library, newFunctionWithName: &*p010_name])
+                    .ok_or_else(|| anyhow::anyhow!("Metal function p010_fs not found"))?;
+
+            let nv12_pso = build_pipeline_state(mtl_device, &vs_fn, &nv12_fn)?;
+            let p010_pso = build_pipeline_state(mtl_device, &vs_fn, &p010_fn)?;
+            Ok((nv12_pso, p010_pso))
+        })
+    }
+
+    unsafe fn build_pipeline_state(
+        mtl_device: &AnyObject,
+        vs_fn: &AnyObject,
+        fs_fn: &AnyObject,
+    ) -> Result<Retained<AnyObject>> {
+        let desc_cls = AnyClass::get(c"MTLRenderPipelineDescriptor")
+            .ok_or_else(|| anyhow::anyhow!("MTLRenderPipelineDescriptor class unavailable"))?;
+        unsafe {
+            let alloc: *mut AnyObject = msg_send![desc_cls, alloc];
+            let desc: Retained<AnyObject> = Retained::from_raw(msg_send![alloc, init])
+                .ok_or_else(|| anyhow::anyhow!("MTLRenderPipelineDescriptor init failed"))?;
+            let _: () = msg_send![&*desc, setVertexFunction: vs_fn];
+            let _: () = msg_send![&*desc, setFragmentFunction: fs_fn];
+            let attachments: *mut AnyObject = msg_send![&*desc, colorAttachments];
+            let att0: *mut AnyObject = msg_send![attachments, objectAtIndexedSubscript: 0usize];
+            let _: () = msg_send![att0, setPixelFormat: MTL_PIXEL_FORMAT_BGRA8_UNORM];
+
+            let mut err: *mut NSError = std::ptr::null_mut();
+            let pso_raw: *mut AnyObject = msg_send![
+                mtl_device,
+                newRenderPipelineStateWithDescriptor: &*desc,
+                error: &mut err
+            ];
+            Retained::from_raw(pso_raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "newRenderPipelineStateWithDescriptor failed: {}",
+                    describe_ns_error(err)
+                )
+            })
+        }
+    }
+
+    fn describe_ns_error(err: *mut NSError) -> String {
+        if err.is_null() {
+            return "unknown Metal error".to_string();
+        }
+        unsafe {
+            let desc: Retained<NSString> = msg_send![err, localizedDescription];
+            desc.to_string()
+        }
+    }
+
+    /// macOS bottom-layer `CAMetalLayer` dual-layer native video compositor mounted below GPUI's
+    /// transparent Metal `CALayer` inside the shared `NSView`. Decoded `CVPixelBuffer` frames are
+    /// mapped zero-copy via `CVMetalTextureCacheCreateTextureFromImage` and rendered directly to
+    /// the dedicated `CAMetalLayer` with zero GPUI redraws.
+    pub struct MetalDualLayerRenderer {
+        _ns_view: usize,
+        mtl_device: Retained<AnyObject>,
+        cmd_queue: Retained<AnyObject>,
+        video_view: Option<Retained<AnyObject>>,
+        metal_layer: Retained<AnyObject>,
+        nv12_pipeline: Retained<AnyObject>,
+        p010_pipeline: Retained<AnyObject>,
+        tex_cache: CVMetalTextureCacheRef,
+        backing_scale: f64,
+        client_size: (u32, u32),
+        video_size: (u32, u32),
+        scale_mode: VideoScaleMode,
+        render_us_ema: AtomicU32,
+    }
+
+    unsafe impl Send for MetalDualLayerRenderer {}
+
+    impl MetalDualLayerRenderer {
+        pub fn new(ns_view_isize: isize, client_w: u32, client_h: u32) -> Result<Self> {
+            if ns_view_isize == 0 {
+                bail!("invalid NSView pointer for CAMetalLayer dual-layer compositor");
+            }
+            autoreleasepool(|_| unsafe {
+                let mtl_device = Retained::from_raw(MTLCreateSystemDefaultDevice())
+                    .ok_or_else(|| anyhow::anyhow!("MTLCreateSystemDefaultDevice returned null"))?;
+
+                let cmd_queue = Retained::from_raw(msg_send![&*mtl_device, newCommandQueue])
+                    .ok_or_else(|| anyhow::anyhow!("Metal newCommandQueue returned null"))?;
+
+                let (nv12_pipeline, p010_pipeline) = compile_metal_pipelines(&mtl_device)?;
+
+                let mut tex_cache: CVMetalTextureCacheRef = std::ptr::null_mut();
+                let status = CVMetalTextureCacheCreate(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Retained::as_ptr(&mtl_device) as *mut AnyObject,
+                    std::ptr::null(),
+                    &mut tex_cache,
+                );
+                if status != 0 || tex_cache.is_null() {
+                    bail!("CVMetalTextureCacheCreate failed with status {status}");
+                }
+
+                let view = ns_view_isize as *mut AnyObject;
+                let superview: *mut AnyObject = msg_send![view, superview];
+                let view_bounds: CgRect = msg_send![view, bounds];
+                let view_frame: CgRect = msg_send![view, frame];
+
+                let win: *mut AnyObject = msg_send![view, window];
+                let backing_scale: f64 = if !win.is_null() {
+                    let s: f64 = msg_send![win, backingScaleFactor];
+                    if s > 0.0 { s } else { 1.0 }
+                } else {
+                    1.0
+                };
+
+                let layer_cls = AnyClass::get(c"CAMetalLayer")
+                    .ok_or_else(|| anyhow::anyhow!("CAMetalLayer class unavailable"))?;
+                let layer_alloc: *mut AnyObject = msg_send![layer_cls, alloc];
+                let metal_layer = Retained::from_raw(msg_send![layer_alloc, init])
+                    .ok_or_else(|| anyhow::anyhow!("CAMetalLayer init failed"))?;
+
+                let w = client_w.max(1);
+                let h = client_h.max(1);
+
+                begin_no_anim_transaction();
+                let _: () = msg_send![&*metal_layer, setDevice: &*mtl_device];
+                let _: () = msg_send![&*metal_layer, setPixelFormat: MTL_PIXEL_FORMAT_BGRA8_UNORM];
+                let srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if !srgb_space.is_null() {
+                    let _: () = msg_send![&*metal_layer, setColorspace: srgb_space];
+                    CGColorSpaceRelease(srgb_space);
+                }
+                let _: () = msg_send![&*metal_layer, setFramebufferOnly: Bool::YES];
+                let _: () = msg_send![&*metal_layer, setDisplaySyncEnabled: Bool::NO];
+                let _: () = msg_send![&*metal_layer, setMaximumDrawableCount: 2usize];
+                let _: () = msg_send![&*metal_layer, setOpaque: Bool::YES];
+                let _: () = msg_send![&*metal_layer, setContentsScale: backing_scale];
+                let _: () = msg_send![&*metal_layer, setFrame: view_bounds];
+                let _: () = msg_send![
+                    &*metal_layer,
+                    setDrawableSize: CgSize {
+                        width: f64::from(w),
+                        height: f64::from(h),
+                    }
+                ];
+                let _: () = msg_send![&*metal_layer, setAutoresizingMask: CA_LAYER_FLEXIBLE_SIZE_MASK];
+
+                // Mount the video CAMetalLayer on a sibling layer-hosting NSView ordered strictly
+                // BELOW GPUI's native_view so GPUI's transparent overlay (toolbar/HUD) stays on top.
+                let video_view = if !superview.is_null() {
+                    let ns_view_cls = AnyClass::get(c"NSView")
+                        .ok_or_else(|| anyhow::anyhow!("NSView class unavailable"))?;
+                    let alloc: *mut AnyObject = msg_send![ns_view_cls, alloc];
+                    let vv = Retained::from_raw(msg_send![alloc, initWithFrame: view_frame])
+                        .ok_or_else(|| anyhow::anyhow!("NSView initWithFrame failed"))?;
+                    let _: () = msg_send![&*vv, setAutoresizingMask: NS_VIEW_FLEXIBLE_SIZE_MASK];
+                    let _: () = msg_send![&*vv, setLayer: &*metal_layer];
+                    let _: () = msg_send![&*vv, setWantsLayer: Bool::YES];
+                    let _: () = msg_send![
+                        superview,
+                        addSubview: &*vv,
+                        positioned: NS_WINDOW_BELOW,
+                        relativeTo: view
+                    ];
+                    Some(vv)
+                } else {
+                    let _: () = msg_send![view, setWantsLayer: Bool::YES];
+                    let host_layer: *mut AnyObject = msg_send![view, layer];
+                    if !host_layer.is_null() {
+                        let _: () = msg_send![host_layer, insertSublayer: &*metal_layer, atIndex: 0u32];
+                    }
+                    None
+                };
+                commit_transaction();
+
+                info!(
+                    "macOS CAMetalLayer dual-layer compositor attached ({}x{}, scale={:.1}x, sibling_view={})",
+                    w,
+                    h,
+                    backing_scale,
+                    video_view.is_some()
+                );
+                Ok(Self {
+                    _ns_view: ns_view_isize as usize,
+                    mtl_device,
+                    cmd_queue,
+                    video_view,
+                    metal_layer,
+                    nv12_pipeline,
+                    p010_pipeline,
+                    tex_cache,
+                    backing_scale,
+                    client_size: (w, h),
+                    video_size: (0, 0),
+                    scale_mode: VideoScaleMode::Contain,
+                    render_us_ema: AtomicU32::new(0),
+                })
+            })
+        }
+
+        pub fn resize(&mut self, width: u32, height: u32) {
+            let w = width.max(1);
+            let h = height.max(1);
+            if self.client_size == (w, h) {
+                return;
+            }
+            self.client_size = (w, h);
+            autoreleasepool(|_| unsafe {
+                let scale = self.backing_scale.max(1.0);
+                let frame = CgRect {
+                    origin: CgPoint { x: 0.0, y: 0.0 },
+                    size: CgSize {
+                        width: f64::from(w) / scale,
+                        height: f64::from(h) / scale,
+                    },
+                };
+                begin_no_anim_transaction();
+                if let Some(ref vv) = self.video_view {
+                    let _: () = msg_send![&**vv, setFrame: frame];
+                } else {
+                    let _: () = msg_send![&*self.metal_layer, setFrame: frame];
+                }
+                let _: () = msg_send![
+                    &*self.metal_layer,
+                    setDrawableSize: CgSize {
+                        width: f64::from(w),
+                        height: f64::from(h),
+                    }
+                ];
+                commit_transaction();
+            });
+        }
+
+        pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+            self.scale_mode = mode;
+        }
+
+        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
+            let t0 = Instant::now();
+            if let DecodedVideoFrame::GpuTexture {
+                raw_ptr,
+                width,
+                height,
+                ..
+            } = frame
+            {
+                let w = (*width).max(1);
+                let h = (*height).max(1);
+                self.video_size = (w, h);
+                let pb = *raw_ptr as CVPixelBufferRef;
+                if !pb.is_null() {
+                    self.render_cv_pixel_buffer(pb, w, h);
+                }
+            }
+            let elapsed = t0.elapsed().as_micros() as u32;
+            let prev = self.render_us_ema.load(Ordering::Relaxed);
+            let next = if prev == 0 {
+                elapsed
+            } else {
+                (prev * 3 + elapsed) / 4
+            };
+            self.render_us_ema.store(next, Ordering::Relaxed);
+        }
+
+        fn render_cv_pixel_buffer(&mut self, pb: CVPixelBufferRef, width: u32, height: u32) {
+            autoreleasepool(|_| unsafe {
+                let fmt = CVPixelBufferGetPixelFormatType(pb);
+                let is_p010 =
+                    fmt == K_CV_PIXEL_FORMAT_P010_FULL || fmt == K_CV_PIXEL_FORMAT_P010_VIDEO;
+                let (y_fmt, uv_fmt, pipeline) = if is_p010 {
+                    (
+                        MTL_PIXEL_FORMAT_R16_UNORM,
+                        MTL_PIXEL_FORMAT_RG16_UNORM,
+                        &*self.p010_pipeline,
+                    )
+                } else {
+                    (
+                        MTL_PIXEL_FORMAT_R8_UNORM,
+                        MTL_PIXEL_FORMAT_RG8_UNORM,
+                        &*self.nv12_pipeline,
+                    )
+                };
+
+                let mut y_cv: CVMetalTextureRef = std::ptr::null_mut();
+                let mut uv_cv: CVMetalTextureRef = std::ptr::null_mut();
+                let rc_y = CVMetalTextureCacheCreateTextureFromImage(
+                    std::ptr::null(),
+                    self.tex_cache,
+                    pb,
+                    std::ptr::null(),
+                    y_fmt,
+                    width as usize,
+                    height as usize,
+                    0,
+                    &mut y_cv,
+                );
+                let rc_uv = CVMetalTextureCacheCreateTextureFromImage(
+                    std::ptr::null(),
+                    self.tex_cache,
+                    pb,
+                    std::ptr::null(),
+                    uv_fmt,
+                    (width as usize / 2).max(1),
+                    (height as usize / 2).max(1),
+                    1,
+                    &mut uv_cv,
+                );
+                if rc_y != 0 || rc_uv != 0 || y_cv.is_null() || uv_cv.is_null() {
+                    if !y_cv.is_null() {
+                        CFRelease(y_cv);
+                    }
+                    if !uv_cv.is_null() {
+                        CFRelease(uv_cv);
+                    }
+                    return;
+                }
+
+                let y_mtl = CVMetalTextureGetTexture(y_cv);
+                let uv_mtl = CVMetalTextureGetTexture(uv_cv);
+                let drawable: *mut AnyObject = msg_send![&*self.metal_layer, nextDrawable];
+                if y_mtl.is_null() || uv_mtl.is_null() || drawable.is_null() {
+                    CFRelease(y_cv);
+                    CFRelease(uv_cv);
+                    return;
+                }
+
+                let drawable_tex: *mut AnyObject = msg_send![drawable, texture];
+                let pass_cls = match AnyClass::get(c"MTLRenderPassDescriptor") {
+                    Some(c) => c,
+                    None => {
+                        CFRelease(y_cv);
+                        CFRelease(uv_cv);
+                        return;
+                    }
+                };
+                let pass_desc: *mut AnyObject = msg_send![pass_cls, renderPassDescriptor];
+                let color_atts: *mut AnyObject = msg_send![pass_desc, colorAttachments];
+                let att0: *mut AnyObject = msg_send![color_atts, objectAtIndexedSubscript: 0usize];
+                let _: () = msg_send![att0, setTexture: drawable_tex];
+                let _: () = msg_send![att0, setLoadAction: MTL_LOAD_ACTION_CLEAR];
+                let _: () = msg_send![att0, setStoreAction: MTL_STORE_ACTION_STORE];
+                let _: () = msg_send![
+                    att0,
+                    setClearColor: MtlClearColor {
+                        red: 0.0667,
+                        green: 0.0745,
+                        blue: 0.0902,
+                        alpha: 1.0,
+                    }
+                ];
+
+                let cmd_buf: *mut AnyObject = msg_send![&*self.cmd_queue, commandBuffer];
+                if cmd_buf.is_null() {
+                    CFRelease(y_cv);
+                    CFRelease(uv_cv);
+                    return;
+                }
+
+                let encoder: *mut AnyObject =
+                    msg_send![cmd_buf, renderCommandEncoderWithDescriptor: pass_desc];
+                if encoder.is_null() {
+                    CFRelease(y_cv);
+                    CFRelease(uv_cv);
+                    return;
+                }
+
+                let (vx, vy, vw, vh) = compute_video_rect(
+                    self.client_size.0,
+                    self.client_size.1,
+                    width,
+                    height,
+                    self.scale_mode,
+                );
+                let _: () = msg_send![
+                    encoder,
+                    setViewport: MtlViewport {
+                        origin_x: f64::from(vx),
+                        origin_y: f64::from(vy),
+                        width: f64::from(vw),
+                        height: f64::from(vh),
+                        znear: 0.0,
+                        zfar: 1.0,
+                    }
+                ];
+                let _: () = msg_send![encoder, setRenderPipelineState: pipeline];
+                let _: () = msg_send![encoder, setFragmentTexture: y_mtl, atIndex: 0usize];
+                let _: () = msg_send![encoder, setFragmentTexture: uv_mtl, atIndex: 1usize];
+                let _: () = msg_send![
+                    encoder,
+                    drawPrimitives: MTL_PRIMITIVE_TYPE_TRIANGLE,
+                    vertexStart: 0usize,
+                    vertexCount: 3usize
+                ];
+                let _: () = msg_send![encoder, endEncoding];
+                let _: () = msg_send![cmd_buf, presentDrawable: drawable];
+
+                // Extend CVMetalTexture (and underlying CVPixelBuffer) lifetime until GPU completion
+                // to avoid tearing or black frames under low-quota VideoToolbox buffer pools.
+                let y_raw = y_cv as usize;
+                let uv_raw = uv_cv as usize;
+                let completion = RcBlock::new(move |_cb: *mut AnyObject| {
+                    CFRelease(y_raw as *const c_void);
+                    CFRelease(uv_raw as *const c_void);
+                });
+                let _: () = msg_send![cmd_buf, addCompletedHandler: &*completion];
+                let _: () = msg_send![cmd_buf, commit];
+                CVMetalTextureCacheFlush(self.tex_cache, 0);
+            });
+        }
+
+        pub fn video_rect(&self) -> (f32, f32, f32, f32) {
+            compute_video_rect(
+                self.client_size.0,
+                self.client_size.1,
+                self.video_size.0,
+                self.video_size.1,
+                self.scale_mode,
+            )
+        }
+
+        pub fn render_p50_us(&self) -> u32 {
+            self.render_us_ema.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for MetalDualLayerRenderer {
+        fn drop(&mut self) {
+            autoreleasepool(|_| unsafe {
+                begin_no_anim_transaction();
+                if let Some(vv) = self.video_view.take() {
+                    let _: () = msg_send![&*vv, removeFromSuperview];
+                } else {
+                    let _: () = msg_send![&*self.metal_layer, removeFromSuperlayer];
+                }
+                commit_transaction();
+                if !self.tex_cache.is_null() {
+                    CVMetalTextureCacheFlush(self.tex_cache, 0);
+                    CFRelease(self.tex_cache);
+                    self.tex_cache = std::ptr::null_mut();
+                }
+                let _ = &self.mtl_device;
+            });
+        }
+    }
+
+    unsafe fn begin_no_anim_transaction() {
+        if let Some(cls) = AnyClass::get(c"CATransaction") {
+            let _: () = msg_send![cls, begin];
+            let _: () = msg_send![cls, setDisableActions: Bool::YES];
+        }
+    }
+
+    unsafe fn commit_transaction() {
+        if let Some(cls) = AnyClass::get(c"CATransaction") {
+            let _: () = msg_send![cls, commit];
+        }
+    }
+
+    pub(crate) fn create_system_metal_device() -> Option<Retained<AnyObject>> {
+        unsafe { Retained::from_raw(MTLCreateSystemDefaultDevice()) }
+    }
+}
+
+/// Cross-platform handle to the native bottom-layer video renderer attached to a stream window.
+pub struct NativeVideoRenderer {
+    #[cfg(target_os = "windows")]
+    inner: win32_impl::DirectCompositionVideoLayer,
+    #[cfg(target_os = "macos")]
+    inner: metal_impl::MetalDualLayerRenderer,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    client_size: (u32, u32),
+    last_video_size: (u32, u32),
+}
+
+impl NativeVideoRenderer {
+    #[cfg(target_os = "windows")]
+    pub fn from_raw_hwnd(hwnd_isize: isize, client_w: u32, client_h: u32) -> Result<Self> {
+        let hwnd = windows::Win32::Foundation::HWND(hwnd_isize as *mut std::ffi::c_void);
+        Ok(Self {
+            inner: win32_impl::DirectCompositionVideoLayer::new(hwnd, client_w, client_h)?,
+            last_video_size: (0, 0),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn from_raw_hwnd(ns_view_isize: isize, client_w: u32, client_h: u32) -> Result<Self> {
+        Ok(Self {
+            inner: metal_impl::MetalDualLayerRenderer::new(ns_view_isize, client_w, client_h)?,
+            last_video_size: (0, 0),
+        })
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    pub fn from_raw_hwnd(_hwnd_isize: isize, client_w: u32, client_h: u32) -> Result<Self> {
+        Ok(Self {
+            client_size: (client_w.max(1), client_h.max(1)),
+            last_video_size: (0, 0),
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.inner.resize(width, height);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            self.client_size = (width.max(1), height.max(1));
+        }
+    }
+
+    pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
+        match frame {
+            #[cfg(target_os = "windows")]
+            DecodedVideoFrame::D3D11(f) => self.last_video_size = (f.width.max(1), f.height.max(1)),
+            DecodedVideoFrame::CpuNv12 { width, height, .. }
+            | DecodedVideoFrame::GpuTexture { width, height, .. } => {
+                self.last_video_size = ((*width).max(1), (*height).max(1));
+            }
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.inner.render_frame(frame);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = frame;
+    }
+
+    pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.inner.set_scale_mode(mode);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = mode;
+    }
+
+    pub fn video_size(&self) -> (u32, u32) {
+        self.last_video_size
+    }
+
+    #[allow(dead_code)]
+    pub fn video_rect(&self) -> (f32, f32, f32, f32) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            self.inner.video_rect()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            (0.0, 0.0, self.client_size.0 as f32, self.client_size.1 as f32)
+        }
+    }
+
+    pub fn render_p50_us(&self) -> u32 {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            self.inner.render_p50_us()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contain_rect_centers_letterbox_preserving_aspect() {
+        let (x, y, w, h) = compute_contain_rect(1000, 800, 1920, 1080);
+        assert!((w - 1000.0).abs() < 0.01);
+        assert!((h - 562.5).abs() < 0.01);
+        assert!((x - 0.0).abs() < 0.01);
+        assert!((y - 118.75).abs() < 0.01);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nv12_video_shaders_compile() {
+        let (vs, ps) = win32_impl::compile_video_shaders().expect("compile shaders");
+        unsafe {
+            assert!(vs.GetBufferSize() > 0);
+            assert!(ps.GetBufferSize() > 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_nv12_and_p010_shaders_compile() {
+        let dev = metal_impl::create_system_metal_device().expect("Metal device");
+        let (_nv12, _p010) = metal_impl::compile_metal_pipelines(&dev).expect("compile MSL");
+    }
+}

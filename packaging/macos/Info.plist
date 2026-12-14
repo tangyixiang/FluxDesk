@@ -23,13 +23,15 @@
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>12.3</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
   <string>FluxDesk requires Screen Recording permission to stream this Mac desktop to authorized peers.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>FluxDesk requires System Audio Recording permission to capture desktop audio during remote sessions.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>FluxDesk optionally uses the microphone when voice passthrough is enabled during a remote session.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>FluxDesk uses the local network to discover peers on the same LAN for low-latency direct streaming.</string>
   <key>NSBonjourServices</key>

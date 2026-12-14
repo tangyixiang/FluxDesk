@@ -249,7 +249,6 @@ fn render_device_card(
 
     let has_custom_preset = snap.config.device_presets.contains_key(&device.device_id);
     let dev_connect = device.clone();
-    let dev_pair = device.clone();
     let dev_preset = device.clone();
 
     div()
@@ -309,10 +308,7 @@ fn render_device_card(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(theme::text_muted())
-                                        .child(match device.sunshine_base_port {
-                                            Some(p) => format!("{os_label} · :{p}"),
-                                            None => format!("{os_label} · 动态端口"),
-                                        }),
+                                        .child(format!("{os_label} · QUIC :{}", device.quic_port)),
                                 ),
                         ),
                 )
@@ -371,32 +367,11 @@ fn render_device_card(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.backend.send(BackendCommand::ConnectDevice {
                                 device: dev_connect.clone(),
-                                app: "Desktop".to_string(),
                                 preset: None,
                             });
                             cx.notify();
                         }))
                         .child("连接桌面"),
-                )
-                .child(
-                    div()
-                        .id(("pair-btn", global_idx))
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(theme::bg_app())
-                        .border_1()
-                        .border_color(theme::border())
-                        .hover(|s| s.bg(theme::bg_surface_hover()))
-                        .text_size(px(12.0))
-                        .text_color(theme::text_secondary())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.backend
-                                .send(BackendCommand::PairDevice(dev_pair.clone()));
-                            cx.notify();
-                        }))
-                        .child("一键配对"),
                 )
                 .child(
                     div()

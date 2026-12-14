@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
-use fluxdesk_proto::OsKind;
+use fluxdesk_proto::{DEFAULT_QUIC_PORT, OsKind};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -16,7 +16,7 @@ pub struct LanPeerRecord {
     pub os: OsKind,
     pub ipv4: String,
     pub control_port: u16,
-    pub sunshine_base_port: u16,
+    pub quic_port: u16,
     pub host_enabled: bool,
 }
 
@@ -66,10 +66,10 @@ impl LanDiscovery {
                                 _ => OsKind::Linux,
                             };
                             let control_port = info.get_port();
-                            let sunshine_base_port = info
-                                .get_property_val_str("sunshine_port")
+                            let quic_port = info
+                                .get_property_val_str("quic_port")
                                 .and_then(|v| v.parse::<u16>().ok())
-                                .unwrap_or(47989);
+                                .unwrap_or(DEFAULT_QUIC_PORT);
                             let host_enabled = info
                                 .get_property_val_str("host_enabled")
                                 .map(|v| v == "1")
@@ -81,7 +81,7 @@ impl LanDiscovery {
                                 os,
                                 ipv4: ipv4.to_string(),
                                 control_port,
-                                sunshine_base_port,
+                                quic_port,
                                 host_enabled,
                             };
                             debug!("mDNS resolved peer {:?}", record);
@@ -114,7 +114,7 @@ impl LanDiscovery {
         hostname: &str,
         os: OsKind,
         control_port: u16,
-        sunshine_base_port: u16,
+        quic_port: u16,
         host_enabled: bool,
     ) -> Result<()> {
         if let Some(prev) = self.service_fullname.take() {
@@ -132,7 +132,7 @@ impl LanDiscovery {
             ("device_id", device_id.to_string()),
             ("hostname", hostname.to_string()),
             ("os", os_str.to_string()),
-            ("sunshine_port", sunshine_base_port.to_string()),
+            ("quic_port", quic_port.to_string()),
             (
                 "host_enabled",
                 if host_enabled { "1" } else { "0" }.to_string(),

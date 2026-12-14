@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use fluxdesk_core::runtime::{DownloadProgress, RuntimeKind};
 use fluxdesk_core::{
     AppConfig, DeviceSnapshot, EasyTierPeer, PendingPairRequest, StreamPreset, TransferRecord,
 };
@@ -18,10 +17,10 @@ pub struct UiSnapshot {
     pub easytier_running: bool,
     pub transfers: Vec<TransferRecord>,
     pub pending_pair: Option<PendingPairRequest>,
-    pub download_progress: Option<DownloadProgress>,
     pub status_message: Option<String>,
     pub last_error: Option<String>,
     pub active_stream_device: Option<String>,
+    pub active_stream_session_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -32,14 +31,12 @@ pub enum BackendCommand {
     SaveConfig(AppConfig),
     DisconnectEasyTier,
     ToggleHost(bool),
-    InstallRuntime(RuntimeKind),
-    CheckAllUpdates,
-    RollbackRuntime(RuntimeKind),
     ConnectDevice {
         device: DeviceSnapshot,
-        app: String,
         preset: Option<StreamPreset>,
     },
+    DisconnectStream,
+    #[allow(dead_code)]
     PairDevice(DeviceSnapshot),
     RespondPair {
         request_id: String,

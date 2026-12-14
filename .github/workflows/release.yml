@@ -12,17 +12,28 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: Swatinem/rust-cache@v2
-      - name: Ensure NASM is available for aws-lc-sys
+      - name: Ensure NASM and NSIS are available
         shell: pwsh
         run: |
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
             choco install nasm -y --no-progress
             echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+      - name: Install static-CRT libopus via vcpkg
+        shell: pwsh
+        run: |
+          $VcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          & (Join-Path $VcpkgRoot "vcpkg.exe") install opus:x64-windows-static
+          $OpusLibDir = Join-Path $VcpkgRoot "installed\x64-windows-static\lib"
+          "LIBOPUS_LIB_DIR=$OpusLibDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Download EasyTier Windows x64 sidecar
         shell: pwsh
         run: |
@@ -34,7 +45,7 @@ jobs:
         env:
           EASYTIER_DIR: ${{ github.workspace }}\sidecar\easytier\easytier-windows-x86_64
         run: pwsh -File packaging/windows/package.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: FluxDesk-Windows-x64
           path: |
@@ -43,21 +54,26 @@ jobs:
 
   build-macos:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install Opus for audiopus-sys
+        run: |
+          brew install opus
+          echo "LIBOPUS_LIB_DIR=$(brew --prefix opus)/lib" >> "$GITHUB_ENV"
+          echo "LIBOPUS_STATIC=1" >> "$GITHUB_ENV"
       - name: Download EasyTier macOS arm64 sidecar
         run: |
           mkdir -p sidecar/easytier
-          curl -sL "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-macos-aarch64-v2.6.4.zip" -o et.zip
+          curl -fsSL "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-macos-aarch64-v2.6.4.zip" -o et.zip
           unzip -q et.zip -d sidecar/easytier
       - name: Build macOS .dmg
         env:
           EASYTIER_DIR: ${{ github.workspace }}/sidecar/easytier/easytier-macos-aarch64
         run: bash packaging/macos/bundle.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: FluxDesk-macOS-arm64
           path: dist/macos/*.dmg

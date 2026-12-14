@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use fluxdesk_proto::{DEFAULT_CONTROL_PORT, DEFAULT_QUIC_PORT};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[
@@ -10,43 +10,26 @@ pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[
     "udp://public.easytier.top:11010",
 ];
 
-pub const DEFAULT_MIRROR_PROXY_PREFIX: &str = "https://gh-proxy.com/";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EasyTierNodeMode {
+    #[default]
     Public,
     SelfHosted,
     Hybrid,
 }
 
-impl Default for EasyTierNodeMode {
-    fn default() -> Self {
-        Self::Public
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
+    #[default]
     Auto,
-    EasyTierPortForward,
-    EasyTierSinglePortMux,
-    DirectQuicMux,
+    LanDirect,
+    EasyTierUdp,
 }
 
-impl Default for TransportMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_mux_port() -> u16 {
-    39801
+fn default_quic_port() -> u16 {
+    DEFAULT_QUIC_PORT
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,30 +89,71 @@ impl EasyTierConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     pub enabled: bool,
-    pub origin_base_port: u16,
-    pub port_stride: u16,
-    pub max_slots: u16,
-    pub preferred_slot: Option<u16>,
     pub control_port: u16,
-    #[serde(default = "default_mux_port")]
-    pub mux_port: u16,
+    #[serde(default = "default_quic_port")]
+    pub quic_port: u16,
     #[serde(default)]
     pub transport_mode: TransportMode,
     pub auto_virtual_display: bool,
+    #[serde(default = "default_true")]
+    pub take_over_if_busy: bool,
+    /// Phase 3: default host privacy screen toggle for incoming sessions.
+    #[serde(default)]
+    pub enable_privacy_screen: bool,
+    /// Phase 3: prefer Session 0 LocalSystem service / launchd daemon supervision.
+    #[serde(default)]
+    pub use_system_service: bool,
+    /// Phase 3 canary toggle: prefer direct GPU vendor encoders (NVENC/AMF/oneVPL) before MFT.
+    #[serde(default = "default_true")]
+    pub prefer_direct_hw_encoders: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            origin_base_port: 47989,
-            port_stride: 100,
-            max_slots: 100,
-            preferred_slot: None,
-            control_port: 39800,
-            mux_port: default_mux_port(),
+            control_port: DEFAULT_CONTROL_PORT,
+            quic_port: DEFAULT_QUIC_PORT,
             transport_mode: TransportMode::Auto,
             auto_virtual_display: true,
+            take_over_if_busy: true,
+            enable_privacy_screen: false,
+            use_system_service: false,
+            prefer_direct_hw_encoders: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoScaleMode {
+    /// Preserve aspect ratio inside the window (letterbox/pillarbox if needed).
+    #[default]
+    Contain,
+    /// Preserve aspect ratio and fill the entire window (cropping overflow).
+    Cover,
+    /// Stretch video to fill the window completely.
+    Stretch,
+}
+
+impl VideoScaleMode {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Contain => 0,
+            Self::Cover => 1,
+            Self::Stretch => 2,
+        }
+    }
+
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Cover,
+            2 => Self::Stretch,
+            _ => Self::Contain,
         }
     }
 }
@@ -144,10 +168,13 @@ pub struct StreamPreset {
     pub video_codec: String,
     pub hdr: bool,
     pub yuv444: bool,
-    pub absolute_mouse: bool,
-    pub display_mode: String,
-    pub quit_after: bool,
+    #[serde(default)]
+    pub game_mode: bool,
     pub clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub enable_audio: bool,
+    #[serde(default)]
+    pub scale_mode: VideoScaleMode,
 }
 
 impl Default for StreamPreset {
@@ -161,32 +188,10 @@ impl Default for StreamPreset {
             video_codec: "auto".to_string(),
             hdr: false,
             yuv444: false,
-            absolute_mouse: true,
-            display_mode: "windowed".to_string(),
-            quit_after: true,
+            game_mode: false,
             clipboard_sync: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateConfig {
-    #[serde(default = "default_true")]
-    pub auto_check_enabled: bool,
-    pub check_interval_days: u32,
-    pub github_api_base: String,
-    pub mirror_proxy_prefix: Option<String>,
-    pub last_check_at: Option<DateTime<Utc>>,
-}
-
-impl Default for UpdateConfig {
-    fn default() -> Self {
-        Self {
-            auto_check_enabled: true,
-            check_interval_days: 7,
-            github_api_base: "https://api.github.com".to_string(),
-            mirror_proxy_prefix: Some(DEFAULT_MIRROR_PROXY_PREFIX.to_string()),
-            last_check_at: None,
+            enable_audio: true,
+            scale_mode: VideoScaleMode::Contain,
         }
     }
 }
@@ -195,8 +200,6 @@ impl Default for UpdateConfig {
 pub struct BinaryOverrides {
     pub easytier_core: Option<PathBuf>,
     pub easytier_cli: Option<PathBuf>,
-    pub sunshine: Option<PathBuf>,
-    pub moonlight: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +210,6 @@ pub struct AppConfig {
     pub stream_defaults: StreamPreset,
     #[serde(default)]
     pub device_presets: HashMap<String, StreamPreset>,
-    pub updates: UpdateConfig,
     pub overrides: BinaryOverrides,
 }
 

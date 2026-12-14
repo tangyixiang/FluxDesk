@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FluxDesk Stream Viewport & Floating Pill Prototype (1:1 GPUI Spec)</title>
+<style>
+  :root {
+    --bg-app: #111317;
+    --bg-sidebar: #16191f;
+    --bg-surface: #1b1f27;
+    --bg-surface-hover: #222731;
+    --bg-input: #13161b;
+    --border: #272d38;
+    --border-strong: #343c4b;
+    --text-primary: #eef1f6;
+    --text-secondary: #98a2b3;
+    --text-muted: #667085;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --accent-soft: rgba(59, 130, 246, 0.14);
+    --green: #22c55e;
+    --green-text: #4ade80;
+    --green-soft: rgba(34, 197, 94, 0.14);
+    --amber: #f59e0b;
+    --amber-text: #fbbf24;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --red: #ef4444;
+    --red-text: #f87171;
+    --red-soft: rgba(239, 68, 68, 0.14);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #090a0d;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .proto-toolbar {
+    width: 1040px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    padding: 6px 10px;
+    background: #14171d;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .proto-toolbar-actions { display: flex; gap: 6px; }
+  .proto-btn {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    padding: 4px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .proto-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--text-primary);
+  }
+
+  /* GPUI Stream Window Frame (1040 x 660) */
+  .stream-window {
+    width: 1040px;
+    height: 660px;
+    background: #05070a;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  }
+
+  /* Bottom Native Video SwapChain / CAMetalLayer Surface */
+  .native-video-surface {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(circle at 22% 28%, rgba(59, 130, 246, 0.14), transparent 46%),
+      radial-gradient(circle at 78% 74%, rgba(34, 197, 94, 0.08), transparent 42%),
+      linear-gradient(180deg, #0b1018 0%, #0d131d 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .remote-desktop-mock-hint {
+    width: 720px;
+    height: 410px;
+    border: 1px dashed rgba(152, 162, 179, 0.22);
+    border-radius: 10px;
+    background: rgba(17, 19, 23, 0.45);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--text-muted);
+    pointer-events: none;
+  }
+  .remote-desktop-mock-hint strong {
+    color: var(--text-secondary);
+    font-size: 14px;
+    font-weight: 500;
+  }
+
+  /* Top Transparent GPUI Overlay Layer */
+  .gpui-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  /* Top Center Floating Pill */
+  .pill-anchor {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pill-collapsed {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: rgba(22, 25, 31, 0.88);
+    border: 1px solid var(--border-strong);
+    backdrop-filter: blur(12px);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+  .dot-live {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--green);
+  }
+  .pill-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+  .pill-meta {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    color: var(--text-secondary);
+  }
+
+  .pill-expanded {
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: rgba(22, 25, 31, 0.92);
+    border: 1px solid var(--border-strong);
+    backdrop-filter: blur(14px);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+
+  .pill-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--border);
+    margin: 0 2px;
+  }
+
+  .ctl-btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .ctl-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+  .ctl-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--text-primary);
+  }
+  .ctl-btn.danger {
+    background: var(--red-soft);
+    border-color: rgba(239, 68, 68, 0.4);
+    color: var(--red-text);
+  }
+  .ctl-btn.danger:hover {
+    background: rgba(239, 68, 68, 0.24);
+  }
+
+  /* Telemetry HUD (Top Right) */
+  .hud-card {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    width: 276px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: rgba(22, 25, 31, 0.88);
+    border: 1px solid var(--border-strong);
+    backdrop-filter: blur(12px);
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  }
+  .hud-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .hud-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .hud-badge {
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 500;
+    background: var(--green-soft);
+    color: var(--green-text);
+  }
+  .hud-total {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+  }
+  .hud-total-label {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  .hud-total-val {
+    font-size: 16px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+  }
+  .flame-bar {
+    height: 7px;
+    border-radius: 999px;
+    background: var(--bg-input);
+    overflow: hidden;
+    display: flex;
+    gap: 1px;
+  }
+  .seg-cap { background: #3b82f6; width: 14%; }
+  .seg-enc { background: #6366f1; width: 22%; }
+  .seg-net { background: #22c55e; width: 20%; }
+  .seg-dec { background: #f59e0b; width: 18%; }
+  .seg-ren { background: #ec4899; width: 26%; }
+
+  .hud-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 10px;
+    font-size: 11.5px;
+  }
+  .hud-kv {
+    display: flex;
+    justify-content: space-between;
+    color: var(--text-secondary);
+  }
+  .hud-kv span:last-child {
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+  }
+
+  /* File Drop Overlay */
+  .drop-mask {
+    position: absolute;
+    inset: 14px;
+    border-radius: 10px;
+    background: rgba(17, 19, 23, 0.72);
+    border: 2px dashed var(--accent);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    pointer-events: none;
+  }
+  .drop-mask-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .drop-mask-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="proto-toolbar">
+    <span>FluxDesk 串流视口 &amp; 双层合成 UI 原型 (1040 × 660)</span>
+    <div class="proto-toolbar-actions">
+      <button class="proto-btn" onclick="setState('collapsed')">药丸收起</button>
+      <button class="proto-btn active" onclick="setState('expanded')">药丸展开 + HUD</button>
+      <button class="proto-btn" onclick="setState('drop')">文件拖拽投放</button>
+    </div>
+  </div>
+
+  <div class="stream-window">
+    <!-- 底层：DirectComposition / CAMetalLayer 原生硬件视频表面 -->
+    <div class="native-video-surface">
+      <div class="remote-desktop-mock-hint">
+        <strong>底层原生视频交换链 (DirectComposition Flip-Model / CAMetalLayer)</strong>
+        <span>独立于 GPUI 重绘循环，视频帧 60/120 Hz 零拷贝直出上屏</span>
+      </div>
+    </div>
+
+    <!-- 上层：透明 GPUI 交互覆盖层 -->
+    <div class="gpui-overlay">
+      <div class="pill-anchor">
+        <div id="pill-collapsed" class="pill-collapsed hidden" onclick="setState('expanded')">
+          <span class="dot-live"></span>
+          <span class="pill-title">DESKTOP-DEV</span>
+          <span class="pill-meta">LAN · 14 ms · 60 fps</span>
+        </div>
+
+        <div id="pill-expanded" class="pill-expanded">
+          <span class="dot-live"></span>
+          <span class="pill-title" style="padding: 0 4px;">DESKTOP-DEV</span>
+          <div class="pill-sep"></div>
+          <button id="btn-scene" class="ctl-btn" onclick="toggleScene()">办公模式</button>
+          <button id="btn-lock" class="ctl-btn" onclick="togglePointerLock()">视角锁定: 自动</button>
+          <button class="ctl-btn">快捷键拦截</button>
+          <button class="ctl-btn">HEVC · 1080p60</button>
+          <button class="ctl-btn">Ctrl+Alt+Del</button>
+          <button class="ctl-btn active" onclick="toggleHud()">HUD</button>
+          <div class="pill-sep"></div>
+          <button class="ctl-btn" onclick="setState('collapsed')">收起</button>
+          <button class="ctl-btn danger">断开</button>
+        </div>
+      </div>
+
+      <div id="hud-card" class="hud-card">
+        <div class="hud-header">
+          <span class="hud-title">全链路延迟遥测</span>
+          <span class="hud-badge">LAN 直连</span>
+        </div>
+        <div class="hud-total">
+          <span class="hud-total-label">玻璃到玻璃</span>
+          <span class="hud-total-val">14.2 ms</span>
+        </div>
+        <div class="flame-bar">
+          <div class="seg-cap" title="采集"></div>
+          <div class="seg-enc" title="编码"></div>
+          <div class="seg-net" title="RTT/2"></div>
+          <div class="seg-dec" title="解码"></div>
+          <div class="seg-ren" title="渲染"></div>
+        </div>
+        <div class="hud-grid">
+          <div class="hud-kv"><span>采集</span><span>1.6 ms</span></div>
+          <div class="hud-kv"><span>编码</span><span>2.8 ms</span></div>
+          <div class="hud-kv"><span>RTT</span><span>2.4 ms</span></div>
+          <div class="hud-kv"><span>解码</span><span>2.2 ms</span></div>
+          <div class="hud-kv"><span>码率</span><span>25.0 Mbps</span></div>
+          <div class="hud-kv"><span>丢包/FEC</span><span>0.0%</span></div>
+        </div>
+      </div>
+
+      <div id="drop-mask" class="drop-mask hidden">
+        <div class="drop-mask-title">松开即可发送文件至 DESKTOP-DEV</div>
+        <div class="drop-mask-sub">通过低优先级 QUIC 控制流后台传输并校验 SHA-256</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function setState(mode) {
+      document.querySelectorAll('.proto-btn').forEach(b => b.classList.remove('active'));
+      if (mode === 'collapsed') {
+        document.getElementById('pill-collapsed').classList.remove('hidden');
+        document.getElementById('pill-expanded').classList.add('hidden');
+        document.getElementById('hud-card').classList.add('hidden');
+        document.getElementById('drop-mask').classList.add('hidden');
+        document.querySelectorAll('.proto-btn')[0].classList.add('active');
+      } else if (mode === 'expanded') {
+        document.getElementById('pill-collapsed').classList.add('hidden');
+        document.getElementById('pill-expanded').classList.remove('hidden');
+        document.getElementById('hud-card').classList.remove('hidden');
+        document.getElementById('drop-mask').classList.add('hidden');
+        document.querySelectorAll('.proto-btn')[1].classList.add('active');
+      } else if (mode === 'drop') {
+        document.getElementById('pill-collapsed').classList.remove('hidden');
+        document.getElementById('pill-expanded').classList.add('hidden');
+        document.getElementById('hud-card').classList.add('hidden');
+        document.getElementById('drop-mask').classList.remove('hidden');
+        document.querySelectorAll('.proto-btn')[2].classList.add('active');
+      }
+    }
+    function toggleHud() {
+      document.getElementById('hud-card').classList.toggle('hidden');
+    }
+    function toggleScene() {
+      const btn = document.getElementById('btn-scene');
+      const isGame = btn.classList.toggle('active');
+      btn.textContent = isGame ? '游戏模式' : '办公模式';
+    }
+    function togglePointerLock() {
+      const btn = document.getElementById('btn-lock');
+      const locked = btn.classList.toggle('active');
+      btn.textContent = locked ? '视角锁定: 开启' : '视角锁定: 自动';
+    }
+  </script>
+</body>
+</html>

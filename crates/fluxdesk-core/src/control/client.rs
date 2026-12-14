@@ -67,7 +67,7 @@ impl ControlClient {
         request_id: String,
         controller_device_id: String,
         controller_name: String,
-        pin: String,
+        verification_code: String,
     ) -> Result<()> {
         write_frame(
             &mut self.stream,
@@ -75,7 +75,7 @@ impl ControlClient {
                 request_id,
                 controller_device_id,
                 controller_name,
-                pin,
+                verification_code,
             },
         )
         .await?;
@@ -90,19 +90,6 @@ impl ControlClient {
             bail!(
                 "pair request denied: {}",
                 reason.unwrap_or_else(|| "rejected by host".to_string())
-            );
-        }
-
-        let ControlMessage::PairResult {
-            success, message, ..
-        } = read_frame(&mut self.stream).await?
-        else {
-            bail!("expected PairResult");
-        };
-        if !success {
-            bail!(
-                "host PIN submission failed: {}",
-                message.unwrap_or_else(|| "unknown error".to_string())
             );
         }
         Ok(())

@@ -24,13 +24,11 @@ pub fn find_binary_recursive(root: &Path, file_name: &str) -> Option<PathBuf> {
 pub fn find_near_executable(sub_dir: &str, bin_name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    for candidate in [
-        dir.join(bin_name),
-        dir.join("runtime").join(sub_dir).join(bin_name),
-    ] {
+    let runtime_sub = dir.join("runtime").join(sub_dir);
+    for candidate in [dir.join(bin_name), runtime_sub.join(bin_name)] {
         if candidate.exists() {
             return Some(candidate);
         }
     }
-    None
+    find_binary_recursive(&runtime_sub, bin_name)
 }

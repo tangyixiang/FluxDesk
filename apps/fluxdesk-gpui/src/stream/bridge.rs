@@ -1,0 +1,294 @@
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use fluxdesk_core::{
+    DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, VideoScaleMode,
+};
+use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, InputEvent, MediaCapabilityAnswer};
+use tokio::sync::mpsc;
+
+use super::video_renderer::NativeVideoRenderer;
+
+/// Live session metadata exposed from the backend worker to the GPUI stream viewport.
+#[derive(Debug, Clone)]
+pub struct ActiveStreamMeta {
+    pub session_id: String,
+    pub device: DeviceSnapshot,
+    pub negotiated: MediaCapabilityAnswer,
+    pub game_mode: bool,
+    pub scale_mode: VideoScaleMode,
+    pub route_label: String,
+    pub input_tx: mpsc::UnboundedSender<InputEvent>,
+    pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
+    pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
+    pub audio_muted: Arc<AtomicBool>,
+}
+
+/// Shared lock-free / low-contention bridge connecting the media decode thread and the GPUI stream viewport.
+pub struct StreamBridge {
+    video_renderer: Mutex<Option<NativeVideoRenderer>>,
+    cursor_shape: Mutex<Option<CursorShapeUpdate>>,
+    coalescer: Mutex<MouseCoalescer>,
+    meta: Mutex<Option<ActiveStreamMeta>>,
+    pub cursor_seq: AtomicU64,
+    pub game_mode: AtomicBool,
+    pub remote_cursor_hidden: AtomicBool,
+    pub pointer_lock_manual: AtomicBool,
+    pub cursor_over_overlay: AtomicBool,
+    pub intercept_shortcuts: AtomicBool,
+    pub stream_hwnd: AtomicIsize,
+    pub render_us_ema: AtomicU32,
+    cached_video_w: AtomicU32,
+    cached_video_h: AtomicU32,
+    native_host_w: AtomicU32,
+    native_host_h: AtomicU32,
+    cached_client_w: AtomicU32,
+    cached_client_h: AtomicU32,
+    scale_mode: AtomicU8,
+}
+
+impl Default for StreamBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamBridge {
+    pub fn new() -> Self {
+        Self {
+            video_renderer: Mutex::new(None),
+            cursor_shape: Mutex::new(None),
+            coalescer: Mutex::new(MouseCoalescer::new(std::time::Duration::from_millis(3))),
+            meta: Mutex::new(None),
+            cursor_seq: AtomicU64::new(0),
+            game_mode: AtomicBool::new(false),
+            remote_cursor_hidden: AtomicBool::new(false),
+            pointer_lock_manual: AtomicBool::new(false),
+            cursor_over_overlay: AtomicBool::new(false),
+            intercept_shortcuts: AtomicBool::new(true),
+            stream_hwnd: AtomicIsize::new(0),
+            render_us_ema: AtomicU32::new(0),
+            cached_video_w: AtomicU32::new(0),
+            cached_video_h: AtomicU32::new(0),
+            native_host_w: AtomicU32::new(0),
+            native_host_h: AtomicU32::new(0),
+            cached_client_w: AtomicU32::new(0),
+            cached_client_h: AtomicU32::new(0),
+            scale_mode: AtomicU8::new(VideoScaleMode::Contain.to_u8()),
+        }
+    }
+
+    pub fn set_active_meta(&self, meta: Option<ActiveStreamMeta>) {
+        self.cursor_over_overlay.store(false, Ordering::Relaxed);
+        if let Some(ref m) = meta {
+            self.game_mode.store(m.game_mode, Ordering::Relaxed);
+            self.scale_mode.store(m.scale_mode.to_u8(), Ordering::Relaxed);
+            self.remote_cursor_hidden.store(false, Ordering::Relaxed);
+            self.pointer_lock_manual.store(false, Ordering::Relaxed);
+            self.native_host_w.store(m.negotiated.width, Ordering::Relaxed);
+            self.native_host_h.store(m.negotiated.height, Ordering::Relaxed);
+        } else {
+            self.game_mode.store(false, Ordering::Relaxed);
+            self.remote_cursor_hidden.store(false, Ordering::Relaxed);
+            self.pointer_lock_manual.store(false, Ordering::Relaxed);
+            self.native_host_w.store(0, Ordering::Relaxed);
+            self.native_host_h.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = self.cursor_shape.lock() {
+                *g = None;
+            }
+        }
+        if let Ok(mut g) = self.meta.lock() {
+            *g = meta;
+        }
+    }
+
+    pub fn active_meta(&self) -> Option<ActiveStreamMeta> {
+        self.meta.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn attach_renderer(&self, mut renderer: NativeVideoRenderer) {
+        renderer.set_scale_mode(self.scale_mode());
+        if let Ok(mut g) = self.video_renderer.lock() {
+            *g = Some(renderer);
+        }
+    }
+
+    pub fn scale_mode(&self) -> VideoScaleMode {
+        VideoScaleMode::from_u8(self.scale_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_scale_mode(&self, mode: VideoScaleMode) {
+        self.scale_mode.store(mode.to_u8(), Ordering::Relaxed);
+        if let Ok(mut g) = self.video_renderer.lock() {
+            if let Some(r) = g.as_mut() {
+                r.set_scale_mode(mode);
+            }
+        }
+    }
+
+    pub fn detach_renderer(&self) {
+        if let Ok(mut g) = self.video_renderer.lock() {
+            *g = None;
+        }
+        self.stream_hwnd.store(0, Ordering::Relaxed);
+    }
+
+    pub fn resize_renderer(&self, width: u32, height: u32) {
+        self.cached_client_w.store(width.max(1), Ordering::Relaxed);
+        self.cached_client_h.store(height.max(1), Ordering::Relaxed);
+        if let Ok(mut g) = self.video_renderer.lock() {
+            if let Some(r) = g.as_mut() {
+                r.resize(width, height);
+            }
+        }
+    }
+
+    pub fn video_rect(&self, fallback_w: u32, fallback_h: u32) -> (f32, f32, f32, f32) {
+        let cw = self.cached_client_w.load(Ordering::Relaxed);
+        let ch = self.cached_client_h.load(Ordering::Relaxed);
+        let vw = self.cached_video_w.load(Ordering::Relaxed);
+        let vh = self.cached_video_h.load(Ordering::Relaxed);
+        let view_w = if cw > 0 { cw } else { fallback_w };
+        let view_h = if ch > 0 { ch } else { fallback_h };
+        super::video_renderer::compute_video_rect(view_w, view_h, vw, vh, self.scale_mode())
+    }
+
+    /// Cursor bitmap scale factor matching the remote desktop's rendered size inside this window.
+    /// DXGI always captures cursor bitmaps at the host's native display DPI/resolution, not the
+    /// downscaled video encode resolution, so scale against native_host dimensions.
+    pub fn cursor_scale(&self, client_w: u32, client_h: u32) -> f32 {
+        let nw = self.native_host_w.load(Ordering::Relaxed);
+        let nh = self.native_host_h.load(Ordering::Relaxed);
+        let vw = self.cached_video_w.load(Ordering::Relaxed);
+        let vh = self.cached_video_h.load(Ordering::Relaxed);
+        let (host_w, host_h) = if nw > 0 && nh > 0 {
+            (nw, nh)
+        } else if vw > 0 && vh > 0 {
+            (vw, vh)
+        } else if let Some(m) = self.active_meta() {
+            (m.negotiated.width, m.negotiated.height)
+        } else {
+            return 1.0;
+        };
+        let (_, _, draw_w, draw_h) = self.video_rect(client_w, client_h);
+        let sx = draw_w / (host_w.max(1) as f32);
+        let sy = draw_h / (host_h.max(1) as f32);
+        sx.min(sy).clamp(0.35, 1.0)
+    }
+
+    /// Directly render decoded video frames onto the DirectComposition bottom swapchain.
+    pub fn emit_frame(&self, frame: &DecodedVideoFrame) {
+        if let Ok(mut g) = self.video_renderer.lock() {
+            if let Some(renderer) = g.as_mut() {
+                renderer.render_frame(frame);
+                let (vw, vh) = renderer.video_size();
+                if vw > 0 && vh > 0 {
+                    self.cached_video_w.store(vw, Ordering::Relaxed);
+                    self.cached_video_h.store(vh, Ordering::Relaxed);
+                }
+                self.render_us_ema
+                    .store(renderer.render_p50_us(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Store latest remote hardware cursor shape and wake the attached stream HWND to refresh it.
+    pub fn emit_cursor(&self, shape: CursorShapeUpdate) {
+        let hidden = !shape.visible;
+        let prev_hidden = self.remote_cursor_hidden.swap(hidden, Ordering::Relaxed);
+        if let Ok(mut g) = self.cursor_shape.lock() {
+            *g = Some(shape);
+        }
+        self.cursor_seq.fetch_add(1, Ordering::Release);
+        let hwnd = self.stream_hwnd.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            if prev_hidden != hidden {
+                self.send_input(InputEvent::PointerModeChanged { relative: hidden });
+            }
+            super::input_win32::notify_cursor_updated(hwnd);
+        }
+    }
+
+    pub fn latest_cursor(&self) -> Option<CursorShapeUpdate> {
+        self.cursor_shape.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_pointer_locked(&self) -> bool {
+        self.pointer_lock_manual.load(Ordering::Relaxed)
+            || (self.game_mode.load(Ordering::Relaxed)
+                && self.remote_cursor_hidden.load(Ordering::Relaxed))
+    }
+
+    /// Coalesce a relative raw mouse delta and emit when its window elapses.
+    pub fn push_relative_mouse(&self, dx: i32, dy: i32) {
+        let ev = self
+            .coalescer
+            .lock()
+            .ok()
+            .and_then(|mut c| c.push_relative(dx, dy, Instant::now()));
+        if let Some(ev) = ev {
+            self.send_input(ev);
+        }
+    }
+
+    /// Flush any pending relative mouse movement before dispatching clicks, wheel, or keys.
+    pub fn flush_mouse_before_action(&self) {
+        let ev = self
+            .coalescer
+            .lock()
+            .ok()
+            .and_then(|mut c| c.flush(Instant::now()));
+        if let Some(ev) = ev {
+            self.send_input(ev);
+        }
+    }
+
+    pub fn send_input(&self, event: InputEvent) {
+        if let Ok(g) = self.meta.lock() {
+            if let Some(meta) = g.as_ref() {
+                let _ = meta.input_tx.send(event);
+            }
+        }
+    }
+
+    pub fn send_control_cmd(&self, cmd: ControlMessage) {
+        if let Ok(g) = self.meta.lock() {
+            if let Some(meta) = g.as_ref() {
+                let _ = meta.ctrl_cmd_tx.send(cmd);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_audio_muted(&self) -> bool {
+        self.meta
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m| m.audio_muted.load(Ordering::Relaxed)))
+            .unwrap_or(false)
+    }
+
+    pub fn toggle_audio_muted(&self) -> bool {
+        if let Ok(g) = self.meta.lock() {
+            if let Some(meta) = g.as_ref() {
+                let next = !meta.audio_muted.load(Ordering::Relaxed);
+                meta.audio_muted.store(next, Ordering::Relaxed);
+                return next;
+            }
+        }
+        false
+    }
+
+    /// Snapshot live telemetry HUD with measured DirectComposition render time.
+    pub fn snapshot_hud(&self) -> Option<LiveStreamHudStats> {
+        let meta = self.meta.lock().ok()?.clone()?;
+        let mut hud = meta.hud_stats.lock().ok()?.clone();
+        let measured_render = self.render_us_ema.load(Ordering::Relaxed);
+        if measured_render > 0 {
+            hud.local_render_us = measured_render;
+            hud.stats.render_p50_us = measured_render;
+        }
+        Some(hud)
+    }
+}

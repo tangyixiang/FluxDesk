@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -56,6 +57,7 @@ pub struct EasyTierSupervisor {
     cli_bin: PathBuf,
     rpc_portal: String,
     child: Option<ManagedChild>,
+    active_forwards: HashMap<(PortProtocol, String), String>,
 }
 
 impl EasyTierSupervisor {
@@ -65,6 +67,7 @@ impl EasyTierSupervisor {
             cli_bin,
             rpc_portal: format!("127.0.0.1:{rpc_portal_port}"),
             child: None,
+            active_forwards: HashMap::new(),
         }
     }
 
@@ -92,10 +95,14 @@ impl EasyTierSupervisor {
             "--network-secret",
             cfg.network_secret.trim(),
             "--no-tun",
+            "--latency-first",
+            "--multi-thread",
             "--hostname",
             hostname,
             "-r",
             &self.rpc_portal,
+            "-l",
+            &format!("tcp://0.0.0.0:{}", cfg.listener_port),
             "-l",
             &format!("udp://0.0.0.0:{}", cfg.listener_port),
         ]);
@@ -118,7 +125,15 @@ impl EasyTierSupervisor {
         }
 
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let child = ManagedChild::spawn("easytier-core", cmd)?;
+        let mut child = ManagedChild::spawn("easytier-core", cmd)?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!(
+                "easytier-core exited immediately ({status}); check listener port {}, RPC {}, or peer addresses",
+                cfg.listener_port,
+                self.rpc_portal
+            );
+        }
         info!(
             "started easytier-core pid={} rpc={}",
             child.id(),
@@ -129,6 +144,7 @@ impl EasyTierSupervisor {
     }
 
     pub fn stop(&mut self) {
+        self.active_forwards.clear();
         if let Some(mut child) = self.child.take() {
             child.stop();
         }
@@ -265,10 +281,30 @@ impl PortForwardBackend for EasyTierSupervisor {
     ) -> Result<()> {
         EasyTierSupervisor::remove_port_forward(self, protocol, bind_addr, dst_addr)
     }
+
+    fn ensure_port_forward(
+        &mut self,
+        protocol: PortProtocol,
+        dst_addr: &str,
+    ) -> Result<String> {
+        if !self.is_running() {
+            self.active_forwards.clear();
+            anyhow::bail!("EasyTier is not running");
+        }
+        let key = (protocol, dst_addr.to_string());
+        if let Some(existing_bind) = self.active_forwards.get(&key) {
+            return Ok(existing_bind.clone());
+        }
+        let local_port = portpicker::pick_unused_port()
+            .ok_or_else(|| anyhow::anyhow!("no unused local port available"))?;
+        let bind = format!("127.0.0.1:{local_port}");
+        EasyTierSupervisor::add_port_forward(self, protocol, &bind, dst_addr)?;
+        self.active_forwards.insert(key, bind.clone());
+        Ok(bind)
+    }
 }
 
 pub fn locate_easytier_binaries(
-    active_dir: Option<&Path>,
     managed_root: &Path,
     override_core: Option<&Path>,
     override_cli: Option<&Path>,
@@ -287,16 +323,14 @@ pub fn locate_easytier_binaries(
     let core = override_core
         .filter(|p| p.exists())
         .map(Path::to_path_buf)
-        .or_else(|| active_dir.and_then(|d| find_binary_recursive(d, core_name)))
-        .or_else(|| find_binary_recursive(managed_root, core_name))
-        .or_else(|| find_near_executable("easytier", core_name));
+        .or_else(|| find_near_executable("easytier", core_name))
+        .or_else(|| find_binary_recursive(managed_root, core_name));
 
     let cli = override_cli
         .filter(|p| p.exists())
         .map(Path::to_path_buf)
-        .or_else(|| active_dir.and_then(|d| find_binary_recursive(d, cli_name)))
-        .or_else(|| find_binary_recursive(managed_root, cli_name))
-        .or_else(|| find_near_executable("easytier", cli_name));
+        .or_else(|| find_near_executable("easytier", cli_name))
+        .or_else(|| find_binary_recursive(managed_root, cli_name));
 
     match (core, cli) {
         (Some(c), Some(l)) => Some((c, l)),

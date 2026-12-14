@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, bail};
-use fluxdesk_proto::{PortProtocol, SunshinePortSet};
+use anyhow::Result;
+use fluxdesk_proto::PortProtocol;
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+// use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,7 +16,7 @@ pub enum RouteKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamEndpoint {
-    pub moonlight_host_port: String,
+    pub quic_addr: String,
     pub route: RouteKind,
     pub is_wan_tunnel: bool,
 }
@@ -36,6 +36,20 @@ pub trait PortForwardBackend: Send + Sync {
         bind_addr: &str,
         dst_addr: Option<&str>,
     ) -> Result<()>;
+
+    /// Ensure an active local forward exists for `(protocol, dst_addr)` and return its bind address.
+    /// Backends that cache active mappings reuse the existing rule across reconnects.
+    fn ensure_port_forward(
+        &mut self,
+        protocol: PortProtocol,
+        dst_addr: &str,
+    ) -> Result<String> {
+        let local_port = portpicker::pick_unused_port()
+            .ok_or_else(|| anyhow::anyhow!("no unused local port available"))?;
+        let bind = format!("127.0.0.1:{local_port}");
+        self.add_port_forward(protocol, &bind, dst_addr)?;
+        Ok(bind)
+    }
 }
 
 /// RAII guard that removes dynamic port-forward rules when a session ends.
@@ -52,116 +66,122 @@ impl ForwardSessionGuard {
         }
     }
 
-    pub fn open_sunshine_block(
-        backend: Arc<Mutex<dyn PortForwardBackend>>,
-        remote_virtual_ip: &str,
-        remote_base_port: u16,
-    ) -> Result<(Self, StreamEndpoint)> {
-        let port_set = SunshinePortSet::from_base(remote_base_port)
-            .ok_or_else(|| anyhow::anyhow!("invalid remote Sunshine base port {remote_base_port}"))?;
-        let mut added: Vec<(PortProtocol, String, String)> = Vec::new();
-
-        {
-            let sup = backend
-                .lock()
-                .map_err(|_| anyhow::anyhow!("port-forward backend lock poisoned"))?;
-            for rule in port_set.streaming_rules() {
-                let bind = format!("127.0.0.1:{}", rule.port);
-                let dst = format!("{remote_virtual_ip}:{}", rule.port);
-                if let Err(err) = sup.add_port_forward(rule.protocol, &bind, &dst) {
-                    for (proto, b, d) in &added {
-                        let _ = sup.remove_port_forward(*proto, b.as_str(), Some(d.as_str()));
-                    }
-                    bail!("failed to add dynamic forward {bind} -> {dst}: {err}");
-                }
-                added.push((rule.protocol, bind, dst));
-            }
-        }
-
-        let guard = Self {
-            backend: Some(backend),
-            rules: added,
-        };
-        let endpoint = StreamEndpoint {
-            moonlight_host_port: format!("127.0.0.1:{remote_base_port}"),
-            route: RouteKind::EasyTierP2p,
-            is_wan_tunnel: true,
-        };
-        Ok((guard, endpoint))
-    }
-
     pub fn open_single_tcp(
         backend: Arc<Mutex<dyn PortForwardBackend>>,
         remote_virtual_ip: &str,
         remote_port: u16,
     ) -> Result<(Self, String)> {
-        let local_port = portpicker::pick_unused_port()
-            .ok_or_else(|| anyhow::anyhow!("no unused local TCP port available"))?;
-        let bind = format!("127.0.0.1:{local_port}");
-        let dst = format!("{remote_virtual_ip}:{remote_port}");
-
-        {
-            let sup = backend
-                .lock()
-                .map_err(|_| anyhow::anyhow!("port-forward backend lock poisoned"))?;
-            sup.add_port_forward(PortProtocol::Tcp, &bind, &dst)?;
-        }
-
-        let guard = Self {
-            backend: Some(backend),
-            rules: vec![(PortProtocol::Tcp, bind.clone(), dst)],
-        };
-        Ok((guard, bind))
+        Self::open_single(backend, PortProtocol::Tcp, remote_virtual_ip, remote_port)
     }
 
-    /// Opens only ONE TCP + ONE UDP dynamic forward to a remote peer's `mux_port`,
-    /// carrying all 7 Sunshine ports via v1.5 lightweight single-port multiplexing.
-    pub fn open_single_mux_pair(
+    /// Opens a single UDP forward rule (`udp://127.0.0.1:<local>/<peer_vip>:<quic_port>`)
+    /// carrying the unified QUIC control + media connection over EasyTier `--no-tun`.
+    pub fn open_single_udp(
         backend: Arc<Mutex<dyn PortForwardBackend>>,
         remote_virtual_ip: &str,
-        remote_mux_port: u16,
-    ) -> Result<(Self, String, String)> {
-        let local_tcp_port = portpicker::pick_unused_port()
-            .ok_or_else(|| anyhow::anyhow!("no unused local TCP port available for mux"))?;
-        let local_udp_port = portpicker::pick_unused_port()
-            .ok_or_else(|| anyhow::anyhow!("no unused local UDP port available for mux"))?;
-        let bind_tcp = format!("127.0.0.1:{local_tcp_port}");
-        let bind_udp = format!("127.0.0.1:{local_udp_port}");
-        let dst = format!("{remote_virtual_ip}:{remote_mux_port}");
+        remote_quic_port: u16,
+    ) -> Result<(Self, String)> {
+        Self::open_single(backend, PortProtocol::Udp, remote_virtual_ip, remote_quic_port)
+    }
 
-        {
-            let sup = backend
+    fn open_single(
+        backend: Arc<Mutex<dyn PortForwardBackend>>,
+        protocol: PortProtocol,
+        remote_virtual_ip: &str,
+        remote_port: u16,
+    ) -> Result<(Self, String)> {
+        let dst = format!("{remote_virtual_ip}:{remote_port}");
+        let bind = {
+            let mut sup = backend
                 .lock()
                 .map_err(|_| anyhow::anyhow!("port-forward backend lock poisoned"))?;
-            sup.add_port_forward(PortProtocol::Tcp, &bind_tcp, &dst)?;
-            if let Err(err) = sup.add_port_forward(PortProtocol::Udp, &bind_udp, &dst) {
-                let _ = sup.remove_port_forward(PortProtocol::Tcp, &bind_tcp, Some(&dst));
-                bail!("failed to add UDP mux forward {bind_udp} -> {dst}: {err}");
-            }
-        }
+            sup.ensure_port_forward(protocol, &dst)?
+        };
 
         let guard = Self {
             backend: Some(backend),
-            rules: vec![
-                (PortProtocol::Tcp, bind_tcp.clone(), dst.clone()),
-                (PortProtocol::Udp, bind_udp.clone(), dst),
-            ],
+            rules: vec![(protocol, bind.clone(), dst)],
         };
-        Ok((guard, bind_tcp, bind_udp))
+        Ok((guard, bind))
     }
 }
 
 impl Drop for ForwardSessionGuard {
     fn drop(&mut self) {
-        let Some(backend) = self.backend.take() else {
-            return;
-        };
-        if let Ok(sup) = backend.lock() {
-            for (proto, bind, dst) in &self.rules {
-                if let Err(err) = sup.remove_port_forward(*proto, bind, Some(dst)) {
-                    warn!("failed to remove dynamic forward {bind} -> {dst}: {err}");
-                }
-            }
+        let _ = self.backend.take();
+        let _ = &self.rules;
+        // EasyTier 2.6.4 `--no-tun` stops forwarding subsequent `port-forward add udp` rules
+        // after `port-forward remove` is called; keep cached forwards alive until process restart.
+        // if let Some(backend) = self.backend.take() {
+        //     if let Ok(sup) = backend.lock() {
+        //         for (proto, bind, dst) in &self.rules {
+        //             if let Err(err) = sup.remove_port_forward(*proto, bind, Some(dst)) {
+        //                 warn!("failed to remove dynamic forward {bind} -> {dst}: {err}");
+        //             }
+        //         }
+        //     }
+        // }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct TestForwardBackend {
+        active: HashMap<(PortProtocol, String), String>,
+        add_calls: usize,
+        remove_calls: usize,
+    }
+
+    impl PortForwardBackend for TestForwardBackend {
+        fn add_port_forward(
+            &self,
+            _protocol: PortProtocol,
+            _bind_addr: &str,
+            _dst_addr: &str,
+        ) -> Result<()> {
+            Ok(())
         }
+
+        fn remove_port_forward(
+            &self,
+            _protocol: PortProtocol,
+            _bind_addr: &str,
+            _dst_addr: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn ensure_port_forward(&mut self, protocol: PortProtocol, dst_addr: &str) -> Result<String> {
+            let key = (protocol, dst_addr.to_string());
+            if let Some(bind) = self.active.get(&key) {
+                return Ok(bind.clone());
+            }
+            self.add_calls += 1;
+            let bind = format!("127.0.0.1:{}", 31000 + self.add_calls);
+            self.active.insert(key, bind.clone());
+            Ok(bind)
+        }
+    }
+
+    #[test]
+    fn forward_guard_reuses_cached_rule_without_removing_on_drop() {
+        let backend_impl = Arc::new(Mutex::new(TestForwardBackend::default()));
+        let backend: Arc<Mutex<dyn PortForwardBackend>> = backend_impl.clone();
+
+        let (g1, addr1) =
+            ForwardSessionGuard::open_single_udp(backend.clone(), "10.126.126.1", 17900).unwrap();
+        drop(g1);
+        let (g2, addr2) =
+            ForwardSessionGuard::open_single_udp(backend, "10.126.126.1", 17900).unwrap();
+        drop(g2);
+
+        assert_eq!(addr1, addr2);
+        let guard = backend_impl.lock().unwrap();
+        assert_eq!(guard.add_calls, 1);
+        assert_eq!(guard.remove_calls, 0);
     }
 }

@@ -8,6 +8,17 @@ pub struct VirtualDisplayHandle {
     pub height: u32,
     #[cfg(target_os = "macos")]
     _macos_guard: Option<macos::MacVirtualDisplay>,
+    #[cfg(target_os = "windows")]
+    vdd_monitor_index: Option<u32>,
+}
+
+impl Drop for VirtualDisplayHandle {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(idx) = self.vdd_monitor_index.take() {
+            let _ = crate::privacy::unmount_windows_virtual_display(idx);
+        }
+    }
 }
 
 impl VirtualDisplayHandle {
@@ -61,7 +72,15 @@ impl DisplaySessionGuard {
 
         #[cfg(target_os = "windows")]
         {
-            let _ = use_virtual_display;
+            if use_virtual_display && DisplayManager::supports_virtual_display() {
+                let handle = DisplayManager::create_virtual_display(w, h, hz)?;
+                let id = handle.display_id.clone();
+                return Ok(Self {
+                    virtual_display_id: Some(id),
+                    _virtual_display: Some(handle),
+                    _windows_mode: None,
+                });
+            }
             let guard = windows_impl::WindowsDisplayModeGuard::apply_primary(w, h, hz)?;
             Ok(Self {
                 virtual_display_id: None,
@@ -101,7 +120,11 @@ impl DisplayManager {
         {
             macos::supports_virtual_display()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            crate::privacy::probe_windows_iddcx_driver().is_some()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             false
         }
@@ -116,7 +139,17 @@ impl DisplayManager {
         {
             macos::create_virtual_display(width, height, refresh_hz)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let monitor_idx = crate::privacy::mount_windows_virtual_display(width, height, refresh_hz)?;
+            Ok(VirtualDisplayHandle {
+                display_id: format!("vdd:{monitor_idx}"),
+                width,
+                height,
+                vdd_monitor_index: Some(monitor_idx),
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (width, height, refresh_hz);
             anyhow::bail!("native virtual display creation is not available on this OS without VDD")
@@ -240,9 +273,20 @@ mod macos {
             bail!("CGVirtualDisplayMode not available on this macOS version");
         };
 
+        // CGVirtualDisplay on macOS is hard-capped at 60 Hz; derive a stable unique serial
+        // from the machine hostname so macOS Sequoia `colorsyncd` never deadlocks on duplicate IDs.
         let w = width.clamp(800, 7680);
         let h = height.clamp(600, 4320);
-        let hz = refresh_hz.clamp(30, 240) as f64;
+        let hz = refresh_hz.clamp(30, 60) as f64;
+        let stable_serial: u32 = {
+            let host = crate::machine_hostname();
+            let mut hash: u32 = 2_166_136_261;
+            for b in host.as_bytes() {
+                hash ^= u32::from(*b);
+                hash = hash.wrapping_mul(16_777_619);
+            }
+            hash.max(1)
+        };
 
         unsafe {
             let desc_alloc: *mut AnyObject = msg_send![desc_cls, alloc];
@@ -252,14 +296,14 @@ mod macos {
                 bail!("failed to initialize CGVirtualDisplayDescriptor");
             };
 
-            let name = NSString::from_str("FluxDesk Virtual Display");
+            let name = NSString::from_str(&format!("FluxDesk Virtual {:08X}", stable_serial));
             let _: () = msg_send![&*desc, setName: &*name];
             let _: () = msg_send![&*desc, setMaxPixelsWide: w];
             let _: () = msg_send![&*desc, setMaxPixelsHigh: h];
             let _: () = msg_send![&*desc, setSizeInMillimeters: CgSize { width: 597.0, height: 336.0 }];
             let _: () = msg_send![&*desc, setProductID: 0x0101u32];
             let _: () = msg_send![&*desc, setVendorID: 0x1E6Du32];
-            let _: () = msg_send![&*desc, setSerialNum: 0x0001u32];
+            let _: () = msg_send![&*desc, setSerialNum: stable_serial];
             let _: () = msg_send![&*desc, setRedPrimary: CgPoint { x: 0.6797, y: 0.3203 }];
             let _: () = msg_send![&*desc, setGreenPrimary: CgPoint { x: 0.2656, y: 0.6914 }];
             let _: () = msg_send![&*desc, setBluePrimary: CgPoint { x: 0.1504, y: 0.0596 }];

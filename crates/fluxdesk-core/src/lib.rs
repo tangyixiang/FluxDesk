@@ -3,17 +3,26 @@ pub mod control;
 pub mod discovery;
 pub mod identity_store;
 pub mod mux;
+pub mod pipeline;
 pub mod runtime;
 pub mod service;
 pub mod session;
 pub mod transport;
 
 pub use config::{
-    AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, TransportMode, UpdateConfig,
+    AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, TransportMode, VideoScaleMode,
 };
 pub use control::{TransferDirection, TransferRecord, TransferStatus};
 pub use discovery::DeviceSnapshot;
+#[cfg(target_os = "windows")]
+pub use fluxdesk_codec::D3D11DecodedFrame;
+pub use fluxdesk_codec::{DecodedVideoFrame, probe_available_encoder_backends, probe_hardware_decoders};
+pub use fluxdesk_input::hid_map::{gpui_key_to_hid_usage, win_scancode_to_hid_usage};
+#[cfg(target_os = "windows")]
+pub use fluxdesk_input::windows_input::{CursorLookup, WindowsCursorCache};
+pub use fluxdesk_input::{KeyMappingMode, MouseCoalescer};
+pub use pipeline::{CursorShapeSink, DecodedFrameSink, LiveStreamHudStats};
 pub use runtime::EasyTierPeer;
 pub use service::{EngineEvent, FluxDeskEngine};
 pub use session::{ActiveStreamSession, PendingPairRequest};
-pub use transport::{PortForwardBackend, RouteKind};
+pub use transport::{PortForwardBackend, RouteKind, StreamEndpoint};

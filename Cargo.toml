@@ -3,7 +3,13 @@ resolver = "2"
 members = [
     "crates/fluxdesk-proto",
     "crates/fluxdesk-platform",
+    "crates/fluxdesk-capture",
+    "crates/fluxdesk-codec",
+    "crates/fluxdesk-audio",
+    "crates/fluxdesk-input",
+    "crates/fluxdesk-media",
     "crates/fluxdesk-core",
+    "crates/fluxdesk-service",
     "crates/fluxdesk-cli",
     "apps/fluxdesk-gpui",
 ]
@@ -16,6 +22,7 @@ authors = ["FluxDesk Contributors"]
 
 [workspace.dependencies]
 anyhow = "1"
+bytes = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,9 +39,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 directories = "6"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 mdns-sd = "0.22"
 arboard = "3"
 clap = { version = "4", features = ["derive"] }
@@ -46,6 +51,7 @@ hostname = "0.4"
 portpicker = "0.1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 socket2 = "0.6"
+windows = "0.61.3"
 
 [patch.crates-io]
 gpui = { path = "patches/gpui" }

@@ -6,6 +6,7 @@ use gpui::*;
 use crate::backend::{BackendCommand, BackendHandle};
 use crate::components::icon;
 use crate::state::{ActiveView, FormDrafts};
+use crate::stream::viewport::StreamViewport;
 use crate::theme;
 use crate::views::{devices, modals, network, runtime, settings, sidebar, transfers};
 
@@ -15,6 +16,7 @@ pub struct FluxDeskApp {
     pub drafts: FormDrafts,
     pub focus_handle: FocusHandle,
     last_rendered_revision: u64,
+    opened_stream_session_id: Option<String>,
 }
 
 impl FluxDeskApp {
@@ -29,6 +31,7 @@ impl FluxDeskApp {
                     .timer(Duration::from_millis(250))
                     .await;
                 let keep_going = this.update(cx, |app, cx| {
+                    app.maybe_open_stream_window(cx);
                     let rev = app.backend.current_revision();
                     if rev != app.last_rendered_revision {
                         app.last_rendered_revision = rev;
@@ -48,6 +51,45 @@ impl FluxDeskApp {
             drafts,
             focus_handle: cx.focus_handle(),
             last_rendered_revision: initial_rev,
+            opened_stream_session_id: None,
+        }
+    }
+
+    fn maybe_open_stream_window(&mut self, cx: &mut Context<Self>) {
+        let meta = self.backend.stream_bridge.active_meta();
+        let current_id = meta.as_ref().map(|m| m.session_id.clone());
+        if current_id.is_none() {
+            self.opened_stream_session_id = None;
+            return;
+        }
+        if current_id == self.opened_stream_session_id {
+            return;
+        }
+        let Some(meta) = meta else { return };
+        self.opened_stream_session_id = Some(meta.session_id.clone());
+
+        let backend = self.backend.clone();
+        let win_w = meta.negotiated.width.clamp(960, 1440) as f32;
+        let win_h = meta.negotiated.height.clamp(600, 900) as f32;
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: WindowBackgroundAppearance::Opaque,
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("FluxDesk - {}", meta.device.hostname).into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+
+        if let Err(err) = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| StreamViewport::new(backend, meta, window, cx));
+            let focus = view.read(cx).focus_handle();
+            window.focus(&focus);
+            view
+        }) {
+            tracing::warn!("failed to open stream viewport window: {err}");
         }
     }
 

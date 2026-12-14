@@ -1,0 +1,511 @@
+use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use fluxdesk_proto::{CursorShapeUpdate, InputEvent, OsKind};
+use tracing::warn;
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::core::BOOL;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, EnumDisplayMonitors, GetDC, HDC, HMONITOR, ReleaseDC,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, DestroyIcon, GetSystemMetrics, HCURSOR, HICON, ICONINFO,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursor,
+};
+
+use crate::hid_map::{WinScancode, hid_usage_to_win_scancode, translate_hid_usage};
+use crate::{InputInjector, KeyMappingMode};
+
+/// Windows `SendInput` scancode + multi-monitor normalized absolute/relative mouse injector.
+pub struct WindowsInputInjector {
+    source_os: OsKind,
+    mode: KeyMappingMode,
+    pressed_scancodes: HashSet<(u16, bool)>,
+    cached_monitors: Vec<RECT>,
+    monitors_refreshed_at: Instant,
+}
+
+impl WindowsInputInjector {
+    pub fn new(source_os: OsKind, mode: KeyMappingMode) -> Self {
+        Self {
+            source_os,
+            mode,
+            pressed_scancodes: HashSet::new(),
+            cached_monitors: enumerate_monitor_rects(),
+            monitors_refreshed_at: Instant::now(),
+        }
+    }
+
+    fn monitors(&mut self) -> &[RECT] {
+        if self.monitors_refreshed_at.elapsed() >= Duration::from_secs(2)
+            || self.cached_monitors.is_empty()
+        {
+            self.cached_monitors = enumerate_monitor_rects();
+            self.monitors_refreshed_at = Instant::now();
+        }
+        &self.cached_monitors
+    }
+
+    fn send_key(&mut self, scan: WinScancode, pressed: bool) {
+        let mut flags = KEYEVENTF_SCANCODE;
+        if scan.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+            self.pressed_scancodes.remove(&(scan.code, scan.extended));
+        } else {
+            self.pressed_scancodes.insert((scan.code, scan.extended));
+        }
+
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: scan.code,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            log_send_input_uipi_warning();
+        }
+    }
+
+    fn send_mouse(&self, mi: MOUSEINPUT) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi },
+        };
+        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            log_send_input_uipi_warning();
+        }
+    }
+}
+
+impl InputInjector for WindowsInputInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<()> {
+        match *event {
+            InputEvent::Key {
+                hid_usage, pressed, ..
+            } => {
+                let mapped =
+                    translate_hid_usage(hid_usage, self.source_os, OsKind::Windows, self.mode);
+                if let Some(scan) = hid_usage_to_win_scancode(mapped) {
+                    self.send_key(scan, pressed);
+                }
+            }
+            InputEvent::MouseMoveAbs { display_id, x, y } => {
+                let monitors = self.monitors().to_vec();
+                let (vx, vy) = map_normalized_to_virtual_desktop(&monitors, display_id, x, y);
+                self.send_mouse(MOUSEINPUT {
+                    dx: vx,
+                    dy: vy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                });
+            }
+            InputEvent::MouseMoveRel { dx, dy } => {
+                self.send_mouse(MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                });
+            }
+            InputEvent::MouseButton { button, pressed } => {
+                let (flags, data) = match (button, pressed) {
+                    (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+                    (0, false) => (MOUSEEVENTF_LEFTUP, 0),
+                    (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                    (1, false) => (MOUSEEVENTF_RIGHTUP, 0),
+                    (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                    (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+                    (3, true) => (MOUSEEVENTF_XDOWN, 1),
+                    (3, false) => (MOUSEEVENTF_XUP, 1),
+                    (4, true) => (MOUSEEVENTF_XDOWN, 2),
+                    (4, false) => (MOUSEEVENTF_XUP, 2),
+                    _ => return Ok(()),
+                };
+                self.send_mouse(MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                });
+            }
+            InputEvent::MouseWheel { dx, dy } => {
+                if dy != 0 {
+                    self.send_mouse(MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (i32::from(dy)) as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    });
+                }
+                if dx != 0 {
+                    self.send_mouse(MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (i32::from(dx)) as u32,
+                        dwFlags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    });
+                }
+            }
+            InputEvent::PointerModeChanged { .. } => {}
+            InputEvent::KeyMappingModeChanged { game_mode } => {
+                self.mode = if game_mode {
+                    KeyMappingMode::GameRawPassthrough
+                } else {
+                    KeyMappingMode::OfficeIntuitive
+                };
+            }
+            InputEvent::ReleaseAllKeys => {
+                self.release_all()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        let held: Vec<(u16, bool)> = self.pressed_scancodes.iter().copied().collect();
+        for (code, extended) in held {
+            self.send_key(WinScancode { code, extended }, false);
+        }
+        Ok(())
+    }
+
+    fn set_mode(&mut self, mode: KeyMappingMode) {
+        self.mode = mode;
+    }
+}
+
+impl Drop for WindowsInputInjector {
+    fn drop(&mut self) {
+        let _ = self.release_all();
+    }
+}
+
+fn map_normalized_to_virtual_desktop(
+    monitors: &[RECT],
+    display_id: u32,
+    norm_x: u16,
+    norm_y: u16,
+) -> (i32, i32) {
+    let target_rect = monitors
+        .get(display_id as usize)
+        .or_else(|| monitors.first())
+        .copied();
+
+    let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let v_width_span = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } - 1).max(1);
+    let v_height_span = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } - 1).max(1);
+
+    if let Some(r) = target_rect {
+        let mon_w_span = (r.right - r.left - 1).max(1);
+        let mon_h_span = (r.bottom - r.top - 1).max(1);
+        let px = r.left + (i64::from(norm_x) * i64::from(mon_w_span) / 65535) as i32;
+        let py = r.top + (i64::from(norm_y) * i64::from(mon_h_span) / 65535) as i32;
+        let out_x = ((i64::from(px - v_left) * 65535) / i64::from(v_width_span)).clamp(0, 65535);
+        let out_y = ((i64::from(py - v_top) * 65535) / i64::from(v_height_span)).clamp(0, 65535);
+        (out_x as i32, out_y as i32)
+    } else {
+        (i32::from(norm_x), i32::from(norm_y))
+    }
+}
+
+fn enumerate_monitor_rects() -> Vec<RECT> {
+    let mut rects: Vec<RECT> = Vec::new();
+    unsafe extern "system" fn cb(
+        _hmon: HMONITOR,
+        _hdc: HDC,
+        lprect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        if !lprect.is_null() {
+            let list = unsafe { &mut *(lparam.0 as *mut Vec<RECT>) };
+            list.push(unsafe { *lprect });
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            LPARAM(&mut rects as *mut Vec<RECT> as isize),
+        );
+    }
+    // Always place the primary display (origin 0,0) at index 0 to match DXGI target output 0,
+    // and order secondary displays deterministically left-to-right, top-to-bottom.
+    rects.sort_by_key(|r| {
+        let is_secondary = if r.left == 0 && r.top == 0 { 0u8 } else { 1u8 };
+        (is_secondary, r.left, r.top)
+    });
+    rects
+}
+
+fn log_send_input_uipi_warning() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        warn!(
+            "SendInput returned 0 (likely blocked by Windows UIPI: foreground window on host may be elevated/Admin while FluxDesk is non-elevated)"
+        );
+    }
+}
+
+/// Resolution result for a remote cursor shape on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorLookup {
+    Hidden,
+    Handle(HCURSOR),
+    Failed,
+}
+
+/// Client-side Win32 hardware cursor cache converting remote `CursorShapeUpdate`
+/// into native `HCURSOR` handles for 0 ms local pointer rendering.
+#[derive(Default)]
+pub struct WindowsCursorCache {
+    cached: HashMap<(u64, u16), HCURSOR>,
+}
+
+unsafe impl Send for WindowsCursorCache {}
+
+impl WindowsCursorCache {
+    pub fn resolve(&mut self, shape: &CursorShapeUpdate) -> CursorLookup {
+        self.resolve_scaled(shape, 1.0)
+    }
+
+    pub fn resolve_scaled(&mut self, shape: &CursorShapeUpdate, scale: f32) -> CursorLookup {
+        if !shape.visible {
+            return CursorLookup::Hidden;
+        }
+        let clamped = if scale.is_finite() {
+            scale.clamp(0.25, 2.5)
+        } else {
+            1.0
+        };
+        let scale_pct = (clamped * 100.0).round() as u16;
+        let key = (shape.shape_hash, scale_pct);
+        if let Some(&hcursor) = self.cached.get(&key) {
+            return CursorLookup::Handle(hcursor);
+        }
+        let Some(hcursor) = create_hcursor_from_rgba32(shape, clamped) else {
+            return CursorLookup::Failed;
+        };
+        if self.cached.len() >= 64 {
+            for (_, old) in self.cached.drain() {
+                unsafe {
+                    let _ = DestroyIcon(HICON(old.0));
+                }
+            }
+        }
+        self.cached.insert(key, hcursor);
+        CursorLookup::Handle(hcursor)
+    }
+
+    pub fn apply(&mut self, shape: &CursorShapeUpdate) -> bool {
+        match self.resolve(shape) {
+            CursorLookup::Hidden => {
+                unsafe {
+                    SetCursor(None);
+                }
+                true
+            }
+            CursorLookup::Handle(hcursor) => {
+                unsafe {
+                    SetCursor(Some(hcursor));
+                }
+                true
+            }
+            CursorLookup::Failed => false,
+        }
+    }
+}
+
+impl Drop for WindowsCursorCache {
+    fn drop(&mut self) {
+        for (_, hcursor) in self.cached.drain() {
+            unsafe {
+                let _ = DestroyIcon(HICON(hcursor.0));
+            }
+        }
+    }
+}
+
+fn resample_cursor_rgba(
+    shape: &CursorShapeUpdate,
+    scale: f32,
+) -> Option<(i32, i32, u32, u32, Vec<u8>)> {
+    let src_w = i32::from(shape.width);
+    let src_h = i32::from(shape.height);
+    if src_w <= 0 || src_h <= 0 || shape.rgba32.len() < (src_w * src_h * 4) as usize {
+        return None;
+    }
+
+    let raw_dw = (src_w as f32 * scale).round();
+    let raw_dh = (src_h as f32 * scale).round();
+    // Enforce sensible Windows pointer floor/ceiling while preserving aspect ratio.
+    let fit_factor = if raw_dw.max(raw_dh) < 16.0 {
+        16.0 / (src_w.max(src_h) as f32)
+    } else if raw_dw.max(raw_dh) > 96.0 {
+        96.0 / (src_w.max(src_h) as f32)
+    } else {
+        scale
+    };
+    let dst_w = ((src_w as f32 * fit_factor).round() as i32).clamp(1, 96);
+    let dst_h = ((src_h as f32 * fit_factor).round() as i32).clamp(1, 96);
+    let hx = ((f32::from(shape.hotspot_x.max(0)) * (dst_w as f32 / src_w as f32)).round() as i32)
+        .clamp(0, dst_w - 1) as u32;
+    let hy = ((f32::from(shape.hotspot_y.max(0)) * (dst_h as f32 / src_h as f32)).round() as i32)
+        .clamp(0, dst_h - 1) as u32;
+
+    if dst_w == src_w && dst_h == src_h {
+        let out = shape.rgba32[..(src_w * src_h * 4) as usize].to_vec();
+        return Some((dst_w, dst_h, hx, hy, out));
+    }
+
+    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    let src = &shape.rgba32;
+    let sw_u = src_w as usize;
+    for dy in 0..dst_h {
+        let sy = ((dy as f32 + 0.5) * (src_h as f32 / dst_h as f32) - 0.5)
+            .clamp(0.0, (src_h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min((src_h - 1) as usize);
+        let wy = sy - (y0 as f32);
+        for dx in 0..dst_w {
+            let sx = ((dx as f32 + 0.5) * (src_w as f32 / dst_w as f32) - 0.5)
+                .clamp(0.0, (src_w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min((src_w - 1) as usize);
+            let wx = sx - (x0 as f32);
+
+            let i00 = (y0 * sw_u + x0) * 4;
+            let i10 = (y0 * sw_u + x1) * 4;
+            let i01 = (y1 * sw_u + x0) * 4;
+            let i11 = (y1 * sw_u + x1) * 4;
+            let o = ((dy * dst_w + dx) * 4) as usize;
+            for c in 0..4 {
+                let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
+                let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
+                out[o + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Some((dst_w, dst_h, hx, hy, out))
+}
+
+fn create_hcursor_from_rgba32(shape: &CursorShapeUpdate, scale: f32) -> Option<HCURSOR> {
+    let (w, h, hx, hy, rgba) = resample_cursor_rgba(shape, scale)?;
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    unsafe {
+        let hdc = GetDC(None);
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(color_bmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            ReleaseDC(None, hdc);
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(color_bmp.into());
+            ReleaseDC(None, hdc);
+            return None;
+        }
+        // RGBA -> BGRA copy
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        for (i, px) in rgba.chunks_exact(4).enumerate() {
+            let o = i * 4;
+            dst[o] = px[2];
+            dst[o + 1] = px[1];
+            dst[o + 2] = px[0];
+            dst[o + 3] = px[3];
+        }
+
+        // Zero-initialized 1bpp mask ensures clean alpha rendering on all Windows builds.
+        let mask_stride = (((w as usize) + 15) / 16) * 2;
+        let zero_mask = vec![0u8; mask_stride * (h as usize)];
+        let mask_bmp = CreateBitmap(w, h, 1, 1, Some(zero_mask.as_ptr().cast()));
+        let icon_info = ICONINFO {
+            fIcon: BOOL(0),
+            xHotspot: hx,
+            yHotspot: hy,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&icon_info).ok();
+        let _ = DeleteObject(color_bmp.into());
+        let _ = DeleteObject(mask_bmp.into());
+        ReleaseDC(None, hdc);
+        let _ = POINT::default();
+        icon.map(|ic| HCURSOR(ic.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_cursor_resizes_bitmap_and_hotspot_proportionally() {
+        let shape = CursorShapeUpdate {
+            shape_hash: 42,
+            width: 64,
+            height: 64,
+            hotspot_x: 16,
+            hotspot_y: 8,
+            visible: true,
+            rgba32: vec![0xff; 64 * 64 * 4],
+        };
+        let (w, h, hx, hy, rgba) = resample_cursor_rgba(&shape, 0.5).expect("resample cursor");
+        assert_eq!((w, h), (32, 32));
+        assert_eq!((hx, hy), (8, 4));
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+
+        let mut cache = WindowsCursorCache::default();
+        assert!(matches!(
+            cache.resolve_scaled(&shape, 0.5),
+            CursorLookup::Handle(_)
+        ));
+    }
+}
