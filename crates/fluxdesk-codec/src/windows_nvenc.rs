@@ -307,13 +307,14 @@ struct NvEncodeApiFunctionList {
     nv_enc_register_resource: Option<unsafe extern "system" fn(*mut c_void, *mut NvEncRegisterResource) -> i32>,
     nv_enc_unregister_resource: Option<unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32>,
     nv_enc_reconfigure_encoder: Option<unsafe extern "system" fn(*mut c_void, *mut NvEncReconfigureParams) -> i32>,
+    reserved1: *mut c_void,
     nv_enc_create_mv_buffer: Option<unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32>,
     nv_enc_destroy_mv_buffer: Option<unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32>,
     nv_enc_run_motion_estimation_only: Option<unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32>,
     nv_enc_get_last_error_string: Option<unsafe extern "system" fn(*mut c_void) -> *const i8>,
     nv_enc_set_io_cuda_streams: Option<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32>,
     nv_enc_get_encode_preset_config_ex: Option<unsafe extern "system" fn(*mut c_void, GUID, GUID, u32, *mut NvEncPresetConfig) -> i32>,
-    reserved2: [*mut c_void; 279],
+    reserved2: [*mut c_void; 278],
 }
 
 type FnGetMaxSupportedVersion = unsafe extern "system" fn(*mut u32) -> i32;

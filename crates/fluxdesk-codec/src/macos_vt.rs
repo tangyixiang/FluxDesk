@@ -33,8 +33,12 @@ const K_CF_NUMBER_SINT32: isize = 3;
 const K_CF_NUMBER_FLOAT64: isize = 6;
 // kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ('420f')
 const K_CV_PIXEL_FORMAT_420F: u32 = 0x3432_3066;
+// kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ('420v')
+const K_CV_PIXEL_FORMAT_420V: u32 = 0x3432_3076;
 // kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ('xf20')
 const K_CV_PIXEL_FORMAT_P010_FULL: u32 = 0x7866_3230;
+// kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ('x420')
+const K_CV_PIXEL_FORMAT_P010_VIDEO: u32 = 0x7834_3230;
 const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 #[repr(C)]
@@ -127,6 +131,11 @@ unsafe extern "C" {
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     static kCMSampleAttachmentKey_NotSync: CFStringRef;
+    static kCMFormatDescriptionExtension_FullRangeVideo: CFStringRef;
+    fn CMFormatDescriptionGetExtension(
+        desc: CMFormatDescriptionRef,
+        extension_key: CFStringRef,
+    ) -> CFTypeRef;
     fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
     fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
     fn CMSampleBufferGetSampleAttachmentsArray(sbuf: CMSampleBufferRef, create: bool) -> CFArrayRef;
@@ -863,10 +872,23 @@ impl VideoToolboxDecoder {
 
         self.destroy_session();
 
+        // Match output pixel format range to the bitstream VUI flag so VideoToolbox never applies a
+        // hidden Limited->Full (16..235 -> 0..255) stretch onto full-range host YUV samples when
+        // encoders (e.g. Windows MFT HEVC) omit `video_full_range_flag = 1`.
+        let is_vui_full_range = unsafe {
+            CMFormatDescriptionGetExtension(fmt_desc, kCMFormatDescriptionExtension_FullRangeVideo)
+                == kCFBooleanTrue
+        };
         let pixel_format: i32 = if self.config.hdr {
-            K_CV_PIXEL_FORMAT_P010_FULL as i32
-        } else {
+            if is_vui_full_range {
+                K_CV_PIXEL_FORMAT_P010_FULL as i32
+            } else {
+                K_CV_PIXEL_FORMAT_P010_VIDEO as i32
+            }
+        } else if is_vui_full_range {
             K_CV_PIXEL_FORMAT_420F as i32
+        } else {
+            K_CV_PIXEL_FORMAT_420V as i32
         };
 
         unsafe {
@@ -918,9 +940,9 @@ impl VideoToolboxDecoder {
             self.session = Some(sess);
         }
 
-        debug!(
-            "VideoToolbox decompression session (re)created for {:?} (hdr={})",
-            self.config.codec, self.config.hdr
+        info!(
+            "VideoToolbox decompression session ready for {:?} (hdr={} vui_full_range={})",
+            self.config.codec, self.config.hdr, is_vui_full_range
         );
         Ok(())
     }

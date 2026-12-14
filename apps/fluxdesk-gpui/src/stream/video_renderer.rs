@@ -846,6 +846,10 @@ mod metal_impl {
     const MTL_STORE_ACTION_STORE: usize = 1;
     // kCALayerWidthSizable (1 << 1) | kCALayerHeightSizable (1 << 4)
     const CA_LAYER_FLEXIBLE_SIZE_MASK: u32 = (1 << 1) | (1 << 4);
+    // NSViewWidthSizable (2) | NSViewHeightSizable (16)
+    const NS_VIEW_FLEXIBLE_SIZE_MASK: usize = 2 | 16;
+    // NSWindowOrderingMode::NSWindowBelow (-1)
+    const NS_WINDOW_BELOW: isize = -1;
     // P010 pixel format FourCCs ('xf20' full range, 'x420' video range)
     const K_CV_PIXEL_FORMAT_P010_FULL: u32 = 0x7866_3230;
     const K_CV_PIXEL_FORMAT_P010_VIDEO: u32 = 0x7834_3230;
@@ -988,6 +992,13 @@ fragment float4 p010_fs(
         );
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGColorSpaceSRGB: *const c_void;
+        fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
@@ -1115,6 +1126,7 @@ fragment float4 p010_fs(
         _ns_view: usize,
         mtl_device: Retained<AnyObject>,
         cmd_queue: Retained<AnyObject>,
+        video_view: Option<Retained<AnyObject>>,
         metal_layer: Retained<AnyObject>,
         nv12_pipeline: Retained<AnyObject>,
         p010_pipeline: Retained<AnyObject>,
@@ -1155,9 +1167,9 @@ fragment float4 p010_fs(
                 }
 
                 let view = ns_view_isize as *mut AnyObject;
-                let _: () = msg_send![view, setWantsLayer: Bool::YES];
-                let host_layer: *mut AnyObject = msg_send![view, layer];
+                let superview: *mut AnyObject = msg_send![view, superview];
                 let view_bounds: CgRect = msg_send![view, bounds];
+                let view_frame: CgRect = msg_send![view, frame];
 
                 let win: *mut AnyObject = msg_send![view, window];
                 let backing_scale: f64 = if !win.is_null() {
@@ -1179,6 +1191,11 @@ fragment float4 p010_fs(
                 begin_no_anim_transaction();
                 let _: () = msg_send![&*metal_layer, setDevice: &*mtl_device];
                 let _: () = msg_send![&*metal_layer, setPixelFormat: MTL_PIXEL_FORMAT_BGRA8_UNORM];
+                let srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if !srgb_space.is_null() {
+                    let _: () = msg_send![&*metal_layer, setColorspace: srgb_space];
+                    CGColorSpaceRelease(srgb_space);
+                }
                 let _: () = msg_send![&*metal_layer, setFramebufferOnly: Bool::YES];
                 let _: () = msg_send![&*metal_layer, setDisplaySyncEnabled: Bool::NO];
                 let _: () = msg_send![&*metal_layer, setMaximumDrawableCount: 2usize];
@@ -1194,20 +1211,46 @@ fragment float4 p010_fs(
                 ];
                 let _: () = msg_send![&*metal_layer, setAutoresizingMask: CA_LAYER_FLEXIBLE_SIZE_MASK];
 
-                if !host_layer.is_null() {
-                    // Insert at index 0 below GPUI's transparent Metal sublayer.
-                    let _: () = msg_send![host_layer, insertSublayer: &*metal_layer, atIndex: 0u32];
-                }
+                // Mount the video CAMetalLayer on a sibling layer-hosting NSView ordered strictly
+                // BELOW GPUI's native_view so GPUI's transparent overlay (toolbar/HUD) stays on top.
+                let video_view = if !superview.is_null() {
+                    let ns_view_cls = AnyClass::get(c"NSView")
+                        .ok_or_else(|| anyhow::anyhow!("NSView class unavailable"))?;
+                    let alloc: *mut AnyObject = msg_send![ns_view_cls, alloc];
+                    let vv = Retained::from_raw(msg_send![alloc, initWithFrame: view_frame])
+                        .ok_or_else(|| anyhow::anyhow!("NSView initWithFrame failed"))?;
+                    let _: () = msg_send![&*vv, setAutoresizingMask: NS_VIEW_FLEXIBLE_SIZE_MASK];
+                    let _: () = msg_send![&*vv, setLayer: &*metal_layer];
+                    let _: () = msg_send![&*vv, setWantsLayer: Bool::YES];
+                    let _: () = msg_send![
+                        superview,
+                        addSubview: &*vv,
+                        positioned: NS_WINDOW_BELOW,
+                        relativeTo: view
+                    ];
+                    Some(vv)
+                } else {
+                    let _: () = msg_send![view, setWantsLayer: Bool::YES];
+                    let host_layer: *mut AnyObject = msg_send![view, layer];
+                    if !host_layer.is_null() {
+                        let _: () = msg_send![host_layer, insertSublayer: &*metal_layer, atIndex: 0u32];
+                    }
+                    None
+                };
                 commit_transaction();
 
                 info!(
-                    "macOS CAMetalLayer dual-layer compositor attached ({}x{}, scale={:.1}x)",
-                    w, h, backing_scale
+                    "macOS CAMetalLayer dual-layer compositor attached ({}x{}, scale={:.1}x, sibling_view={})",
+                    w,
+                    h,
+                    backing_scale,
+                    video_view.is_some()
                 );
                 Ok(Self {
                     _ns_view: ns_view_isize as usize,
                     mtl_device,
                     cmd_queue,
+                    video_view,
                     metal_layer,
                     nv12_pipeline,
                     p010_pipeline,
@@ -1238,7 +1281,11 @@ fragment float4 p010_fs(
                     },
                 };
                 begin_no_anim_transaction();
-                let _: () = msg_send![&*self.metal_layer, setFrame: frame];
+                if let Some(ref vv) = self.video_view {
+                    let _: () = msg_send![&**vv, setFrame: frame];
+                } else {
+                    let _: () = msg_send![&*self.metal_layer, setFrame: frame];
+                }
                 let _: () = msg_send![
                     &*self.metal_layer,
                     setDrawableSize: CgSize {
@@ -1446,7 +1493,11 @@ fragment float4 p010_fs(
         fn drop(&mut self) {
             autoreleasepool(|_| unsafe {
                 begin_no_anim_transaction();
-                let _: () = msg_send![&*self.metal_layer, removeFromSuperlayer];
+                if let Some(vv) = self.video_view.take() {
+                    let _: () = msg_send![&*vv, removeFromSuperview];
+                } else {
+                    let _: () = msg_send![&*self.metal_layer, removeFromSuperlayer];
+                }
                 commit_transaction();
                 if !self.tex_cache.is_null() {
                     CVMetalTextureCacheFlush(self.tex_cache, 0);
