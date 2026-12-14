@@ -100,6 +100,16 @@ impl CapturedFrame {
         }
     }
 
+    pub fn set_pts_us(&mut self, next_pts_us: u64) {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::D3D11(f) => f.pts_us = next_pts_us,
+            Self::GpuHandle { pts_us, .. } | Self::CpuBuffer { pts_us, .. } => {
+                *pts_us = next_pts_us;
+            }
+        }
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         match self {
             #[cfg(target_os = "windows")]

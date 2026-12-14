@@ -652,6 +652,12 @@ fn run_host_capture_encode_loop(
 
     let mut need_idr = true;
     let mut last_frame: Option<fluxdesk_capture::CapturedFrame> = None;
+    let mut last_fresh_pts_us: u64 = 0;
+    let mut last_frame_update_at = Instant::now();
+    let mut last_idle_refine_at = Instant::now();
+    let mut idle_refine_remaining: u8 = 0;
+    const IDLE_REFINE_FRAMES: u8 = 3;
+    const IDLE_REFINE_INTERVAL: Duration = Duration::from_millis(50);
     let mut sent_pts_ring: VecDeque<(u32, u64)> = VecDeque::with_capacity(64);
     let mut last_telemetry = Instant::now();
     let mut last_diag_log = Instant::now();
@@ -760,14 +766,35 @@ fn run_host_capture_encode_loop(
 
         let has_fresh = tick.frame.is_some();
         if let Some(fresh_frame) = tick.frame {
+            last_fresh_pts_us = fresh_frame.pts_us();
+            last_frame_update_at = Instant::now();
+            last_idle_refine_at = last_frame_update_at;
+            idle_refine_remaining = IDLE_REFINE_FRAMES;
             last_frame = Some(fresh_frame);
             diag_cap = diag_cap.saturating_add(1);
             cap_samples.push(cap_us);
         }
-        let frame_to_encode = if has_fresh || need_idr {
+        let frame_to_encode = if has_fresh {
             last_frame.as_ref()
         } else {
-            None
+            let should_refine = !need_idr
+                && idle_refine_remaining > 0
+                && last_idle_refine_at.elapsed() >= IDLE_REFINE_INTERVAL;
+            if need_idr {
+                idle_refine_remaining = 0;
+            } else if should_refine {
+                idle_refine_remaining = idle_refine_remaining.saturating_sub(1);
+                last_idle_refine_at = Instant::now();
+            }
+            if need_idr || should_refine {
+                if let Some(frame) = last_frame.as_mut() {
+                    let delta_us = (last_frame_update_at.elapsed().as_micros() as u64).max(1);
+                    frame.set_pts_us(last_fresh_pts_us.saturating_add(delta_us));
+                }
+                last_frame.as_ref()
+            } else {
+                None
+            }
         };
         let t_enc0 = Instant::now();
         let mut current = if let Some(frame) = frame_to_encode {

@@ -35,11 +35,15 @@ const NVENC_INFINITE_GOPLENGTH: u32 = 0xffff_ffff;
 const NVIDIA_PCI_VENDOR_ID: u32 = 0x10DE;
 
 // Standard MIT NVIDIA Video Codec SDK GUIDs (from nv-codec-headers).
+const NV_ENC_PARAMS_RC_VBR: u32 = 1;
 const NV_ENC_CODEC_H264_GUID: GUID = GUID::from_u128(0x6bc82762_4e63_4ca4_aa85_1e50f321f6bf);
 const NV_ENC_CODEC_HEVC_GUID: GUID = GUID::from_u128(0x790cdc88_4522_4d7b_9425_bda9975f7603);
 const NV_ENC_CODEC_AV1_GUID: GUID = GUID::from_u128(0x0a352289_0aa7_4759_862d_5d15cd16d254);
-const NV_ENC_PRESET_P1_GUID: GUID = GUID::from_u128(0xfc0a8d3e_45f8_4cf8_80c7_298871590e53);
-const NV_ENC_H264_PROFILE_HIGH_444_GUID: GUID = GUID::from_u128(0x7ac663cb_a598_4960_b844_339b261ae8d5);
+#[allow(dead_code)]
+const NV_ENC_PRESET_P1_GUID: GUID = GUID::from_u128(0xfc0a8d3e_45f8_4cf8_80c7_298871590ebf);
+const NV_ENC_PRESET_P3_GUID: GUID = GUID::from_u128(0x36850110_3a07_441f_94d5_3670631f91f6);
+const NVENC_ACTIVE_PRESET_GUID: GUID = NV_ENC_PRESET_P3_GUID;
+const NV_ENC_H264_PROFILE_HIGH_444_GUID: GUID = GUID::from_u128(0x7ac663cb_a598_4960_b844_339b261a7d52);
 const NV_ENC_HEVC_PROFILE_MAIN10_GUID: GUID = GUID::from_u128(0xfa4d2b6c_3a5b_411a_8018_0a3f5e3c9be5);
 const NV_ENC_HEVC_PROFILE_FREXT_GUID: GUID = GUID::from_u128(0x51ec32b5_1b4c_453c_9cbd_b616bd621341);
 
@@ -515,13 +519,20 @@ impl NvencD3D11Encoder {
                 f_ex(
                     encoder,
                     encode_guid,
-                    NV_ENC_PRESET_P1_GUID,
+                    NVENC_ACTIVE_PRESET_GUID,
                     NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                     &mut preset_cfg,
                 )
             }
         } else if let Some(f_legacy) = self.lib.fns.nv_enc_get_encode_preset_config {
-            unsafe { f_legacy(encoder, encode_guid, NV_ENC_PRESET_P1_GUID, &mut preset_cfg) }
+            unsafe {
+                f_legacy(
+                    encoder,
+                    encode_guid,
+                    NVENC_ACTIVE_PRESET_GUID,
+                    &mut preset_cfg,
+                )
+            }
         } else {
             -1
         };
@@ -538,18 +549,14 @@ impl NvencD3D11Encoder {
         encode_cfg.version = nvenc_struct_ver_ex(api_ver, 7);
         encode_cfg.gop_length = NVENC_INFINITE_GOPLENGTH;
         encode_cfg.frame_interval_p = 1; // Disable B-frames
-        encode_cfg.rc_params.average_bit_rate = self.config.bitrate_kbps.saturating_mul(1000);
-        encode_cfg.rc_params.max_bit_rate = encode_cfg.rc_params.average_bit_rate;
-        encode_cfg.rc_params.vbv_buffer_size =
-            (encode_cfg.rc_params.average_bit_rate / self.config.fps.max(1)).max(64 * 1024);
-        encode_cfg.rc_params.vbv_initial_delay = encode_cfg.rc_params.vbv_buffer_size;
+        apply_nvenc_rate_control(&mut encode_cfg.rc_params, self.config.bitrate_kbps, self.config.fps);
 
         let (csc_fmt, nv_buf_fmt) = configure_codec_specifics(&mut encode_cfg, &self.config);
 
         let mut init_params: NvEncInitializeParams = unsafe { std::mem::zeroed() };
         init_params.version = nvenc_struct_ver_ex(api_ver, 5);
         init_params.encode_guid = encode_guid;
-        init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
+        init_params.preset_guid = NVENC_ACTIVE_PRESET_GUID;
         init_params.encode_width = aligned_w;
         init_params.encode_height = aligned_h;
         init_params.dar_width = aligned_w;
@@ -824,17 +831,13 @@ impl VideoEncoder for NvencD3D11Encoder {
             return Ok(());
         };
         let api_ver = self.lib.api_ver;
-        sess.encode_cfg.rc_params.average_bit_rate = bitrate_kbps.saturating_mul(1000);
-        sess.encode_cfg.rc_params.max_bit_rate = sess.encode_cfg.rc_params.average_bit_rate;
-        sess.encode_cfg.rc_params.vbv_buffer_size =
-            (sess.encode_cfg.rc_params.average_bit_rate / self.config.fps.max(1)).max(64 * 1024);
-        sess.encode_cfg.rc_params.vbv_initial_delay = sess.encode_cfg.rc_params.vbv_buffer_size;
+        apply_nvenc_rate_control(&mut sess.encode_cfg.rc_params, bitrate_kbps, self.config.fps);
 
         let mut rp: NvEncReconfigureParams = unsafe { std::mem::zeroed() };
         rp.version = nvenc_struct_ver_ex(api_ver, 1);
         rp.reinit_encode_params.version = nvenc_struct_ver_ex(api_ver, 5);
         rp.reinit_encode_params.encode_guid = sess.encode_guid;
-        rp.reinit_encode_params.preset_guid = NV_ENC_PRESET_P1_GUID;
+        rp.reinit_encode_params.preset_guid = NVENC_ACTIVE_PRESET_GUID;
         rp.reinit_encode_params.encode_width = sess.width;
         rp.reinit_encode_params.encode_height = sess.height;
         rp.reinit_encode_params.dar_width = sess.width;
@@ -889,6 +892,39 @@ impl VideoEncoder for NvencD3D11Encoder {
     }
 }
 
+fn apply_nvenc_rate_control(rc_params: &mut NvEncRcParams, bitrate_kbps: u32, fps: u32) {
+    let avg_bps = bitrate_kbps.saturating_mul(1000);
+    let single_frame_bits = (avg_bps / fps.max(1)).max(64 * 1024);
+    rc_params.rate_control_mode = NV_ENC_PARAMS_RC_VBR;
+    rc_params.average_bit_rate = avg_bps;
+    // Allow 1.5x peak burst + 3-frame VBV so complex desktop updates do not spike QP.
+    rc_params.max_bit_rate = avg_bps.saturating_add(avg_bps / 2);
+    rc_params.vbv_buffer_size = single_frame_bits.saturating_mul(3);
+    rc_params.vbv_initial_delay = rc_params.vbv_buffer_size;
+    // enableAQ (bit 3) + zeroReorderDelay (bit 9) + aqStrength=8 (bits 12..15).
+    rc_params.flags = (rc_params.flags & !(0xF << 12)) | (1 << 3) | (1 << 9) | (8 << 12);
+}
+
+fn write_vui_parameters(vui: &mut [u32], hdr: bool) {
+    // Shared NV_ENC_CONFIG_H264_VUI_PARAMETERS / NV_ENC_CONFIG_HEVC_VUI_PARAMETERS layout:
+    // [2]=videoSignalTypePresentFlag, [3]=videoFormat, [4]=videoFullRangeFlag,
+    // [5]=colourDescriptionPresentFlag, [6]=colourPrimaries,
+    // [7]=transferCharacteristics, [8]=colourMatrix.
+    vui[2] = 1;
+    vui[3] = 5; // Unspecified video format
+    vui[4] = 1; // Full range (0..255), matching D3D11ColorConverter output
+    vui[5] = 1;
+    if hdr {
+        vui[6] = 9;  // BT.2020 primaries
+        vui[7] = 16; // SMPTE ST 2084 PQ
+        vui[8] = 9;  // BT.2020 NCL matrix
+    } else {
+        vui[6] = 1; // BT.709 primaries
+        vui[7] = 1; // BT.709 transfer
+        vui[8] = 1; // BT.709 matrix
+    }
+}
+
 fn configure_codec_specifics(
     encode_cfg: &mut NvEncConfig,
     cfg: &EncoderConfig,
@@ -899,43 +935,43 @@ fn configure_codec_specifics(
 
     match cfg.codec {
         VideoCodec::H264 => {
-            // NV_ENC_CONFIG_H264 layout:
+            // NV_ENC_CONFIG_H264 layout (SDK 11.1):
             // [0] bitfields: enableIntraRefresh(bit10), repeatSPSPPS(bit12), enableLTR(bit14)
-            // [3] idrPeriod, [14] intraRefreshPeriod, [15] intraRefreshCnt,
-            // [17] sliceMode, [18] sliceModeData,
-            // [19..47] h264VUIParameters (13 fields + reserved[15]),
-            // [47] ltrNumFrames, [48] ltrTrustMode, [49] chromaFormatIDC.
+            // [2] idrPeriod, [13] intraRefreshPeriod, [14] intraRefreshCnt,
+            // [16] sliceMode, [17] sliceModeData,
+            // [18..46] h264VUIParameters (28 u32s),
+            // [46] ltrNumFrames, [47] ltrTrustMode, [48] chromaFormatIDC.
             let mut flags = encode_cfg.encode_codec_config[0];
             flags |= (1 << 12) | (1 << 14); // repeatSPSPPS + enableLTR
             if cfg.intra_refresh {
                 flags |= 1 << 10;
-                encode_cfg.encode_codec_config[14] = ir_period;
-                encode_cfg.encode_codec_config[15] = ir_cnt;
+                encode_cfg.encode_codec_config[13] = ir_period;
+                encode_cfg.encode_codec_config[14] = ir_cnt;
             }
             encode_cfg.encode_codec_config[0] = flags;
-            encode_cfg.encode_codec_config[3] = NVENC_INFINITE_GOPLENGTH;
-            encode_cfg.encode_codec_config[17] = 3; // sliceMode = fixed slice count
-            encode_cfg.encode_codec_config[18] = slices;
-            encode_cfg.encode_codec_config[21] = 1; // videoSignalTypePresentFlag
-            encode_cfg.encode_codec_config[23] = 1; // videoFullRangeFlag
-            encode_cfg.encode_codec_config[47] = 2; // ltrNumFrames
-            encode_cfg.encode_codec_config[48] = 0; // ltrTrustMode = per-picture
+            encode_cfg.encode_codec_config[2] = NVENC_INFINITE_GOPLENGTH;
+            encode_cfg.encode_codec_config[16] = 3; // sliceMode = fixed slice count
+            encode_cfg.encode_codec_config[17] = slices;
+            write_vui_parameters(&mut encode_cfg.encode_codec_config[18..46], cfg.hdr);
+            encode_cfg.encode_codec_config[46] = 2; // ltrNumFrames
+            encode_cfg.encode_codec_config[47] = 0; // ltrTrustMode = per-picture
 
             if cfg.chroma == ChromaSubsampling::Yuv444 {
                 encode_cfg.profile_guid = NV_ENC_H264_PROFILE_HIGH_444_GUID;
-                encode_cfg.encode_codec_config[49] = 3; // chromaFormatIDC = 4:4:4
+                encode_cfg.encode_codec_config[48] = 3; // chromaFormatIDC = 4:4:4
                 (CscOutputFormat::Ayuv444, NV_ENC_BUFFER_FORMAT_AYUV)
             } else {
-                encode_cfg.encode_codec_config[49] = 1; // chromaFormatIDC = 4:2:0
+                encode_cfg.encode_codec_config[48] = 1; // chromaFormatIDC = 4:2:0
                 (CscOutputFormat::Nv12, NV_ENC_BUFFER_FORMAT_NV12)
             }
         }
         VideoCodec::Hevc => {
-            // NV_ENC_CONFIG_HEVC layout:
+            // NV_ENC_CONFIG_HEVC layout (SDK 11.1):
             // [4] bitfields: enableLTR(bit5), repeatSPSPPS(bit7), enableIntraRefresh(bit8),
             //     chromaFormatIDC(bits 9..10), pixelBitDepthMinus8(bits 11..13)
             // [5] idrPeriod, [6] intraRefreshPeriod, [7] intraRefreshCnt,
-            // [9] ltrNumFrames, [13] sliceMode, [14] sliceModeData.
+            // [9] ltrNumFrames, [13] sliceMode, [14] sliceModeData,
+            // [16..44] hevcVUIParameters (28 u32s), [44] ltrTrustMode.
             let mut flags = encode_cfg.encode_codec_config[4];
             flags |= (1 << 5) | (1 << 7); // enableLTR + repeatSPSPPS
             if cfg.intra_refresh {
@@ -960,6 +996,8 @@ fn configure_codec_specifics(
             encode_cfg.encode_codec_config[9] = 2; // ltrNumFrames
             encode_cfg.encode_codec_config[13] = 3; // sliceMode = fixed slice count
             encode_cfg.encode_codec_config[14] = slices;
+            write_vui_parameters(&mut encode_cfg.encode_codec_config[16..44], cfg.hdr);
+            encode_cfg.encode_codec_config[44] = 0; // ltrTrustMode = per-picture
             (csc_fmt, nv_fmt)
         }
         _ => (CscOutputFormat::Nv12, NV_ENC_BUFFER_FORMAT_NV12),
@@ -1061,6 +1099,24 @@ mod tests {
         assert_eq!((cfg.encode_codec_config[4] >> 11) & 0x7, 2);
         assert_eq!(cfg.encode_codec_config[13], 3);
         assert_eq!(cfg.encode_codec_config[14], 4);
+        assert_eq!(cfg.encode_codec_config[18], 1); // videoSignalTypePresentFlag
+        assert_eq!(cfg.encode_codec_config[20], 1); // videoFullRangeFlag
+        assert_eq!(cfg.encode_codec_config[22], 9); // BT.2020 primaries
+        assert_eq!(cfg.encode_codec_config[23], 16); // ST.2084 PQ
+
+        let mut hevc_sdr: NvEncConfig = unsafe { std::mem::zeroed() };
+        configure_codec_specifics(
+            &mut hevc_sdr,
+            &EncoderConfig {
+                hdr: false,
+                ..enc_cfg
+            },
+        );
+        assert_eq!(hevc_sdr.encode_codec_config[18], 1); // videoSignalTypePresentFlag
+        assert_eq!(hevc_sdr.encode_codec_config[20], 1); // videoFullRangeFlag
+        assert_eq!(hevc_sdr.encode_codec_config[22], 1); // BT.709 primaries
+        assert_eq!(hevc_sdr.encode_codec_config[23], 1); // BT.709 transfer
+        assert_eq!(hevc_sdr.encode_codec_config[24], 1); // BT.709 matrix
 
         let mut h264_cfg: NvEncConfig = unsafe { std::mem::zeroed() };
         let h264_enc = EncoderConfig {
@@ -1072,7 +1128,10 @@ mod tests {
         let (csc444, fmt444) = configure_codec_specifics(&mut h264_cfg, &h264_enc);
         assert_eq!(csc444, CscOutputFormat::Ayuv444);
         assert_eq!(fmt444, NV_ENC_BUFFER_FORMAT_AYUV);
-        assert_eq!(h264_cfg.encode_codec_config[49], 3);
-        assert_eq!(h264_cfg.encode_codec_config[18], 4);
+        assert_eq!(h264_cfg.encode_codec_config[2], NVENC_INFINITE_GOPLENGTH);
+        assert_eq!(h264_cfg.encode_codec_config[48], 3);
+        assert_eq!(h264_cfg.encode_codec_config[17], 4);
+        assert_eq!(h264_cfg.encode_codec_config[20], 1);
+        assert_eq!(h264_cfg.encode_codec_config[22], 1);
     }
 }
