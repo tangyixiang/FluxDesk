@@ -182,10 +182,16 @@ async fn dispatch_command(
                     || prev.host != new_cfg.host
                     || prev.overrides != new_cfg.overrides
             };
+            let needs_easytier_start =
+                !needs_service_reload && new_cfg.easytier.is_configured() && !eng.easytier_running();
             match eng.save_config(new_cfg) {
                 Ok(()) if needs_service_reload => match eng.start_services().await {
                     Ok(()) => set_status(snapshot, "配置已保存并生效"),
                     Err(e) => set_error(snapshot, format!("服务重载失败: {e}")),
+                },
+                Ok(()) if needs_easytier_start => match eng.reconnect_easytier() {
+                    Ok(()) => set_status(snapshot, "EasyTier 已启动"),
+                    Err(e) => set_error(snapshot, format!("EasyTier 启动失败: {e}")),
                 },
                 Ok(()) => set_status(snapshot, "配置已保存"),
                 Err(e) => set_error(snapshot, format!("保存配置失败: {e}")),

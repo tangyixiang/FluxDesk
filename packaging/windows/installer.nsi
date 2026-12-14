@@ -41,7 +41,7 @@ Section "FluxDesk Core" SecCore
   File "${DIST_DIR}\${APP_CLI}"
 
   SetOutPath "$INSTDIR\runtime\easytier"
-  File /nonfatal /r "${DIST_DIR}\runtime\easytier\*.*"
+  File /r "${DIST_DIR}\runtime\easytier\*.*"
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"

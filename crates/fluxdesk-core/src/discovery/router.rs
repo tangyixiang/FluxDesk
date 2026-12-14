@@ -54,11 +54,10 @@ pub fn merge_discovered_devices(
         if ep.cost.eq_ignore_ascii_case("local") {
             continue;
         }
-        let vip = ep.ipv4.trim();
-        if vip.is_empty() {
+        let Some(virtual_ip) = normalize_virtual_ipv4(&ep.ipv4) else {
             // Skip relay/public coordination servers that have no virtual mesh IPv4.
             continue;
-        }
+        };
         let route = if ep.cost.eq_ignore_ascii_case("p2p") {
             RouteKind::EasyTierP2p
         } else {
@@ -66,7 +65,7 @@ pub fn merge_discovered_devices(
         };
 
         if let Some(existing) = merged.values_mut().find(|d| d.hostname == ep.hostname) {
-            existing.virtual_ipv4 = Some(vip.to_string());
+            existing.virtual_ipv4 = Some(virtual_ip);
             existing.lat_ms = ep.lat_ms;
             existing.loss_rate = Some(ep.loss_rate);
         } else {
@@ -79,7 +78,7 @@ pub fn merge_discovered_devices(
                     os: None,
                     route,
                     lan_ipv4: None,
-                    virtual_ipv4: Some(vip.to_string()),
+                    virtual_ipv4: Some(virtual_ip),
                     lat_ms: ep.lat_ms,
                     loss_rate: Some(ep.loss_rate),
                     control_port: default_ctrl_port,
@@ -95,9 +94,58 @@ pub fn merge_discovered_devices(
     list
 }
 
+fn normalize_virtual_ipv4(raw: &str) -> Option<String> {
+    let ip = raw.split('/').next().unwrap_or("").trim();
+    if ip.is_empty() || ip == "-" {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_easytier_peers_without_virtual_ipv4_and_strips_cidr() {
+        let et = vec![
+            EasyTierPeer {
+                cidr: String::new(),
+                ipv4: String::new(),
+                hostname: "PublicServer_relay".to_string(),
+                cost: "p2p".to_string(),
+                lat_ms: Some(25.0),
+                loss_rate: "0.0%".to_string(),
+                rx_bytes: "0 B".to_string(),
+                tx_bytes: "0 B".to_string(),
+                tunnel_proto: "tcp".to_string(),
+                nat_type: "Symmetric".to_string(),
+                id: "1".to_string(),
+                version: "2.6.4".to_string(),
+            },
+            EasyTierPeer {
+                cidr: "10.126.126.2/24".to_string(),
+                ipv4: "10.126.126.2/24".to_string(),
+                hostname: "PeerB".to_string(),
+                cost: "relay".to_string(),
+                lat_ms: Some(40.0),
+                loss_rate: "0.0%".to_string(),
+                rx_bytes: "1 kB".to_string(),
+                tx_bytes: "1 kB".to_string(),
+                tunnel_proto: "tcp".to_string(),
+                nat_type: "PortRestricted".to_string(),
+                id: "2".to_string(),
+                version: "2.6.4".to_string(),
+            },
+        ];
+
+        let merged = merge_discovered_devices(Vec::new(), et, 39800);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].hostname, "PeerB");
+        assert_eq!(merged[0].virtual_ipv4.as_deref(), Some("10.126.126.2"));
+        assert_eq!(merged[0].route, RouteKind::EasyTierRelay);
+    }
 
     #[test]
     fn merges_lan_and_easytier_preferring_lan_route() {

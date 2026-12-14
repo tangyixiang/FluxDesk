@@ -495,6 +495,12 @@ impl FluxDeskEngine {
         Ok(())
     }
 
+    pub fn reconnect_easytier(&mut self) -> Result<()> {
+        let cfg = self.config.read().unwrap().clone();
+        let hostname = self.local_hostname();
+        self.reconcile_easytier(&cfg, &hostname)
+    }
+
     fn reconcile_easytier(&mut self, cfg: &AppConfig, hostname: &str) -> Result<()> {
         if let Some(old_et) = self.easytier.take() {
             if let Ok(mut sup) = old_et.lock() {
@@ -509,8 +515,16 @@ impl FluxDeskEngine {
             cfg.overrides.easytier_core.as_deref(),
             cfg.overrides.easytier_cli.as_deref(),
         ) else {
-            warn!("EasyTier binaries not found in bundled runtime directory");
-            return Ok(());
+            let bundled_hint = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("runtime").join("easytier")))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "runtime/easytier".to_string());
+            anyhow::bail!(
+                "未找到 EasyTier 组件 (easytier-core/easytier-cli)，请检查随包目录 {} 或 {}",
+                bundled_hint,
+                self.paths.easytier_dir().display()
+            );
         };
         let mut sup = EasyTierSupervisor::new(core_bin, cli_bin, cfg.easytier.rpc_portal_port);
         sup.start(&cfg.easytier, hostname)?;

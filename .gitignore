@@ -1,6 +1,7 @@
 /target
 /dist
 /runtime-dev
+/sidecar
 *.log
 .DS_Store
 Thumbs.db

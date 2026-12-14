@@ -99,6 +99,8 @@ impl EasyTierSupervisor {
             "-r",
             &self.rpc_portal,
             "-l",
+            &format!("tcp://0.0.0.0:{}", cfg.listener_port),
+            "-l",
             &format!("udp://0.0.0.0:{}", cfg.listener_port),
         ]);
 
@@ -120,7 +122,15 @@ impl EasyTierSupervisor {
         }
 
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let child = ManagedChild::spawn("easytier-core", cmd)?;
+        let mut child = ManagedChild::spawn("easytier-core", cmd)?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!(
+                "easytier-core exited immediately ({status}); check listener port {}, RPC {}, or peer addresses",
+                cfg.listener_port,
+                self.rpc_portal
+            );
+        }
         info!(
             "started easytier-core pid={} rpc={}",
             child.id(),
