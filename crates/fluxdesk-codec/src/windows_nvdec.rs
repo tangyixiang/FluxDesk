@@ -568,12 +568,12 @@ struct NvdecCallbackState {
 
 #[cfg(target_os = "windows")]
 impl NvdecCallbackState {
-    fn destroy_decoder(&mut self) {
-        if !self.decoder.is_null() {
+    fn destroy_decoder(lib: &NvdecLibrary, decoder: &mut CuVideoDecoder) {
+        if !decoder.is_null() {
             unsafe {
-                let _ = (self.lib.cuvid_destroy_decoder)(self.decoder);
+                let _ = (lib.cuvid_destroy_decoder)(*decoder);
             }
-            self.decoder = null_mut();
+            *decoder = null_mut();
         }
     }
 
@@ -608,7 +608,7 @@ impl NvdecCallbackState {
         }
 
         let _ctx_guard = CudaContextGuard::push(&self.lib, self.ctx)?;
-        self.destroy_decoder();
+        Self::destroy_decoder(&self.lib, &mut self.decoder);
 
         let disp_left = fmt.display_area.left.clamp(0, i16::MAX as i32) as i16;
         let disp_top = fmt.display_area.top.clamp(0, i16::MAX as i32) as i16;
@@ -948,10 +948,9 @@ impl Drop for NvdecDecoder {
             }
             self.parser = null_mut();
         }
-        if let Ok(_ctx_guard) = CudaContextGuard::push(&self.state.lib, self.state.ctx) {
-            self.state.destroy_decoder();
-        } else {
-            self.state.destroy_decoder();
+        {
+            let _ctx_guard = CudaContextGuard::push(&self.state.lib, self.state.ctx).ok();
+            NvdecCallbackState::destroy_decoder(&self.state.lib, &mut self.state.decoder);
         }
         if !self.state.vid_lock.is_null() {
             unsafe {
