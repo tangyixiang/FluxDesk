@@ -458,20 +458,23 @@ impl AmfD3D11Encoder {
                 _ => {}
             }
 
-            if self.config.intra_refresh {
-                let ir_prop = match self.config.codec {
-                    VideoCodec::Hevc => "HevcIntraRefreshCTBsNumberPerSlot",
-                    _ => "IntraRefreshMBsNumberPerSlot",
-                };
-                let _ = amf_set_property_i64(encoder, ir_prop, 45);
-            }
-            if self.config.slices > 1 {
-                let _ = amf_set_property_i64(
-                    encoder,
-                    &format!("{prefix}SlicesPerFrame"),
-                    i64::from(self.config.slices),
-                );
-            }
+            // Temporarily disabled for AMD HEVC/H264: intra-refresh CTB slots and multi-slice
+            // on Polaris/RDNA AMF cause reference-block corruption (moving green blocks) on NVDEC.
+            // if self.config.intra_refresh {
+            //     let ir_prop = match self.config.codec {
+            //         VideoCodec::Hevc => "HevcIntraRefreshCTBsNumberPerSlot",
+            //         _ => "IntraRefreshMBsNumberPerSlot",
+            //     };
+            //     let _ = amf_set_property_i64(encoder, ir_prop, 45);
+            // }
+            // if self.config.slices > 1 {
+            //     let _ = amf_set_property_i64(
+            //         encoder,
+            //         &format!("{prefix}SlicesPerFrame"),
+            //         i64::from(self.config.slices),
+            //     );
+            // }
+            let _ = amf_set_property_i64(encoder, &format!("{prefix}SlicesPerFrame"), 1);
 
             let init_fn: extern "C" fn(*mut c_void, u32, i32, i32) -> i32 =
                 std::mem::transmute(*vtbl_ptr(encoder).add(VTBL_COMPONENT_INIT));

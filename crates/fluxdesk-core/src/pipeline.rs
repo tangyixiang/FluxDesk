@@ -955,7 +955,7 @@ pub fn spawn_client_media_pipeline(
         let mut aux_send = session.aux_send;
         let mut aux_recv = session.aux_recv;
 
-        let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<ClientDecodeCmd>(6);
+        let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<ClientDecodeCmd>(24);
         let (idr_req_tx, mut idr_req_rx) = mpsc::unbounded_channel::<u32>();
         let decode_conn = conn.clone();
         let decode_hud = Arc::clone(&hud_stats);

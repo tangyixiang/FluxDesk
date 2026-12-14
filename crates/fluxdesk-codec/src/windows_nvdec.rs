@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 #[cfg(target_os = "windows")]
 use fluxdesk_proto::{ChromaSubsampling, VideoCodec, VideoCodecCap};
 #[cfg(target_os = "windows")]
-use tracing::{debug, info};
+use tracing::info;
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 #[cfg(target_os = "windows")]
@@ -663,11 +663,15 @@ impl NvdecCallbackState {
         self.codec_type = fmt.codec;
         self.chroma_format = fmt.chroma_format;
         self.bit_depth_minus8 = bit_depth_minus8;
-        debug!(
+        info!(
             coded_w = self.coded_w,
             coded_h = self.coded_h,
             target_w = self.target_w,
             target_h = self.target_h,
+            disp_left,
+            disp_top,
+            disp_right,
+            disp_bottom,
             surfaces = num_surfaces,
             "NVDEC hardware decoder configured"
         );
@@ -678,6 +682,7 @@ impl NvdecCallbackState {
         if self.decoder.is_null() {
             bail!("cuvidDecodePicture called before decoder creation");
         }
+        let _ctx_guard = CudaContextGuard::push(&self.lib, self.ctx)?;
         let rc = unsafe { (self.lib.cuvid_decode_picture)(self.decoder, pic_params) };
         if rc != CUDA_SUCCESS {
             bail!("cuvidDecodePicture failed: rc={rc}");
@@ -906,7 +911,8 @@ impl NvdecDecoder {
         parser_params.codec_type = cuda_codec;
         parser_params.ul_max_num_decode_surfaces = 20;
         parser_params.ul_clock_rate = 1_000_000;
-        parser_params.ul_error_threshold = 100;
+        // Reject corrupted frames instead of rendering green/garbled blocks.
+        parser_params.ul_error_threshold = 0;
         parser_params.ul_max_display_delay = 0;
         if config.codec == VideoCodec::Av1 {
             parser_params.bitfields = 1; // bAnnexb = 1
@@ -978,14 +984,22 @@ impl VideoDecoder for NvdecDecoder {
             return Ok(None);
         }
         self.state.callback_error = None;
+        let _ctx_guard = CudaContextGuard::push(&self.state.lib, self.state.ctx)?;
 
-        let mut flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
         if self.pending_discontinuity {
-            flags |= CUVID_PKT_DISCONTINUITY;
             self.pending_discontinuity = false;
+            let mut flush_pkt = CuVidSourceDataPacket {
+                flags: CUVID_PKT_DISCONTINUITY,
+                payload_size: 0,
+                payload: std::ptr::null(),
+                timestamp: 0,
+            };
+            let _ = unsafe { (self.state.lib.cuvid_parse_video_data)(self.parser, &mut flush_pkt) };
+            self.state.ready_frames.clear();
+            self.state.callback_error = None;
         }
         let mut pkt = CuVidSourceDataPacket {
-            flags,
+            flags: CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE,
             payload_size: packet.len().min(u32::MAX as usize) as CuULong,
             payload: packet.as_ptr(),
             timestamp: pts_us.min(i64::MAX as u64) as i64,
