@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+pub mod macos_cursor;
+#[cfg(target_os = "macos")]
 pub mod macos_sck;
 #[cfg(target_os = "windows")]
 pub mod windows_dxgi;
