@@ -1044,6 +1044,10 @@ pub fn spawn_client_media_pipeline(
                             if awaiting_keyframe {
                                 if !is_keyframe {
                                     dec_skip_wait = dec_skip_wait.saturating_add(1);
+                                    if last_gap_idr_at.elapsed() >= Duration::from_millis(250) {
+                                        last_gap_idr_at = Instant::now();
+                                        let _ = idr_req_tx.send(active_epoch);
+                                    }
                                     continue;
                                 }
                                 awaiting_keyframe = false;
@@ -1096,7 +1100,15 @@ pub fn spawn_client_media_pipeline(
                                 }
                             }
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if awaiting_keyframe
+                                && decoder.is_some()
+                                && last_gap_idr_at.elapsed() >= Duration::from_millis(500)
+                            {
+                                last_gap_idr_at = Instant::now();
+                                let _ = idr_req_tx.send(active_epoch);
+                            }
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     if last_dec_log_at.elapsed() >= Duration::from_secs(2) {

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -56,6 +57,7 @@ pub struct EasyTierSupervisor {
     cli_bin: PathBuf,
     rpc_portal: String,
     child: Option<ManagedChild>,
+    active_forwards: HashMap<(PortProtocol, String), String>,
 }
 
 impl EasyTierSupervisor {
@@ -65,6 +67,7 @@ impl EasyTierSupervisor {
             cli_bin,
             rpc_portal: format!("127.0.0.1:{rpc_portal_port}"),
             child: None,
+            active_forwards: HashMap::new(),
         }
     }
 
@@ -141,6 +144,7 @@ impl EasyTierSupervisor {
     }
 
     pub fn stop(&mut self) {
+        self.active_forwards.clear();
         if let Some(mut child) = self.child.take() {
             child.stop();
         }
@@ -276,6 +280,27 @@ impl PortForwardBackend for EasyTierSupervisor {
         dst_addr: Option<&str>,
     ) -> Result<()> {
         EasyTierSupervisor::remove_port_forward(self, protocol, bind_addr, dst_addr)
+    }
+
+    fn ensure_port_forward(
+        &mut self,
+        protocol: PortProtocol,
+        dst_addr: &str,
+    ) -> Result<String> {
+        if !self.is_running() {
+            self.active_forwards.clear();
+            anyhow::bail!("EasyTier is not running");
+        }
+        let key = (protocol, dst_addr.to_string());
+        if let Some(existing_bind) = self.active_forwards.get(&key) {
+            return Ok(existing_bind.clone());
+        }
+        let local_port = portpicker::pick_unused_port()
+            .ok_or_else(|| anyhow::anyhow!("no unused local port available"))?;
+        let bind = format!("127.0.0.1:{local_port}");
+        EasyTierSupervisor::add_port_forward(self, protocol, &bind, dst_addr)?;
+        self.active_forwards.insert(key, bind.clone());
+        Ok(bind)
     }
 }
 
