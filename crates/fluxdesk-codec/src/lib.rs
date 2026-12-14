@@ -444,3 +444,55 @@ pub fn probe_hardware_decoders() -> Vec<VideoCodecCap> {
         probe_hardware_codecs()
     }
 }
+
+/// Inspect an Annex-B H.264/HEVC access unit for a true IDR/IRAP NAL unit.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn annex_b_contains_idr(codec: VideoCodec, data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let sc_len = if data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_idx = i + sc_len;
+        if nal_idx >= data.len() {
+            break;
+        }
+        let header = data[nal_idx];
+        match codec {
+            VideoCodec::H264 if (header & 0x1F) == 5 => return true,
+            VideoCodec::Hevc if (16..=21).contains(&((header >> 1) & 0x3F)) => return true,
+            _ => {}
+        }
+        i = nal_idx + 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annex_b_idr_detection_distinguishes_idr_and_non_idr() {
+        let h264_idr = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88];
+        let h264_p = [0, 0, 0, 1, 0x41, 0x9A];
+        assert!(annex_b_contains_idr(VideoCodec::H264, &h264_idr));
+        assert!(!annex_b_contains_idr(VideoCodec::H264, &h264_p));
+
+        // HEVC NAL type 19 (IDR_W_RADL) -> (19 << 1) = 0x26
+        let hevc_idr = [0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x26, 0x01];
+        // HEVC NAL type 1 (TRAIL_R) -> (1 << 1) = 0x02
+        let hevc_p = [0, 0, 0, 1, 0x02, 0x01];
+        assert!(annex_b_contains_idr(VideoCodec::Hevc, &hevc_idr));
+        assert!(!annex_b_contains_idr(VideoCodec::Hevc, &hevc_p));
+    }
+}

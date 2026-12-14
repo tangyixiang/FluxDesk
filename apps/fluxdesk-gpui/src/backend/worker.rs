@@ -90,8 +90,8 @@ impl BackendHandle {
                     {
                         let mut eng = engine.write().await;
                         if let Err(err) = eng.start_services().await {
-                            warn!("initial service startup warning: {err}");
-                            set_error(&snapshot_bg, err.to_string());
+                            warn!("initial service startup warning: {err:#}");
+                            set_error(&snapshot_bg, format!("{err:#}"));
                         }
                     }
 
@@ -291,8 +291,8 @@ async fn dispatch_command(
                         }
                     }
                     Err(e) => {
-                        error!("connect failed: {e}");
-                        set_error(&snap, format!("连接 {name} 失败: {e}"));
+                        error!("connect failed: {e:#}");
+                        set_error(&snap, format!("连接 {name} 失败: {e:#}"));
                     }
                 }
             });

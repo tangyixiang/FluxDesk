@@ -17,9 +17,19 @@ const AMF_OK: i32 = 0;
 const AMF_EOF: i32 = 23;
 const AMF_REPEAT: i32 = 24;
 const AMF_INPUT_FULL: i32 = 25;
+const AMF_VARIANT_BOOL: u32 = 1;
 const AMF_VARIANT_INT64: u32 = 2;
+const AMF_VARIANT_RATE: u32 = 7;
 const AMF_SURFACE_NV12: u32 = 1;
 const AMF_SURFACE_P010: u32 = 10;
+
+// Official AMD AMF SDK enum values (VideoEncoderVCE.h / VideoEncoderHEVC.h / VideoEncoderAV1.h).
+const AMF_USAGE_ULTRA_LOW_LATENCY: i64 = 1;
+const AMF_AVC_QUALITY_PRESET_SPEED: i64 = 1;
+const AMF_HEVC_QUALITY_PRESET_BALANCED: i64 = 5;
+const AMF_AVC_HEVC_PICTURE_TYPE_IDR: i64 = 2; // 0=NONE, 1=SKIP, 2=IDR
+const AMF_AV1_FORCE_FRAME_TYPE_KEY: i64 = 1;  // 0=NONE, 1=KEY
+const AMF_HEVC_HEADER_INSERTION_IDR_ALIGNED: i64 = 2;
 
 // Standard MIT AMD AMF C-API vtable indices (`amfrt64.dll`).
 // AMFInterface: Acquire=0, Release=1, QueryInterface=2
@@ -60,11 +70,30 @@ struct AmfVariant {
 }
 
 impl AmfVariant {
+    fn from_bool(v: bool) -> Self {
+        Self {
+            ty: AMF_VARIANT_BOOL,
+            _pad: 0,
+            val_i64: i64::from(v),
+            _union_tail: 0,
+        }
+    }
+
     fn from_i64(v: i64) -> Self {
         Self {
             ty: AMF_VARIANT_INT64,
             _pad: 0,
             val_i64: v,
+            _union_tail: 0,
+        }
+    }
+
+    fn from_rate(num: u32, den: u32) -> Self {
+        let packed = u64::from(num) | (u64::from(den) << 32);
+        Self {
+            ty: AMF_VARIANT_RATE,
+            _pad: 0,
+            val_i64: packed as i64,
             _union_tail: 0,
         }
     }
@@ -156,14 +185,25 @@ unsafe fn amf_release(obj: *mut c_void) {
     }
 }
 
-unsafe fn amf_set_property_i64(prop_storage: *mut c_void, name: &str, value: i64) -> i32 {
+unsafe fn amf_set_variant(prop_storage: *mut c_void, name: &str, var: AmfVariant) -> i32 {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let var = AmfVariant::from_i64(value);
     unsafe {
         let f: extern "C" fn(*mut c_void, *const u16, AmfVariant) -> i32 =
             std::mem::transmute(*vtbl_ptr(prop_storage).add(VTBL_PROP_SET_PROPERTY));
         f(prop_storage, wide.as_ptr(), var)
     }
+}
+
+unsafe fn amf_set_property_bool(prop_storage: *mut c_void, name: &str, value: bool) -> i32 {
+    unsafe { amf_set_variant(prop_storage, name, AmfVariant::from_bool(value)) }
+}
+
+unsafe fn amf_set_property_i64(prop_storage: *mut c_void, name: &str, value: i64) -> i32 {
+    unsafe { amf_set_variant(prop_storage, name, AmfVariant::from_i64(value)) }
+}
+
+unsafe fn amf_set_property_rate(prop_storage: *mut c_void, name: &str, num: u32, den: u32) -> i32 {
+    unsafe { amf_set_variant(prop_storage, name, AmfVariant::from_rate(num, den)) }
 }
 
 struct AmfSession {
@@ -351,19 +391,67 @@ impl AmfD3D11Encoder {
         };
 
         unsafe {
-            // Ultra Low Latency usage, B-frames = 0, infinite GOP, Intra Refresh, 4 slices
-            let _ = amf_set_property_i64(encoder, &format!("{prefix}Usage"), 2); // ULTRA_LOW_LATENCY
-            let _ = amf_set_property_i64(encoder, &format!("{prefix}QualityPreset"), 1); // SPEED
+            // Ultra-Low-Latency usage (=1), infinite GOP, header repetition on IDR, 4 slices.
             let _ = amf_set_property_i64(
                 encoder,
-                &format!("{prefix}TargetBitrate"),
-                i64::from(self.config.bitrate_kbps) * 1000,
+                &format!("{prefix}Usage"),
+                AMF_USAGE_ULTRA_LOW_LATENCY,
             );
-            let _ = amf_set_property_i64(encoder, &format!("{prefix}BPicturesPattern"), 0);
+            let target_bps = i64::from(self.config.bitrate_kbps) * 1000;
+            let _ = amf_set_property_i64(encoder, &format!("{prefix}TargetBitrate"), target_bps);
+            let _ = amf_set_property_i64(
+                encoder,
+                &format!("{prefix}PeakBitrate"),
+                target_bps.saturating_add(target_bps / 2),
+            );
+            let _ = amf_set_property_rate(
+                encoder,
+                &format!("{prefix}FrameRate"),
+                self.config.fps.max(1),
+                1,
+            );
+            let _ = amf_set_property_bool(
+                encoder,
+                &format!("{prefix}RateControlSkipFrameEnable"),
+                false,
+            );
             let _ = amf_set_property_i64(encoder, &format!("{prefix}GOPSize"), 0);
-            let _ = amf_set_property_i64(encoder, &format!("{prefix}FullRangeColor"), 1);
+
+            match self.config.codec {
+                VideoCodec::Hevc => {
+                    let _ = amf_set_property_i64(
+                        encoder,
+                        "HevcQualityPreset",
+                        AMF_HEVC_QUALITY_PRESET_BALANCED,
+                    );
+                    let _ = amf_set_property_i64(
+                        encoder,
+                        "HevcHeaderInsertionMode",
+                        AMF_HEVC_HEADER_INSERTION_IDR_ALIGNED,
+                    );
+                    let _ = amf_set_property_i64(encoder, "HevcGOPSPerIDR", 0);
+                    let _ = amf_set_property_bool(encoder, "HevcInputFullRangeColor", true);
+                    let _ = amf_set_property_i64(encoder, "HevcNominalRange", 1);
+                }
+                VideoCodec::H264 => {
+                    let _ = amf_set_property_i64(
+                        encoder,
+                        "QualityPreset",
+                        AMF_AVC_QUALITY_PRESET_SPEED,
+                    );
+                    let _ = amf_set_property_i64(encoder, "BPicturesPattern", 0);
+                    let _ = amf_set_property_bool(encoder, "InputFullRangeColor", true);
+                    let _ = amf_set_property_bool(encoder, "FullRangeColor", true);
+                }
+                _ => {}
+            }
+
             if self.config.intra_refresh {
-                let _ = amf_set_property_i64(encoder, &format!("{prefix}IntraRefreshMBsNumberPerSlot"), 45);
+                let ir_prop = match self.config.codec {
+                    VideoCodec::Hevc => "HevcIntraRefreshCTBsNumberPerSlot",
+                    _ => "IntraRefreshMBsNumberPerSlot",
+                };
+                let _ = amf_set_property_i64(encoder, ir_prop, 45);
             }
             if self.config.slices > 1 {
                 let _ = amf_set_property_i64(
@@ -449,13 +537,33 @@ impl VideoEncoder for AmfD3D11Encoder {
         }
 
         if force_idr {
-            let prop = match self.config.codec {
-                VideoCodec::Hevc => "HevcForcePictureType",
-                VideoCodec::Av1 => "Av1ForceFrameType",
-                _ => "ForcePictureType",
-            };
             unsafe {
-                let _ = amf_set_property_i64(surface, prop, 1); // IDR
+                match self.config.codec {
+                    VideoCodec::Hevc => {
+                        let _ = amf_set_property_i64(
+                            surface,
+                            "HevcForcePictureType",
+                            AMF_AVC_HEVC_PICTURE_TYPE_IDR,
+                        );
+                        let _ = amf_set_property_bool(surface, "HevcInsertHeader", true);
+                    }
+                    VideoCodec::Av1 => {
+                        let _ = amf_set_property_i64(
+                            surface,
+                            "Av1ForceFrameType",
+                            AMF_AV1_FORCE_FRAME_TYPE_KEY,
+                        );
+                    }
+                    _ => {
+                        let _ = amf_set_property_i64(
+                            surface,
+                            "ForcePictureType",
+                            AMF_AVC_HEVC_PICTURE_TYPE_IDR,
+                        );
+                        let _ = amf_set_property_bool(surface, "InsertSPS", true);
+                        let _ = amf_set_property_bool(surface, "InsertPPS", true);
+                    }
+                }
             }
         }
 
@@ -528,10 +636,16 @@ impl VideoEncoder for AmfD3D11Encoder {
         if bytes.is_empty() {
             return Ok(None);
         }
+        let is_keyframe = match self.config.codec {
+            VideoCodec::H264 | VideoCodec::Hevc => {
+                crate::annex_b_contains_idr(self.config.codec, &bytes)
+            }
+            _ => force_idr,
+        };
         Ok(Some(EncodedVideoFrame {
             codec: self.config.codec,
             pts_us: d3d.pts_us,
-            is_keyframe: force_idr,
+            is_keyframe,
             convert_us,
             data: bytes,
         }))
@@ -675,6 +789,7 @@ mod tests {
                 }
             }
             let pkt = encoded.expect("AMF must output an encoded bitstream packet");
+            assert!(pkt.is_keyframe, "AMF initial frame must be an IDR keyframe");
             assert!(
                 pkt.data.starts_with(&[0, 0, 0, 1]) || pkt.data.starts_with(&[0, 0, 1]),
                 "unexpected {:?} Annex-B start code: {:02x?}",

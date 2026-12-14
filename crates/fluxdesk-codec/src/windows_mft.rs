@@ -1490,7 +1490,7 @@ fn drain_encoder_output(
     if combined.is_empty() {
         return Ok(None);
     }
-    let is_keyframe = any_keyframe || bitstream_contains_idr(codec, &combined);
+    let is_keyframe = any_keyframe || crate::annex_b_contains_idr(codec, &combined);
     Ok(Some(EncodedVideoFrame {
         codec,
         pts_us,
@@ -1498,46 +1498,6 @@ fn drain_encoder_output(
         convert_us,
         data: combined,
     }))
-}
-
-fn bitstream_contains_idr(codec: VideoCodec, data: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i + 4 <= data.len() {
-        let sc_len = if i + 4 <= data.len()
-            && data[i] == 0
-            && data[i + 1] == 0
-            && data[i + 2] == 0
-            && data[i + 3] == 1
-        {
-            4
-        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            3
-        } else {
-            i += 1;
-            continue;
-        };
-        let nal_idx = i + sc_len;
-        if nal_idx >= data.len() {
-            break;
-        }
-        let header = data[nal_idx];
-        match codec {
-            VideoCodec::H264 => {
-                if (header & 0x1F) == 5 {
-                    return true;
-                }
-            }
-            VideoCodec::Hevc => {
-                let nal_type = (header >> 1) & 0x3F;
-                if (16..=21).contains(&nal_type) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        i = nal_idx + 1;
-    }
-    false
 }
 
 fn extract_decoded_frame(

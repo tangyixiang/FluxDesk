@@ -217,7 +217,7 @@ impl FluxDeskEngine {
             });
             let caps_for_handler = Arc::clone(&caps_builder);
 
-            match QuicServer::start(
+            let srv = QuicServer::start(
                 &self.identity,
                 &hostname,
                 cfg.host.quic_port,
@@ -256,10 +256,13 @@ impl FluxDeskEngine {
                 }),
             )
             .await
-            {
-                Ok(srv) => self.quic_server = Some(srv),
-                Err(err) => warn!("QUIC media server startup skipped: {err}"),
-            }
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "QUIC media server failed to bind udp://0.0.0.0:{}: {err:#}",
+                    cfg.host.quic_port
+                )
+            })?;
+            self.quic_server = Some(srv);
         }
         self.reconcile_easytier(&cfg, &hostname)?;
 

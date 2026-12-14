@@ -54,6 +54,11 @@ pub fn merge_discovered_devices(
         if ep.cost.eq_ignore_ascii_case("local") {
             continue;
         }
+        let vip = ep.ipv4.trim();
+        if vip.is_empty() {
+            // Skip relay/public coordination servers that have no virtual mesh IPv4.
+            continue;
+        }
         let route = if ep.cost.eq_ignore_ascii_case("p2p") {
             RouteKind::EasyTierP2p
         } else {
@@ -61,7 +66,7 @@ pub fn merge_discovered_devices(
         };
 
         if let Some(existing) = merged.values_mut().find(|d| d.hostname == ep.hostname) {
-            existing.virtual_ipv4 = Some(ep.ipv4);
+            existing.virtual_ipv4 = Some(vip.to_string());
             existing.lat_ms = ep.lat_ms;
             existing.loss_rate = Some(ep.loss_rate);
         } else {
@@ -74,7 +79,7 @@ pub fn merge_discovered_devices(
                     os: None,
                     route,
                     lan_ipv4: None,
-                    virtual_ipv4: Some(ep.ipv4),
+                    virtual_ipv4: Some(vip.to_string()),
                     lat_ms: ep.lat_ms,
                     loss_rate: Some(ep.loss_rate),
                     control_port: default_ctrl_port,
@@ -126,5 +131,42 @@ mod tests {
         assert_eq!(merged[0].lan_ipv4.as_deref(), Some("192.168.1.42"));
         assert_eq!(merged[0].virtual_ipv4.as_deref(), Some("10.144.144.2"));
         assert_eq!(merged[0].quic_port, 17900);
+    }
+
+    #[test]
+    fn skips_easytier_relay_peers_without_virtual_ipv4() {
+        let et = vec![
+            EasyTierPeer {
+                cidr: String::new(),
+                ipv4: String::new(),
+                hostname: "VM-12-12-ubuntu".to_string(),
+                cost: "p2p".to_string(),
+                lat_ms: Some(5.0),
+                loss_rate: "0.0%".to_string(),
+                rx_bytes: "1 kB".to_string(),
+                tx_bytes: "1 kB".to_string(),
+                tunnel_proto: "udp,tcp".to_string(),
+                nat_type: "PortRestricted".to_string(),
+                id: "999".to_string(),
+                version: "2.6.4".to_string(),
+            },
+            EasyTierPeer {
+                cidr: "10.126.126.1/24".to_string(),
+                ipv4: "10.126.126.1".to_string(),
+                hostname: "DESKTOP-N9568O6".to_string(),
+                cost: "p2p".to_string(),
+                lat_ms: Some(15.0),
+                loss_rate: "0.0%".to_string(),
+                rx_bytes: "1 kB".to_string(),
+                tx_bytes: "1 kB".to_string(),
+                tunnel_proto: "udp".to_string(),
+                nat_type: "PortRestricted".to_string(),
+                id: "456".to_string(),
+                version: "2.6.4".to_string(),
+            },
+        ];
+        let merged = merge_discovered_devices(Vec::new(), et, 39800);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].hostname, "DESKTOP-N9568O6");
     }
 }
