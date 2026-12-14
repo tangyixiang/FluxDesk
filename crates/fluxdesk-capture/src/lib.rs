@@ -73,6 +73,24 @@ pub enum CapturedFrame {
     },
 }
 
+#[cfg(target_os = "macos")]
+impl Drop for CapturedFrame {
+    fn drop(&mut self) {
+        if let Self::GpuHandle { raw_ptr, .. } = self {
+            let ptr = std::mem::replace(raw_ptr, 0);
+            if ptr != 0 {
+                #[link(name = "CoreFoundation", kind = "framework")]
+                unsafe extern "C" {
+                    fn CFRelease(cf: *const std::ffi::c_void);
+                }
+                unsafe {
+                    CFRelease(ptr as *const std::ffi::c_void);
+                }
+            }
+        }
+    }
+}
+
 impl CapturedFrame {
     pub fn pts_us(&self) -> u64 {
         match self {

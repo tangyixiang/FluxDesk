@@ -1,44 +1,68 @@
 #![cfg(target_os = "macos")]
 
-use std::ffi::c_void;
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::cell::OnceCell;
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+use block2::RcBlock;
+use objc2::encode::{Encode, Encoding};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_foundation::{NSArray, NSError, NSString};
 use tracing::{info, warn};
 
+use crate::macos_cursor::MacOsCursorTracker;
 use crate::{
     CaptureConfig, CapturePixelFormat, CaptureRotation, CaptureTick, CapturedFrame, ScreenCapturer,
 };
 
 type CGDirectDisplayID = u32;
-type CGDisplayStreamRef = *mut c_void;
 type IOSurfaceRef = *mut c_void;
 type CVPixelBufferRef = *mut c_void;
+type CMSampleBufferRef = *mut c_void;
 type CFDictionaryRef = *const c_void;
+type CFArrayRef = *const c_void;
 type CFStringRef = *const c_void;
-type CFNumberRef = *const c_void;
-type CFBooleanRef = *const c_void;
 type DispatchQueueRef = *mut c_void;
 
 // kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ('420f')
 const K_CV_PIXEL_FORMAT_420F: u32 = 0x3432_3066;
+// SCStreamOutputTypeScreen = 0
+const SC_STREAM_OUTPUT_TYPE_SCREEN: isize = 0;
+// SCFrameStatusComplete = 0
+const SC_FRAME_STATUS_COMPLETE: isize = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CmTime {
+    value: i64,
+    timescale: i32,
+    flags: u32,
+    epoch: i64,
+}
+
+unsafe impl Encode for CmTime {
+    const ENCODING: Encoding = Encoding::Struct(
+        "?",
+        &[
+            i64::ENCODING,
+            i32::ENCODING,
+            u32::ENCODING,
+            i64::ENCODING,
+        ],
+    );
+}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFBooleanFalse: CFBooleanRef;
-    static kCFBooleanTrue: CFBooleanRef;
-    fn CFRelease(cf: *const c_void);
     fn CFRetain(cf: *const c_void) -> *const c_void;
-    fn CFDictionaryCreateMutable(
-        allocator: *const c_void,
-        capacity: isize,
-        key_callbacks: *const c_void,
-        value_callbacks: *const c_void,
-    ) -> *mut c_void;
-    fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
-    fn CFNumberCreate(allocator: *const c_void, the_type: isize, value_ptr: *const c_void) -> CFNumberRef;
+    fn CFArrayGetCount(array: CFArrayRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -53,6 +77,12 @@ unsafe extern "C" {
     fn CVPixelBufferGetHeight(pixel_buffer: CVPixelBufferRef) -> usize;
 }
 
+#[link(name = "CoreMedia", kind = "framework")]
+unsafe extern "C" {
+    fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVPixelBufferRef;
+    fn CMSampleBufferGetSampleAttachmentsArray(sbuf: CMSampleBufferRef, create: bool) -> CFArrayRef;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGMainDisplayID() -> CGDirectDisplayID;
@@ -65,37 +95,131 @@ unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
 }
 
-/// Zero-copy macOS screen capturer outputting IOSurface-backed `CVPixelBuffer` handles
-/// (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`, `showsCursor = false`, `queueDepth = 3`,
-/// physical Retina pixel dimensions) ready for direct `VTCompressionSessionEncodeFrame` input.
-///
-/// Uses macOS ScreenCaptureKit (`SCStream`) when available on macOS 12.3+ via Objective-C runtime
-/// dispatch (`objc2`) and guarantees zero CPU frame readback.
-pub struct MacOsSckCapturer {
-    config: CaptureConfig,
-    display_id: CGDirectDisplayID,
-    phys_width: u32,
-    phys_height: u32,
-    frame_rx: Receiver<CapturedFrame>,
-    _frame_tx: Arc<Mutex<SyncSender<CapturedFrame>>>,
-    _started_at: Instant,
-    _stream_guard: Option<SckStreamHandle>,
+#[link(name = "ScreenCaptureKit", kind = "framework")]
+unsafe extern "C" {
+    static SCStreamFrameInfoStatus: CFStringRef;
+}
+
+unsafe extern "C" {
+    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueRef;
+    fn dispatch_release(object: DispatchQueueRef);
+}
+
+struct SckOutputCallbackState {
+    frame_tx: SyncSender<CapturedFrame>,
+    started_at: Instant,
+}
+
+#[derive(Default)]
+struct SckDelegateIvars {
+    state: OnceCell<Arc<SckOutputCallbackState>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "FluxDeskSckStreamOutput"]
+    #[ivars = SckDelegateIvars]
+    struct SckStreamOutputDelegate;
+
+    impl SckStreamOutputDelegate {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output_sample_buffer(
+            &self,
+            _stream: *mut AnyObject,
+            sample_buffer: CMSampleBufferRef,
+            output_type: isize,
+        ) {
+            if output_type != SC_STREAM_OUTPUT_TYPE_SCREEN || sample_buffer.is_null() {
+                return;
+            }
+            if !is_sample_buffer_complete(sample_buffer) {
+                return;
+            }
+            let Some(state) = self.ivars().state.get() else {
+                return;
+            };
+            let pb = unsafe { CMSampleBufferGetImageBuffer(sample_buffer) };
+            if pb.is_null() {
+                return;
+            }
+            let pts_us = state.started_at.elapsed().as_micros() as u64;
+            let Some(frame) = MacOsSckCapturer::retain_cv_pixel_buffer(pb, pts_us) else {
+                return;
+            };
+            // Non-blocking send: if queue is full, drop the newly captured frame immediately
+            // (its Drop releases the retained CVPixelBuffer) so the SCK GCD queue never stalls.
+            if let Err(TrySendError::Full(dropped)) = state.frame_tx.try_send(frame) {
+                drop(dropped);
+            }
+        }
+    }
+);
+
+impl SckStreamOutputDelegate {
+    fn new(state: Arc<SckOutputCallbackState>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(SckDelegateIvars::default());
+        let obj: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let _ = obj.ivars().state.set(state);
+        obj
+    }
+}
+
+fn is_sample_buffer_complete(sample_buffer: CMSampleBufferRef) -> bool {
+    unsafe {
+        let arr = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, false);
+        if arr.is_null() || CFArrayGetCount(arr) == 0 {
+            return true;
+        }
+        let dict = CFArrayGetValueAtIndex(arr, 0) as CFDictionaryRef;
+        if dict.is_null() {
+            return true;
+        }
+        let status_val = CFDictionaryGetValue(dict, SCStreamFrameInfoStatus);
+        if status_val.is_null() {
+            return true;
+        }
+        let status_obj = status_val as *const AnyObject;
+        let status: isize = msg_send![status_obj, integerValue];
+        status == SC_FRAME_STATUS_COMPLETE
+    }
 }
 
 struct SckStreamHandle {
-    raw_stream: *mut c_void,
+    stream: Retained<AnyObject>,
+    _delegate: Retained<SckStreamOutputDelegate>,
+    queue: DispatchQueueRef,
 }
 
 unsafe impl Send for SckStreamHandle {}
 
 impl Drop for SckStreamHandle {
     fn drop(&mut self) {
-        if !self.raw_stream.is_null() {
+        stop_sc_stream(&self.stream);
+        if !self.queue.is_null() {
             unsafe {
-                CFRelease(self.raw_stream);
+                dispatch_release(self.queue);
             }
+            self.queue = std::ptr::null_mut();
         }
     }
+}
+
+/// Zero-copy macOS screen capturer outputting IOSurface-backed `CVPixelBuffer` handles
+/// (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`, `showsCursor = false`, `queueDepth = 3`,
+/// physical Retina pixel dimensions) ready for direct `VTCompressionSessionEncodeFrame` input.
+///
+/// Uses macOS ScreenCaptureKit (`SCStream`) on macOS 12.3+ via `objc2` Objective-C runtime
+/// dispatch and guarantees zero CPU frame readback.
+pub struct MacOsSckCapturer {
+    config: CaptureConfig,
+    display_id: CGDirectDisplayID,
+    phys_width: u32,
+    phys_height: u32,
+    frame_rx: Receiver<CapturedFrame>,
+    frame_tx: SyncSender<CapturedFrame>,
+    started_at: Instant,
+    stream_guard: Option<SckStreamHandle>,
+    cursor_tracker: MacOsCursorTracker,
 }
 
 unsafe impl Send for MacOsSckCapturer {}
@@ -117,12 +241,25 @@ impl MacOsSckCapturer {
 
         let (phys_width, phys_height) = query_physical_display_pixels(display_id);
         // Bounded channel depth = 3 matching SCStreamConfiguration.queueDepth = 3
-        let (tx, rx) = mpsc::sync_channel::<CapturedFrame>(3);
-        let frame_tx = Arc::new(Mutex::new(tx));
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<CapturedFrame>(3);
+        let started_at = Instant::now();
+
+        let stream_guard = start_sc_stream(
+            display_id,
+            phys_width,
+            phys_height,
+            &config,
+            frame_tx.clone(),
+            started_at,
+        )?;
 
         info!(
-            "macOS ScreenCaptureKit capturer initialized: display={} {}x{} (NV12 Full Range, queueDepth=3, showsCursor=false)",
-            display_id, phys_width, phys_height
+            "macOS ScreenCaptureKit capturer started: display={} {}x{} @{}fps (NV12 Full Range, queueDepth=3, showsCursor={})",
+            display_id,
+            phys_width,
+            phys_height,
+            config.target_fps,
+            !config.capture_cursor_separately
         );
 
         Ok(Self {
@@ -130,10 +267,11 @@ impl MacOsSckCapturer {
             display_id,
             phys_width,
             phys_height,
-            frame_rx: rx,
-            _frame_tx: frame_tx,
-            _started_at: Instant::now(),
-            _stream_guard: None,
+            frame_rx,
+            frame_tx,
+            started_at,
+            stream_guard: Some(stream_guard),
+            cursor_tracker: MacOsCursorTracker::new(),
         })
     }
 
@@ -196,14 +334,8 @@ impl ScreenCapturer for MacOsSckCapturer {
         match self.frame_rx.recv_timeout(wait) {
             Ok(mut frame) => {
                 // Drain to the latest frame so capture queue latency never exceeds 1 frame.
+                // Dropping older CapturedFrame::GpuHandle values invokes CFRelease automatically.
                 while let Ok(newer) = self.frame_rx.try_recv() {
-                    if let CapturedFrame::GpuHandle { raw_ptr, .. } = frame {
-                        if raw_ptr != 0 {
-                            unsafe {
-                                CFRelease(raw_ptr as *const c_void);
-                            }
-                        }
-                    }
                     frame = newer;
                 }
                 tick.frame = Some(frame);
@@ -213,6 +345,13 @@ impl ScreenCapturer for MacOsSckCapturer {
                 warn!("macOS ScreenCaptureKit frame stream disconnected");
             }
         }
+
+        if self.config.capture_cursor_separately {
+            let (shape, pos) = self.cursor_tracker.poll();
+            tick.pointer_shape = shape;
+            tick.pointer_position = pos;
+        }
+
         Ok(tick)
     }
 
@@ -223,13 +362,236 @@ impl ScreenCapturer for MacOsSckCapturer {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(self.display_id);
         let (w, h) = query_physical_display_pixels(next_display);
+
+        // Stop previous SCStream before restarting with new target display / fps / dimensions.
+        self.stream_guard = None;
+        while self.frame_rx.try_recv().is_ok() {}
+
+        let new_guard = start_sc_stream(
+            next_display,
+            w,
+            h,
+            &config,
+            self.frame_tx.clone(),
+            self.started_at,
+        )?;
         self.display_id = next_display;
         self.phys_width = w;
         self.phys_height = h;
         self.config = config;
-        let _ = (K_CV_PIXEL_FORMAT_420F, kCFBooleanFalse, kCFBooleanTrue, CFDictionaryCreateMutable, CFDictionarySetValue, CFNumberCreate);
-        let _: (Option<CGDisplayStreamRef>, Option<DispatchQueueRef>, Option<CFStringRef>) = (None, None, None);
+        self.stream_guard = Some(new_guard);
+        info!(
+            "macOS ScreenCaptureKit capturer reconfigured: display={} {}x{} @{}fps",
+            self.display_id, self.phys_width, self.phys_height, self.config.target_fps
+        );
         Ok(())
+    }
+}
+
+fn start_sc_stream(
+    display_id: CGDirectDisplayID,
+    phys_width: u32,
+    phys_height: u32,
+    config: &CaptureConfig,
+    frame_tx: SyncSender<CapturedFrame>,
+    started_at: Instant,
+) -> Result<SckStreamHandle> {
+    autoreleasepool(|_| {
+        let content = query_shareable_content()?;
+        let display = find_sc_display(&content, display_id)?;
+
+        let filter_cls = AnyClass::get(c"SCContentFilter")
+            .ok_or_else(|| anyhow::anyhow!("SCContentFilter class unavailable"))?;
+        let cfg_cls = AnyClass::get(c"SCStreamConfiguration")
+            .ok_or_else(|| anyhow::anyhow!("SCStreamConfiguration class unavailable"))?;
+        let stream_cls = AnyClass::get(c"SCStream")
+            .ok_or_else(|| anyhow::anyhow!("SCStream class unavailable"))?;
+
+        unsafe {
+            let empty_windows = NSArray::<AnyObject>::new();
+            let filter_alloc: *mut AnyObject = msg_send![filter_cls, alloc];
+            let filter: Option<Retained<AnyObject>> = Retained::from_raw(msg_send![
+                filter_alloc,
+                initWithDisplay: &*display,
+                excludingWindows: &*empty_windows
+            ]);
+            let Some(filter) = filter else {
+                bail!("failed to initialize SCContentFilter for display {display_id}");
+            };
+
+            let cfg_alloc: *mut AnyObject = msg_send![cfg_cls, alloc];
+            let sc_cfg: Option<Retained<AnyObject>> =
+                Retained::from_raw(msg_send![cfg_alloc, init]);
+            let Some(sc_cfg) = sc_cfg else {
+                bail!("failed to initialize SCStreamConfiguration");
+            };
+
+            let fps = config.target_fps.clamp(15, 240) as i32;
+            let min_interval = CmTime {
+                value: 1,
+                timescale: fps,
+                flags: 1,
+                epoch: 0,
+            };
+            let _: () = msg_send![&*sc_cfg, setWidth: phys_width as usize];
+            let _: () = msg_send![&*sc_cfg, setHeight: phys_height as usize];
+            let _: () = msg_send![&*sc_cfg, setPixelFormat: K_CV_PIXEL_FORMAT_420F];
+            let _: () = msg_send![&*sc_cfg, setShowsCursor: Bool::new(!config.capture_cursor_separately)];
+            let _: () = msg_send![&*sc_cfg, setQueueDepth: 3isize];
+            let _: () = msg_send![&*sc_cfg, setMinimumFrameInterval: min_interval];
+            let _: () = msg_send![&*sc_cfg, setScalesToFit: Bool::NO];
+
+            let stream_alloc: *mut AnyObject = msg_send![stream_cls, alloc];
+            let stream: Option<Retained<AnyObject>> = Retained::from_raw(msg_send![
+                stream_alloc,
+                initWithFilter: &*filter,
+                configuration: &*sc_cfg,
+                delegate: std::ptr::null_mut::<AnyObject>()
+            ]);
+            let Some(stream) = stream else {
+                bail!("failed to initialize SCStream");
+            };
+
+            let delegate = SckStreamOutputDelegate::new(Arc::new(SckOutputCallbackState {
+                frame_tx,
+                started_at,
+            }));
+
+            let label = CStr::from_bytes_with_nul(b"io.fluxdesk.sck.video\0").unwrap();
+            let queue = dispatch_queue_create(label.as_ptr(), std::ptr::null());
+            if queue.is_null() {
+                bail!("dispatch_queue_create failed for ScreenCaptureKit video queue");
+            }
+
+            let mut ns_err: *mut NSError = std::ptr::null_mut();
+            let added: Bool = msg_send![
+                &*stream,
+                addStreamOutput: &*delegate,
+                type: SC_STREAM_OUTPUT_TYPE_SCREEN,
+                sampleHandlerQueue: queue,
+                error: &mut ns_err
+            ];
+            if !added.as_bool() {
+                let err_msg = describe_ns_error(ns_err);
+                dispatch_release(queue);
+                bail!("SCStream addStreamOutput failed: {err_msg}");
+            }
+
+            let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let completion = RcBlock::new(move |err: *mut NSError| {
+                let res = if err.is_null() {
+                    Ok(())
+                } else {
+                    Err(describe_ns_error(err))
+                };
+                let _ = start_tx.send(res);
+            });
+            let _: () = msg_send![&*stream, startCaptureWithCompletionHandler: &*completion];
+
+            match start_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    dispatch_release(queue);
+                    bail!("SCStream startCaptureWithCompletionHandler failed: {msg}");
+                }
+                Err(_) => {
+                    dispatch_release(queue);
+                    bail!("SCStream startCaptureWithCompletionHandler timed out");
+                }
+            }
+
+            Ok(SckStreamHandle {
+                stream,
+                _delegate: delegate,
+                queue,
+            })
+        }
+    })
+}
+
+fn stop_sc_stream(stream: &AnyObject) {
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    let completion = RcBlock::new(move |_err: *mut NSError| {
+        let _ = stop_tx.send(());
+    });
+    unsafe {
+        let _: () = msg_send![stream, stopCaptureWithCompletionHandler: &*completion];
+    }
+    let _ = stop_rx.recv_timeout(Duration::from_secs(2));
+}
+
+fn query_shareable_content() -> Result<Retained<AnyObject>> {
+    let cls = AnyClass::get(c"SCShareableContent")
+        .ok_or_else(|| anyhow::anyhow!("ScreenCaptureKit SCShareableContent unavailable (requires macOS 12.3+)"))?;
+
+    let (tx, rx) = mpsc::sync_channel::<Result<Retained<AnyObject>, String>>(1);
+    let completion = RcBlock::new(move |content: *mut AnyObject, err: *mut NSError| {
+        let res = if !err.is_null() {
+            Err(describe_ns_error(err))
+        } else if content.is_null() {
+            Err("SCShareableContent returned null".to_string())
+        } else {
+            match unsafe { Retained::retain(content) } {
+                Some(retained) => Ok(retained),
+                None => Err("failed to retain SCShareableContent".to_string()),
+            }
+        };
+        let _ = tx.send(res);
+    });
+
+    unsafe {
+        let _: () = msg_send![
+            cls,
+            getShareableContentExcludingDesktopWindows: Bool::NO,
+            onScreenWindowsOnly: Bool::YES,
+            completionHandler: &*completion
+        ];
+    }
+
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(content)) => Ok(content),
+        Ok(Err(msg)) => bail!("SCShareableContent query failed: {msg}"),
+        Err(_) => bail!("SCShareableContent query timed out"),
+    }
+}
+
+fn find_sc_display(content: &AnyObject, target_id: CGDirectDisplayID) -> Result<Retained<AnyObject>> {
+    unsafe {
+        let displays: *mut AnyObject = msg_send![content, displays];
+        if displays.is_null() {
+            bail!("SCShareableContent.displays returned null");
+        }
+        let count: usize = msg_send![displays, count];
+        if count == 0 {
+            bail!("SCShareableContent returned zero displays");
+        }
+        let mut fallback: Option<Retained<AnyObject>> = None;
+        for idx in 0..count {
+            let disp: *mut AnyObject = msg_send![displays, objectAtIndex: idx];
+            if disp.is_null() {
+                continue;
+            }
+            let id: u32 = msg_send![disp, displayID];
+            if id == target_id {
+                if let Some(retained) = Retained::retain(disp) {
+                    return Ok(retained);
+                }
+            }
+            if fallback.is_none() {
+                fallback = Retained::retain(disp);
+            }
+        }
+        fallback.ok_or_else(|| anyhow::anyhow!("target display {target_id} not found in SCShareableContent"))
+    }
+}
+
+fn describe_ns_error(err: *mut NSError) -> String {
+    if err.is_null() {
+        return "unknown ScreenCaptureKit error".to_string();
+    }
+    unsafe {
+        let desc: Retained<NSString> = msg_send![err, localizedDescription];
+        desc.to_string()
     }
 }
 
@@ -248,5 +610,25 @@ fn query_physical_display_pixels(display_id: CGDirectDisplayID) -> (u32, u32) {
             CGDisplayPixelsWide(display_id).max(1) as u32,
             CGDisplayPixelsHigh(display_id).max(1) as u32,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_display_pixels_nonzero_for_main_display() {
+        let main = unsafe { CGMainDisplayID() };
+        let (w, h) = query_physical_display_pixels(main);
+        assert!(w > 0 && h > 0);
+    }
+
+    #[test]
+    fn sck_classes_are_present_on_macos() {
+        assert!(AnyClass::get(c"SCShareableContent").is_some());
+        assert!(AnyClass::get(c"SCContentFilter").is_some());
+        assert!(AnyClass::get(c"SCStreamConfiguration").is_some());
+        assert!(AnyClass::get(c"SCStream").is_some());
     }
 }

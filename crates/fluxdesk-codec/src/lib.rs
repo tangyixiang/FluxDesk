@@ -102,6 +102,24 @@ pub enum DecodedVideoFrame {
     },
 }
 
+#[cfg(target_os = "macos")]
+impl Drop for DecodedVideoFrame {
+    fn drop(&mut self) {
+        if let Self::GpuTexture { raw_ptr, .. } = self {
+            let ptr = std::mem::replace(raw_ptr, 0);
+            if ptr != 0 {
+                #[link(name = "CoreFoundation", kind = "framework")]
+                unsafe extern "C" {
+                    fn CFRelease(cf: *const std::ffi::c_void);
+                }
+                unsafe {
+                    CFRelease(ptr as *const std::ffi::c_void);
+                }
+            }
+        }
+    }
+}
+
 /// Unified low-latency video encoder interface (NVENC/MFT/AMF/oneVPL/VideoToolbox).
 pub trait VideoEncoder: Send {
     fn backend_name(&self) -> &'static str;
@@ -142,6 +160,116 @@ pub fn create_default_encoder(config: EncoderConfig) -> Result<Box<dyn VideoEnco
     create_encoder_with_preference(config, true)
 }
 
+#[cfg(target_os = "windows")]
+struct FallbackVideoEncoder {
+    primary: Option<Box<dyn VideoEncoder>>,
+    fallback: Option<Box<dyn VideoEncoder>>,
+    fallback_config: EncoderConfig,
+    primary_succeeded: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl FallbackVideoEncoder {
+    fn new(primary: Box<dyn VideoEncoder>, fallback_config: EncoderConfig) -> Self {
+        Self {
+            primary: Some(primary),
+            fallback: None,
+            fallback_config,
+            primary_succeeded: false,
+        }
+    }
+
+    fn active_mut(&mut self) -> Option<&mut Box<dyn VideoEncoder>> {
+        self.fallback.as_mut().or(self.primary.as_mut())
+    }
+
+    fn active_ref(&self) -> Option<&Box<dyn VideoEncoder>> {
+        self.fallback.as_ref().or(self.primary.as_ref())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl VideoEncoder for FallbackVideoEncoder {
+    fn backend_name(&self) -> &'static str {
+        self.active_ref()
+            .map(|e| e.backend_name())
+            .unwrap_or("windows-mft-d3d11")
+    }
+
+    fn encode(&mut self, frame: &CapturedFrame, force_idr: bool) -> Result<Option<EncodedVideoFrame>> {
+        if let Some(fb) = self.fallback.as_mut() {
+            return fb.encode(frame, force_idr);
+        }
+        if let Some(pri) = self.primary.as_mut() {
+            match pri.encode(frame, force_idr) {
+                Ok(out) => {
+                    self.primary_succeeded = true;
+                    return Ok(out);
+                }
+                Err(err) if !self.primary_succeeded => {
+                    tracing::warn!(
+                        "{} failed during first-frame initialization ({err:#}); falling back to windows-mft-d3d11",
+                        pri.backend_name()
+                    );
+                    self.primary = None;
+                    let mut fb = Box::new(windows_mft::MftVideoEncoder::new(
+                        self.fallback_config.clone(),
+                    )?);
+                    let res = fb.encode(frame, true);
+                    self.fallback = Some(fb);
+                    return res;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        anyhow::bail!("no active video encoder available")
+    }
+
+    fn drain_pending_encoded(&mut self) -> Option<EncodedVideoFrame> {
+        self.active_mut().and_then(|e| e.drain_pending_encoded())
+    }
+
+    fn has_in_flight(&self) -> bool {
+        self.active_ref().is_some_and(|e| e.has_in_flight())
+    }
+
+    fn reconfigure(&mut self, bitrate_kbps: u32, fps: u32) -> Result<()> {
+        self.fallback_config.bitrate_kbps = bitrate_kbps;
+        self.fallback_config.fps = fps;
+        if let Some(enc) = self.active_mut() {
+            enc.reconfigure(bitrate_kbps, fps)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reconfigure_resolution(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<()> {
+        self.fallback_config.width = width;
+        self.fallback_config.height = height;
+        self.fallback_config.fps = fps;
+        self.fallback_config.bitrate_kbps = bitrate_kbps;
+        if let Some(enc) = self.active_mut() {
+            enc.reconfigure_resolution(width, height, fps, bitrate_kbps)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn invalidate_reference_frame(&mut self, invalid_pts_us: u64) -> Result<bool> {
+        if let Some(enc) = self.active_mut() {
+            enc.invalidate_reference_frame(invalid_pts_us)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
 /// Create the platform video encoder, optionally preferring direct vendor SDK backends
 /// (NVENC -> AMD AMF -> Intel oneVPL) before falling back to Windows Media Foundation.
 pub fn create_encoder_with_preference(
@@ -153,7 +281,12 @@ pub fn create_encoder_with_preference(
         if prefer_direct_hw {
             if windows_nvenc::probe_nvenc_dll_present() {
                 match windows_nvenc::NvencD3D11Encoder::new(config.clone()) {
-                    Ok(enc) => return Ok(Box::new(enc)),
+                    Ok(enc) => {
+                        return Ok(Box::new(FallbackVideoEncoder::new(
+                            Box::new(enc),
+                            config,
+                        )));
+                    }
                     Err(err) => {
                         tracing::info!(
                             "NVENC native backend unavailable for {:?} ({err:#}); trying next backend",
@@ -164,7 +297,12 @@ pub fn create_encoder_with_preference(
             }
             if windows_amf::probe_amf_dll_present() {
                 match windows_amf::AmfD3D11Encoder::new(config.clone()) {
-                    Ok(enc) => return Ok(Box::new(enc)),
+                    Ok(enc) => {
+                        return Ok(Box::new(FallbackVideoEncoder::new(
+                            Box::new(enc),
+                            config,
+                        )));
+                    }
                     Err(err) => {
                         tracing::info!(
                             "AMD AMF native backend unavailable for {:?} ({err:#}); trying next backend",
@@ -175,7 +313,12 @@ pub fn create_encoder_with_preference(
             }
             if windows_onevpl::probe_onevpl_dll_present() {
                 match windows_onevpl::OneVplD3D11Encoder::new(config.clone()) {
-                    Ok(enc) => return Ok(Box::new(enc)),
+                    Ok(enc) => {
+                        return Ok(Box::new(FallbackVideoEncoder::new(
+                            Box::new(enc),
+                            config,
+                        )));
+                    }
                     Err(err) => {
                         tracing::info!(
                             "Intel oneVPL native backend unavailable for {:?} ({err:#}); falling back to MFT D3D11",

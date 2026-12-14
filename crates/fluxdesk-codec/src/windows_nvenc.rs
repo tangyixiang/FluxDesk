@@ -6,7 +6,14 @@ use fluxdesk_capture::{CaptureRotation, CapturedFrame};
 use fluxdesk_proto::{ChromaSubsampling, VideoCodec};
 use tracing::{debug, info};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIResource,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{GUID, Interface, PCSTR, w};
 
@@ -25,6 +32,7 @@ const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x02;
 const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x04;
 const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 const NVENC_INFINITE_GOPLENGTH: u32 = 0xffff_ffff;
+const NVIDIA_PCI_VENDOR_ID: u32 = 0x10DE;
 
 // Standard MIT NVIDIA Video Codec SDK GUIDs (from nv-codec-headers).
 const NV_ENC_CODEC_H264_GUID: GUID = GUID::from_u128(0x6bc82762_4e63_4ca4_aa85_1e50f321f6bf);
@@ -43,6 +51,11 @@ fn nvenc_api_ver(major: u32, minor: u32) -> u32 {
 #[inline]
 fn nvenc_struct_ver(api_ver: u32, ver: u32) -> u32 {
     api_ver | (ver << 16) | (0x7 << 28)
+}
+
+#[inline]
+fn nvenc_struct_ver_ex(api_ver: u32, ver: u32) -> u32 {
+    nvenc_struct_ver(api_ver, ver) | (1u32 << 31)
 }
 
 #[repr(C)]
@@ -140,7 +153,7 @@ struct NvEncInitializeParams {
     buffer_format: u32,
     num_state_buffers: u32,
     output_stats_level: u32,
-    reserved1: [u32; 284],
+    reserved1: [u32; 287],
     reserved2: [*mut c_void; 64],
 }
 
@@ -353,11 +366,12 @@ impl NvencLibrary {
         }
         let drv_major = max_ver >> 4;
         let drv_minor = max_ver & 0xF;
-        // Target NVENC 12.x if driver supports it, else 11.1.
-        let api_ver = if drv_major >= 12 {
-            nvenc_api_ver(12, drv_minor.min(2))
+        // Target NVENC 11.1 (or 11.0 on 11.0 drivers) so all SDK 11.1 struct layouts/versions match
+        // identically across R470-R570+ drivers without 12.x/13.x ABI drift.
+        let api_ver = if drv_major > 11 || (drv_major == 11 && drv_minor >= 1) {
+            nvenc_api_ver(11, 1)
         } else if drv_major == 11 {
-            nvenc_api_ver(11, drv_minor.min(1))
+            nvenc_api_ver(11, 0)
         } else {
             unsafe {
                 let _ = FreeLibrary(module);
@@ -392,6 +406,9 @@ impl Drop for NvencLibrary {
 
 struct NvencSession {
     device_raw: usize,
+    enc_device: ID3D11Device,
+    uses_shared_surface: bool,
+    cached_shared_src: Option<(usize, ID3D11Texture2D)>,
     width: u32,
     height: u32,
     encoder: *mut c_void,
@@ -466,6 +483,11 @@ impl NvencD3D11Encoder {
         let encode_guid = codec_to_nvenc_guid(self.config.codec)?;
         let api_ver = self.lib.api_ver;
 
+        // If desktop capture runs on a non-NVIDIA adapter (e.g. virtual display IddCx or hybrid
+        // iGPU), create the NVENC session on the NVIDIA adapter and share textures across adapters.
+        let (enc_device, enc_context, uses_shared_surface) =
+            resolve_nvidia_encoder_device(device, context)?;
+
         let open_fn = self
             .lib
             .fns
@@ -474,7 +496,7 @@ impl NvencD3D11Encoder {
         let mut open_params: NvEncOpenEncodeSessionExParams = unsafe { std::mem::zeroed() };
         open_params.version = nvenc_struct_ver(api_ver, 1);
         open_params.device_type = NV_ENC_DEVICE_TYPE_DIRECTX;
-        open_params.device = device.as_raw();
+        open_params.device = enc_device.as_raw();
         open_params.api_version = api_ver;
 
         let mut encoder: *mut c_void = null_mut();
@@ -484,8 +506,8 @@ impl NvencD3D11Encoder {
         }
 
         let mut preset_cfg: NvEncPresetConfig = unsafe { std::mem::zeroed() };
-        preset_cfg.version = nvenc_struct_ver(api_ver, 4);
-        preset_cfg.preset_cfg.version = nvenc_struct_ver(api_ver, 7);
+        preset_cfg.version = nvenc_struct_ver_ex(api_ver, 4);
+        preset_cfg.preset_cfg.version = nvenc_struct_ver_ex(api_ver, 7);
 
         let preset_ok = if let Some(f_ex) = self.lib.fns.nv_enc_get_encode_preset_config_ex {
             unsafe {
@@ -512,6 +534,7 @@ impl NvencD3D11Encoder {
         }
 
         let mut encode_cfg = preset_cfg.preset_cfg;
+        encode_cfg.version = nvenc_struct_ver_ex(api_ver, 7);
         encode_cfg.gop_length = NVENC_INFINITE_GOPLENGTH;
         encode_cfg.frame_interval_p = 1; // Disable B-frames
         encode_cfg.rc_params.average_bit_rate = self.config.bitrate_kbps.saturating_mul(1000);
@@ -523,7 +546,7 @@ impl NvencD3D11Encoder {
         let (csc_fmt, nv_buf_fmt) = configure_codec_specifics(&mut encode_cfg, &self.config);
 
         let mut init_params: NvEncInitializeParams = unsafe { std::mem::zeroed() };
-        init_params.version = nvenc_struct_ver(api_ver, 5);
+        init_params.version = nvenc_struct_ver_ex(api_ver, 5);
         init_params.encode_guid = encode_guid;
         init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
         init_params.encode_width = aligned_w;
@@ -572,18 +595,27 @@ impl NvencD3D11Encoder {
         }
 
         let csc = D3D11ColorConverter::new_with_format(
-            device.clone(),
-            context.clone(),
+            enc_device.clone(),
+            enc_context,
             aligned_w,
             aligned_h,
             csc_fmt,
         )?;
         debug!(
-            "NVENC D3D11 session ready: {:?} {:?} {}x{}@{}fps {}kbps",
-            self.config.codec, csc_fmt, aligned_w, aligned_h, self.config.fps, self.config.bitrate_kbps
+            "NVENC D3D11 session ready: {:?} {:?} {}x{}@{}fps {}kbps shared_surface={}",
+            self.config.codec,
+            csc_fmt,
+            aligned_w,
+            aligned_h,
+            self.config.fps,
+            self.config.bitrate_kbps,
+            uses_shared_surface
         );
         self.session = Some(NvencSession {
             device_raw: dev_raw,
+            enc_device,
+            uses_shared_surface,
+            cached_shared_src: None,
             width: aligned_w,
             height: aligned_h,
             encoder,
@@ -626,8 +658,36 @@ impl VideoEncoder for NvencD3D11Encoder {
         let api_ver = self.lib.api_ver;
         let sess = self.session.as_mut().unwrap();
 
+        let src_tex = if sess.uses_shared_surface {
+            let raw_key = d3d.texture.as_raw() as usize;
+            let need_open = sess
+                .cached_shared_src
+                .as_ref()
+                .map(|(k, _)| *k != raw_key)
+                .unwrap_or(true);
+            if need_open {
+                let dxgi_res: IDXGIResource = d3d
+                    .texture
+                    .cast()
+                    .context("capture texture missing IDXGIResource for cross-adapter NVENC")?;
+                let shared_handle = unsafe { dxgi_res.GetSharedHandle() }
+                    .context("IDXGIResource::GetSharedHandle failed for cross-adapter NVENC")?;
+                let mut opened: Option<ID3D11Texture2D> = None;
+                unsafe {
+                    sess.enc_device
+                        .OpenSharedResource(shared_handle, &mut opened)
+                }
+                .context("OpenSharedResource on NVIDIA NVENC adapter failed")?;
+                let tex = opened.context("OpenSharedResource returned None")?;
+                sess.cached_shared_src = Some((raw_key, tex));
+            }
+            sess.cached_shared_src.as_ref().unwrap().1.clone()
+        } else {
+            d3d.texture.clone()
+        };
+
         let (nv12_tex, convert_us) = sess.csc.convert(
-            &d3d.texture,
+            &src_tex,
             d3d.format,
             d3d.rotation,
             target_w,
@@ -699,7 +759,7 @@ impl VideoEncoder for NvencD3D11Encoder {
         }
 
         let mut pic: NvEncPicParams = unsafe { std::mem::zeroed() };
-        pic.version = nvenc_struct_ver(api_ver, 4);
+        pic.version = nvenc_struct_ver_ex(api_ver, 4);
         pic.input_width = sess.width;
         pic.input_height = sess.height;
         pic.input_buffer = map_p.mapped_resource;
@@ -770,8 +830,8 @@ impl VideoEncoder for NvencD3D11Encoder {
         sess.encode_cfg.rc_params.vbv_initial_delay = sess.encode_cfg.rc_params.vbv_buffer_size;
 
         let mut rp: NvEncReconfigureParams = unsafe { std::mem::zeroed() };
-        rp.version = nvenc_struct_ver(api_ver, 1);
-        rp.reinit_encode_params.version = nvenc_struct_ver(api_ver, 5);
+        rp.version = nvenc_struct_ver_ex(api_ver, 1);
+        rp.reinit_encode_params.version = nvenc_struct_ver_ex(api_ver, 5);
         rp.reinit_encode_params.encode_guid = sess.encode_guid;
         rp.reinit_encode_params.preset_guid = NV_ENC_PRESET_P1_GUID;
         rp.reinit_encode_params.encode_width = sess.width;
@@ -903,6 +963,65 @@ fn configure_codec_specifics(
         }
         _ => (CscOutputFormat::Nv12, NV_ENC_BUFFER_FORMAT_NV12),
     }
+}
+
+fn resolve_nvidia_encoder_device(
+    capture_device: &ID3D11Device,
+    capture_context: &ID3D11DeviceContext,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
+    let dxgi_dev: IDXGIDevice = capture_device.cast()?;
+    let adapter: IDXGIAdapter1 = unsafe { dxgi_dev.GetAdapter() }?.cast()?;
+    let desc = unsafe { adapter.GetDesc1() }?;
+    if desc.VendorId == NVIDIA_PCI_VENDOR_ID {
+        return Ok((capture_device.clone(), capture_context.clone(), false));
+    }
+
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 for NVENC adapter failed")?;
+    let mut idx = 0u32;
+    while let Ok(nv_adapter) = unsafe { factory.EnumAdapters1(idx) } {
+        idx += 1;
+        let Ok(nv_desc) = (unsafe { nv_adapter.GetDesc1() }) else {
+            continue;
+        };
+        if nv_desc.VendorId != NVIDIA_PCI_VENDOR_ID {
+            continue;
+        }
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let levels = [D3D_FEATURE_LEVEL_11_0];
+        unsafe {
+            D3D11CreateDevice(
+                &nv_adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice on NVIDIA adapter for NVENC failed")?;
+        }
+        let dev = device.context("missing NVIDIA ID3D11Device")?;
+        let ctx = context.context("missing NVIDIA ID3D11DeviceContext")?;
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        info!(
+            "resolved dedicated NVIDIA adapter (capture VendorId=0x{:04x}) for NVENC",
+            desc.VendorId
+        );
+        return Ok((dev, ctx, true));
+    }
+
+    bail!(
+        "no NVIDIA DXGI adapter found for NVENC (capture VendorId=0x{:04x})",
+        desc.VendorId
+    );
 }
 
 fn codec_to_nvenc_guid(codec: VideoCodec) -> Result<GUID> {

@@ -819,7 +819,13 @@ mod metal_impl {
     use std::time::Instant;
 
     use anyhow::{Result, bail};
-    use fluxdesk_core::DecodedVideoFrame;
+    use block2::RcBlock;
+    use fluxdesk_core::{DecodedVideoFrame, VideoScaleMode};
+    use objc2::encode::{Encode, Encoding};
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::msg_send;
+    use objc2_foundation::{NSError, NSString};
     use tracing::info;
 
     use super::compute_video_rect;
@@ -827,11 +833,160 @@ mod metal_impl {
     type CVMetalTextureCacheRef = *mut c_void;
     type CVMetalTextureRef = *mut c_void;
     type CVPixelBufferRef = *mut c_void;
-    type MTLDeviceRef = *mut c_void;
 
-    // MTLPixelFormatR8Unorm = 10, MTLPixelFormatRG8Unorm = 30
+    // MTLPixelFormat constants
     const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
+    const MTL_PIXEL_FORMAT_R16_UNORM: usize = 20;
     const MTL_PIXEL_FORMAT_RG8_UNORM: usize = 30;
+    const MTL_PIXEL_FORMAT_RG16_UNORM: usize = 60;
+    const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
+    // MTLPrimitiveTypeTriangle = 3, MTLLoadActionClear = 2, MTLStoreActionStore = 1
+    const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
+    const MTL_LOAD_ACTION_CLEAR: usize = 2;
+    const MTL_STORE_ACTION_STORE: usize = 1;
+    // kCALayerWidthSizable (1 << 1) | kCALayerHeightSizable (1 << 4)
+    const CA_LAYER_FLEXIBLE_SIZE_MASK: u32 = (1 << 1) | (1 << 4);
+    // P010 pixel format FourCCs ('xf20' full range, 'x420' video range)
+    const K_CV_PIXEL_FORMAT_P010_FULL: u32 = 0x7866_3230;
+    const K_CV_PIXEL_FORMAT_P010_VIDEO: u32 = 0x7834_3230;
+
+    const MSL_VIDEO_SHADERS: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex VSOut video_vs(uint vid [[vertex_id]]) {
+    VSOut out;
+    float2 grid = float2((vid << 1) & 2, vid & 2);
+    out.position = float4(grid * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    out.uv = grid;
+    return out;
+}
+
+fragment float4 nv12_fs(
+    VSOut in [[stage_in]],
+    texture2d<float> y_tex [[texture(0)]],
+    texture2d<float> uv_tex [[texture(1)]]
+) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float y = y_tex.sample(s, in.uv).r;
+    float2 uv = uv_tex.sample(s, in.uv).rg - float2(0.5, 0.5);
+    // BT.709 Full Range (0..255) -> RGB
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
+
+static inline float3 pq_to_linear(float3 pq) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(pq, float3(0.0)), float3(1.0 / m2));
+    float3 num = max(p - c1, float3(0.0));
+    float3 den = max(c2 - c3 * p, float3(1e-6));
+    return pow(num / den, float3(1.0 / m1));
+}
+
+fragment float4 p010_fs(
+    VSOut in [[stage_in]],
+    texture2d<float> y_tex [[texture(0)]],
+    texture2d<float> uv_tex [[texture(1)]]
+) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float y = y_tex.sample(s, in.uv).r;
+    float2 uv = uv_tex.sample(s, in.uv).rg - float2(0.5, 0.5);
+    // BT.2020 YCbCr -> PQ RGB -> lightweight Reinhard tone-map to SDR sRGB
+    float r = y + 1.4746 * uv.y;
+    float g = y - 0.164553 * uv.x - 0.571353 * uv.y;
+    float b = y + 1.8814 * uv.x;
+    float3 lin = pq_to_linear(saturate(float3(r, g, b))) * 12.0;
+    float3 mapped = lin / (1.0 + lin);
+    float3 srgb = pow(saturate(mapped), float3(1.0 / 2.2));
+    return float4(srgb, 1.0);
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    unsafe impl Encode for CgPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+
+    unsafe impl Encode for CgSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    unsafe impl Encode for CgRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[CgPoint::ENCODING, CgSize::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlClearColor {
+        red: f64,
+        green: f64,
+        blue: f64,
+        alpha: f64,
+    }
+
+    unsafe impl Encode for MtlClearColor {
+        const ENCODING: Encoding = Encoding::Struct(
+            "?",
+            &[f64::ENCODING, f64::ENCODING, f64::ENCODING, f64::ENCODING],
+        );
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlViewport {
+        origin_x: f64,
+        origin_y: f64,
+        width: f64,
+        height: f64,
+        znear: f64,
+        zfar: f64,
+    }
+
+    unsafe impl Encode for MtlViewport {
+        const ENCODING: Encoding = Encoding::Struct(
+            "?",
+            &[
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+                f64::ENCODING,
+            ],
+        );
+    }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -840,15 +995,22 @@ mod metal_impl {
 
     #[link(name = "Metal", kind = "framework")]
     unsafe extern "C" {
-        fn MTLCreateSystemDefaultDevice() -> MTLDeviceRef;
+        fn MTLCreateSystemDefaultDevice() -> *mut AnyObject;
     }
+
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
 
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
+        fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
         fn CVMetalTextureCacheCreate(
             allocator: *const c_void,
             cache_attributes: *const c_void,
-            metal_device: MTLDeviceRef,
+            metal_device: *mut AnyObject,
             texture_attributes: *const c_void,
             cache_out: *mut CVMetalTextureCacheRef,
         ) -> i32;
@@ -863,18 +1025,104 @@ mod metal_impl {
             plane_index: usize,
             texture_out: *mut CVMetalTextureRef,
         ) -> i32;
+        fn CVMetalTextureGetTexture(image: CVMetalTextureRef) -> *mut AnyObject;
         fn CVMetalTextureCacheFlush(texture_cache: CVMetalTextureCacheRef, options: u64);
+    }
+
+    pub(crate) fn compile_metal_pipelines(
+        mtl_device: &AnyObject,
+    ) -> Result<(Retained<AnyObject>, Retained<AnyObject>)> {
+        autoreleasepool(|_| unsafe {
+            let source = NSString::from_str(MSL_VIDEO_SHADERS);
+            let mut err: *mut NSError = std::ptr::null_mut();
+            let library_raw: *mut AnyObject = msg_send![
+                mtl_device,
+                newLibraryWithSource: &*source,
+                options: std::ptr::null_mut::<AnyObject>(),
+                error: &mut err
+            ];
+            let Some(library) = Retained::from_raw(library_raw) else {
+                bail!("Metal shader compilation failed: {}", describe_ns_error(err));
+            };
+
+            let vs_name = NSString::from_str("video_vs");
+            let nv12_name = NSString::from_str("nv12_fs");
+            let p010_name = NSString::from_str("p010_fs");
+
+            let vs_fn: Retained<AnyObject> =
+                Retained::from_raw(msg_send![&*library, newFunctionWithName: &*vs_name])
+                    .ok_or_else(|| anyhow::anyhow!("Metal function video_vs not found"))?;
+            let nv12_fn: Retained<AnyObject> =
+                Retained::from_raw(msg_send![&*library, newFunctionWithName: &*nv12_name])
+                    .ok_or_else(|| anyhow::anyhow!("Metal function nv12_fs not found"))?;
+            let p010_fn: Retained<AnyObject> =
+                Retained::from_raw(msg_send![&*library, newFunctionWithName: &*p010_name])
+                    .ok_or_else(|| anyhow::anyhow!("Metal function p010_fs not found"))?;
+
+            let nv12_pso = build_pipeline_state(mtl_device, &vs_fn, &nv12_fn)?;
+            let p010_pso = build_pipeline_state(mtl_device, &vs_fn, &p010_fn)?;
+            Ok((nv12_pso, p010_pso))
+        })
+    }
+
+    unsafe fn build_pipeline_state(
+        mtl_device: &AnyObject,
+        vs_fn: &AnyObject,
+        fs_fn: &AnyObject,
+    ) -> Result<Retained<AnyObject>> {
+        let desc_cls = AnyClass::get(c"MTLRenderPipelineDescriptor")
+            .ok_or_else(|| anyhow::anyhow!("MTLRenderPipelineDescriptor class unavailable"))?;
+        unsafe {
+            let alloc: *mut AnyObject = msg_send![desc_cls, alloc];
+            let desc: Retained<AnyObject> = Retained::from_raw(msg_send![alloc, init])
+                .ok_or_else(|| anyhow::anyhow!("MTLRenderPipelineDescriptor init failed"))?;
+            let _: () = msg_send![&*desc, setVertexFunction: vs_fn];
+            let _: () = msg_send![&*desc, setFragmentFunction: fs_fn];
+            let attachments: *mut AnyObject = msg_send![&*desc, colorAttachments];
+            let att0: *mut AnyObject = msg_send![attachments, objectAtIndexedSubscript: 0usize];
+            let _: () = msg_send![att0, setPixelFormat: MTL_PIXEL_FORMAT_BGRA8_UNORM];
+
+            let mut err: *mut NSError = std::ptr::null_mut();
+            let pso_raw: *mut AnyObject = msg_send![
+                mtl_device,
+                newRenderPipelineStateWithDescriptor: &*desc,
+                error: &mut err
+            ];
+            Retained::from_raw(pso_raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "newRenderPipelineStateWithDescriptor failed: {}",
+                    describe_ns_error(err)
+                )
+            })
+        }
+    }
+
+    fn describe_ns_error(err: *mut NSError) -> String {
+        if err.is_null() {
+            return "unknown Metal error".to_string();
+        }
+        unsafe {
+            let desc: Retained<NSString> = msg_send![err, localizedDescription];
+            desc.to_string()
+        }
     }
 
     /// macOS bottom-layer `CAMetalLayer` dual-layer native video compositor mounted below GPUI's
     /// transparent Metal `CALayer` inside the shared `NSView`. Decoded `CVPixelBuffer` frames are
-    /// mapped zero-copy via `CVMetalTextureCacheCreateTextureFromImage` with zero GPUI redraws.
+    /// mapped zero-copy via `CVMetalTextureCacheCreateTextureFromImage` and rendered directly to
+    /// the dedicated `CAMetalLayer` with zero GPUI redraws.
     pub struct MetalDualLayerRenderer {
         _ns_view: usize,
-        mtl_device: MTLDeviceRef,
+        mtl_device: Retained<AnyObject>,
+        cmd_queue: Retained<AnyObject>,
+        metal_layer: Retained<AnyObject>,
+        nv12_pipeline: Retained<AnyObject>,
+        p010_pipeline: Retained<AnyObject>,
         tex_cache: CVMetalTextureCacheRef,
+        backing_scale: f64,
         client_size: (u32, u32),
         video_size: (u32, u32),
+        scale_mode: VideoScaleMode,
         render_us_ema: AtomicU32,
     }
 
@@ -885,39 +1133,125 @@ mod metal_impl {
             if ns_view_isize == 0 {
                 bail!("invalid NSView pointer for CAMetalLayer dual-layer compositor");
             }
-            let mtl_device = unsafe { MTLCreateSystemDefaultDevice() };
-            if mtl_device.is_null() {
-                bail!("MTLCreateSystemDefaultDevice returned null");
-            }
-            let mut tex_cache: CVMetalTextureCacheRef = std::ptr::null_mut();
-            let status = unsafe {
-                CVMetalTextureCacheCreate(
+            autoreleasepool(|_| unsafe {
+                let mtl_device = Retained::from_raw(MTLCreateSystemDefaultDevice())
+                    .ok_or_else(|| anyhow::anyhow!("MTLCreateSystemDefaultDevice returned null"))?;
+
+                let cmd_queue = Retained::from_raw(msg_send![&*mtl_device, newCommandQueue])
+                    .ok_or_else(|| anyhow::anyhow!("Metal newCommandQueue returned null"))?;
+
+                let (nv12_pipeline, p010_pipeline) = compile_metal_pipelines(&mtl_device)?;
+
+                let mut tex_cache: CVMetalTextureCacheRef = std::ptr::null_mut();
+                let status = CVMetalTextureCacheCreate(
                     std::ptr::null(),
                     std::ptr::null(),
-                    mtl_device,
+                    Retained::as_ptr(&mtl_device) as *mut AnyObject,
                     std::ptr::null(),
                     &mut tex_cache,
-                )
-            };
-            if status != 0 || tex_cache.is_null() {
-                bail!("CVMetalTextureCacheCreate failed with status {status}");
-            }
-            info!(
-                "macOS CAMetalLayer dual-layer compositor attached ({}x{})",
-                client_w, client_h
-            );
-            Ok(Self {
-                _ns_view: ns_view_isize as usize,
-                mtl_device,
-                tex_cache,
-                client_size: (client_w.max(1), client_h.max(1)),
-                video_size: (0, 0),
-                render_us_ema: AtomicU32::new(0),
+                );
+                if status != 0 || tex_cache.is_null() {
+                    bail!("CVMetalTextureCacheCreate failed with status {status}");
+                }
+
+                let view = ns_view_isize as *mut AnyObject;
+                let _: () = msg_send![view, setWantsLayer: Bool::YES];
+                let host_layer: *mut AnyObject = msg_send![view, layer];
+                let view_bounds: CgRect = msg_send![view, bounds];
+
+                let win: *mut AnyObject = msg_send![view, window];
+                let backing_scale: f64 = if !win.is_null() {
+                    let s: f64 = msg_send![win, backingScaleFactor];
+                    if s > 0.0 { s } else { 1.0 }
+                } else {
+                    1.0
+                };
+
+                let layer_cls = AnyClass::get(c"CAMetalLayer")
+                    .ok_or_else(|| anyhow::anyhow!("CAMetalLayer class unavailable"))?;
+                let layer_alloc: *mut AnyObject = msg_send![layer_cls, alloc];
+                let metal_layer = Retained::from_raw(msg_send![layer_alloc, init])
+                    .ok_or_else(|| anyhow::anyhow!("CAMetalLayer init failed"))?;
+
+                let w = client_w.max(1);
+                let h = client_h.max(1);
+
+                begin_no_anim_transaction();
+                let _: () = msg_send![&*metal_layer, setDevice: &*mtl_device];
+                let _: () = msg_send![&*metal_layer, setPixelFormat: MTL_PIXEL_FORMAT_BGRA8_UNORM];
+                let _: () = msg_send![&*metal_layer, setFramebufferOnly: Bool::YES];
+                let _: () = msg_send![&*metal_layer, setDisplaySyncEnabled: Bool::NO];
+                let _: () = msg_send![&*metal_layer, setMaximumDrawableCount: 2usize];
+                let _: () = msg_send![&*metal_layer, setOpaque: Bool::YES];
+                let _: () = msg_send![&*metal_layer, setContentsScale: backing_scale];
+                let _: () = msg_send![&*metal_layer, setFrame: view_bounds];
+                let _: () = msg_send![
+                    &*metal_layer,
+                    setDrawableSize: CgSize {
+                        width: f64::from(w),
+                        height: f64::from(h),
+                    }
+                ];
+                let _: () = msg_send![&*metal_layer, setAutoresizingMask: CA_LAYER_FLEXIBLE_SIZE_MASK];
+
+                if !host_layer.is_null() {
+                    // Insert at index 0 below GPUI's transparent Metal sublayer.
+                    let _: () = msg_send![host_layer, insertSublayer: &*metal_layer, atIndex: 0u32];
+                }
+                commit_transaction();
+
+                info!(
+                    "macOS CAMetalLayer dual-layer compositor attached ({}x{}, scale={:.1}x)",
+                    w, h, backing_scale
+                );
+                Ok(Self {
+                    _ns_view: ns_view_isize as usize,
+                    mtl_device,
+                    cmd_queue,
+                    metal_layer,
+                    nv12_pipeline,
+                    p010_pipeline,
+                    tex_cache,
+                    backing_scale,
+                    client_size: (w, h),
+                    video_size: (0, 0),
+                    scale_mode: VideoScaleMode::Contain,
+                    render_us_ema: AtomicU32::new(0),
+                })
             })
         }
 
         pub fn resize(&mut self, width: u32, height: u32) {
-            self.client_size = (width.max(1), height.max(1));
+            let w = width.max(1);
+            let h = height.max(1);
+            if self.client_size == (w, h) {
+                return;
+            }
+            self.client_size = (w, h);
+            autoreleasepool(|_| unsafe {
+                let scale = self.backing_scale.max(1.0);
+                let frame = CgRect {
+                    origin: CgPoint { x: 0.0, y: 0.0 },
+                    size: CgSize {
+                        width: f64::from(w) / scale,
+                        height: f64::from(h) / scale,
+                    },
+                };
+                begin_no_anim_transaction();
+                let _: () = msg_send![&*self.metal_layer, setFrame: frame];
+                let _: () = msg_send![
+                    &*self.metal_layer,
+                    setDrawableSize: CgSize {
+                        width: f64::from(w),
+                        height: f64::from(h),
+                    }
+                ];
+                commit_transaction();
+            });
+        }
+
+        pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+            self.scale_mode = mode;
         }
 
         pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
@@ -929,43 +1263,12 @@ mod metal_impl {
                 ..
             } = frame
             {
-                self.video_size = (*width, *height);
+                let w = (*width).max(1);
+                let h = (*height).max(1);
+                self.video_size = (w, h);
                 let pb = *raw_ptr as CVPixelBufferRef;
                 if !pb.is_null() {
-                    let mut y_tex: CVMetalTextureRef = std::ptr::null_mut();
-                    let mut uv_tex: CVMetalTextureRef = std::ptr::null_mut();
-                    unsafe {
-                        let _ = CVMetalTextureCacheCreateTextureFromImage(
-                            std::ptr::null(),
-                            self.tex_cache,
-                            pb,
-                            std::ptr::null(),
-                            MTL_PIXEL_FORMAT_R8_UNORM,
-                            *width as usize,
-                            *height as usize,
-                            0,
-                            &mut y_tex,
-                        );
-                        let _ = CVMetalTextureCacheCreateTextureFromImage(
-                            std::ptr::null(),
-                            self.tex_cache,
-                            pb,
-                            std::ptr::null(),
-                            MTL_PIXEL_FORMAT_RG8_UNORM,
-                            (*width as usize / 2).max(1),
-                            (*height as usize / 2).max(1),
-                            1,
-                            &mut uv_tex,
-                        );
-                        if !y_tex.is_null() {
-                            CFRelease(y_tex);
-                        }
-                        if !uv_tex.is_null() {
-                            CFRelease(uv_tex);
-                        }
-                        CVMetalTextureCacheFlush(self.tex_cache, 0);
-                        CFRelease(pb);
-                    }
+                    self.render_cv_pixel_buffer(pb, w, h);
                 }
             }
             let elapsed = t0.elapsed().as_micros() as u32;
@@ -978,12 +1281,159 @@ mod metal_impl {
             self.render_us_ema.store(next, Ordering::Relaxed);
         }
 
+        fn render_cv_pixel_buffer(&mut self, pb: CVPixelBufferRef, width: u32, height: u32) {
+            autoreleasepool(|_| unsafe {
+                let fmt = CVPixelBufferGetPixelFormatType(pb);
+                let is_p010 =
+                    fmt == K_CV_PIXEL_FORMAT_P010_FULL || fmt == K_CV_PIXEL_FORMAT_P010_VIDEO;
+                let (y_fmt, uv_fmt, pipeline) = if is_p010 {
+                    (
+                        MTL_PIXEL_FORMAT_R16_UNORM,
+                        MTL_PIXEL_FORMAT_RG16_UNORM,
+                        &*self.p010_pipeline,
+                    )
+                } else {
+                    (
+                        MTL_PIXEL_FORMAT_R8_UNORM,
+                        MTL_PIXEL_FORMAT_RG8_UNORM,
+                        &*self.nv12_pipeline,
+                    )
+                };
+
+                let mut y_cv: CVMetalTextureRef = std::ptr::null_mut();
+                let mut uv_cv: CVMetalTextureRef = std::ptr::null_mut();
+                let rc_y = CVMetalTextureCacheCreateTextureFromImage(
+                    std::ptr::null(),
+                    self.tex_cache,
+                    pb,
+                    std::ptr::null(),
+                    y_fmt,
+                    width as usize,
+                    height as usize,
+                    0,
+                    &mut y_cv,
+                );
+                let rc_uv = CVMetalTextureCacheCreateTextureFromImage(
+                    std::ptr::null(),
+                    self.tex_cache,
+                    pb,
+                    std::ptr::null(),
+                    uv_fmt,
+                    (width as usize / 2).max(1),
+                    (height as usize / 2).max(1),
+                    1,
+                    &mut uv_cv,
+                );
+                if rc_y != 0 || rc_uv != 0 || y_cv.is_null() || uv_cv.is_null() {
+                    if !y_cv.is_null() {
+                        CFRelease(y_cv);
+                    }
+                    if !uv_cv.is_null() {
+                        CFRelease(uv_cv);
+                    }
+                    return;
+                }
+
+                let y_mtl = CVMetalTextureGetTexture(y_cv);
+                let uv_mtl = CVMetalTextureGetTexture(uv_cv);
+                let drawable: *mut AnyObject = msg_send![&*self.metal_layer, nextDrawable];
+                if y_mtl.is_null() || uv_mtl.is_null() || drawable.is_null() {
+                    CFRelease(y_cv);
+                    CFRelease(uv_cv);
+                    return;
+                }
+
+                let drawable_tex: *mut AnyObject = msg_send![drawable, texture];
+                let pass_cls = match AnyClass::get(c"MTLRenderPassDescriptor") {
+                    Some(c) => c,
+                    None => {
+                        CFRelease(y_cv);
+                        CFRelease(uv_cv);
+                        return;
+                    }
+                };
+                let pass_desc: *mut AnyObject = msg_send![pass_cls, renderPassDescriptor];
+                let color_atts: *mut AnyObject = msg_send![pass_desc, colorAttachments];
+                let att0: *mut AnyObject = msg_send![color_atts, objectAtIndexedSubscript: 0usize];
+                let _: () = msg_send![att0, setTexture: drawable_tex];
+                let _: () = msg_send![att0, setLoadAction: MTL_LOAD_ACTION_CLEAR];
+                let _: () = msg_send![att0, setStoreAction: MTL_STORE_ACTION_STORE];
+                let _: () = msg_send![
+                    att0,
+                    setClearColor: MtlClearColor {
+                        red: 0.0667,
+                        green: 0.0745,
+                        blue: 0.0902,
+                        alpha: 1.0,
+                    }
+                ];
+
+                let cmd_buf: *mut AnyObject = msg_send![&*self.cmd_queue, commandBuffer];
+                if cmd_buf.is_null() {
+                    CFRelease(y_cv);
+                    CFRelease(uv_cv);
+                    return;
+                }
+
+                let encoder: *mut AnyObject =
+                    msg_send![cmd_buf, renderCommandEncoderWithDescriptor: pass_desc];
+                if encoder.is_null() {
+                    CFRelease(y_cv);
+                    CFRelease(uv_cv);
+                    return;
+                }
+
+                let (vx, vy, vw, vh) = compute_video_rect(
+                    self.client_size.0,
+                    self.client_size.1,
+                    width,
+                    height,
+                    self.scale_mode,
+                );
+                let _: () = msg_send![
+                    encoder,
+                    setViewport: MtlViewport {
+                        origin_x: f64::from(vx),
+                        origin_y: f64::from(vy),
+                        width: f64::from(vw),
+                        height: f64::from(vh),
+                        znear: 0.0,
+                        zfar: 1.0,
+                    }
+                ];
+                let _: () = msg_send![encoder, setRenderPipelineState: pipeline];
+                let _: () = msg_send![encoder, setFragmentTexture: y_mtl, atIndex: 0usize];
+                let _: () = msg_send![encoder, setFragmentTexture: uv_mtl, atIndex: 1usize];
+                let _: () = msg_send![
+                    encoder,
+                    drawPrimitives: MTL_PRIMITIVE_TYPE_TRIANGLE,
+                    vertexStart: 0usize,
+                    vertexCount: 3usize
+                ];
+                let _: () = msg_send![encoder, endEncoding];
+                let _: () = msg_send![cmd_buf, presentDrawable: drawable];
+
+                // Extend CVMetalTexture (and underlying CVPixelBuffer) lifetime until GPU completion
+                // to avoid tearing or black frames under low-quota VideoToolbox buffer pools.
+                let y_raw = y_cv as usize;
+                let uv_raw = uv_cv as usize;
+                let completion = RcBlock::new(move |_cb: *mut AnyObject| {
+                    CFRelease(y_raw as *const c_void);
+                    CFRelease(uv_raw as *const c_void);
+                });
+                let _: () = msg_send![cmd_buf, addCompletedHandler: &*completion];
+                let _: () = msg_send![cmd_buf, commit];
+                CVMetalTextureCacheFlush(self.tex_cache, 0);
+            });
+        }
+
         pub fn video_rect(&self) -> (f32, f32, f32, f32) {
-            compute_contain_rect(
+            compute_video_rect(
                 self.client_size.0,
                 self.client_size.1,
                 self.video_size.0,
                 self.video_size.1,
+                self.scale_mode,
             )
         }
 
@@ -994,16 +1444,35 @@ mod metal_impl {
 
     impl Drop for MetalDualLayerRenderer {
         fn drop(&mut self) {
-            unsafe {
+            autoreleasepool(|_| unsafe {
+                begin_no_anim_transaction();
+                let _: () = msg_send![&*self.metal_layer, removeFromSuperlayer];
+                commit_transaction();
                 if !self.tex_cache.is_null() {
                     CVMetalTextureCacheFlush(self.tex_cache, 0);
                     CFRelease(self.tex_cache);
+                    self.tex_cache = std::ptr::null_mut();
                 }
-                if !self.mtl_device.is_null() {
-                    CFRelease(self.mtl_device);
-                }
-            }
+                let _ = &self.mtl_device;
+            });
         }
+    }
+
+    unsafe fn begin_no_anim_transaction() {
+        if let Some(cls) = AnyClass::get(c"CATransaction") {
+            let _: () = msg_send![cls, begin];
+            let _: () = msg_send![cls, setDisableActions: Bool::YES];
+        }
+    }
+
+    unsafe fn commit_transaction() {
+        if let Some(cls) = AnyClass::get(c"CATransaction") {
+            let _: () = msg_send![cls, commit];
+        }
+    }
+
+    pub(crate) fn create_system_metal_device() -> Option<Retained<AnyObject>> {
+        unsafe { Retained::from_raw(MTLCreateSystemDefaultDevice()) }
     }
 }
 
@@ -1069,9 +1538,9 @@ impl NativeVideoRenderer {
     }
 
     pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.inner.set_scale_mode(mode);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = mode;
     }
 
@@ -1124,5 +1593,12 @@ mod tests {
             assert!(vs.GetBufferSize() > 0);
             assert!(ps.GetBufferSize() > 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_nv12_and_p010_shaders_compile() {
+        let dev = metal_impl::create_system_metal_device().expect("Metal device");
+        let (_nv12, _p010) = metal_impl::compile_metal_pipelines(&dev).expect("compile MSL");
     }
 }

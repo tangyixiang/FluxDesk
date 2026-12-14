@@ -16,8 +16,14 @@ Copy-Item (Join-Path $RootDir "target\release\fluxdesk-gpui.exe") $DistDir
 Copy-Item (Join-Path $RootDir "target\release\fluxdesk-cli.exe") $DistDir
 
 if ($env:EASYTIER_DIR -and (Test-Path $env:EASYTIER_DIR)) {
-    Copy-Item (Join-Path $env:EASYTIER_DIR "easytier-core.exe") (Join-Path $DistDir "runtime\easytier")
-    Copy-Item (Join-Path $env:EASYTIER_DIR "easytier-cli.exe") (Join-Path $DistDir "runtime\easytier")
+    $EasyTierOut = Join-Path $DistDir "runtime\easytier"
+    Copy-Item (Join-Path $env:EASYTIER_DIR "easytier-core.exe") $EasyTierOut
+    Copy-Item (Join-Path $env:EASYTIER_DIR "easytier-cli.exe") $EasyTierOut
+    Copy-Item (Join-Path $env:EASYTIER_DIR "Packet.dll") $EasyTierOut
+    $WintunPath = Join-Path $env:EASYTIER_DIR "wintun.dll"
+    if (Test-Path $WintunPath) {
+        Copy-Item $WintunPath $EasyTierOut
+    }
 }
 
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
