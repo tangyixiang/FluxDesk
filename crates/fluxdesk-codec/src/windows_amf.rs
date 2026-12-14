@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -244,6 +245,8 @@ pub struct AmfD3D11Encoder {
     // Drop `session` (AMF encoder/context COM objects) before `lib` calls `FreeLibrary`.
     session: Option<AmfSession>,
     lib: AmfLibrary,
+    pending_pts: VecDeque<u64>,
+    pending_encoded: VecDeque<EncodedVideoFrame>,
 }
 
 unsafe impl Send for AmfD3D11Encoder {}
@@ -303,6 +306,8 @@ impl AmfD3D11Encoder {
             config,
             lib,
             session: None,
+            pending_pts: VecDeque::new(),
+            pending_encoded: VecDeque::new(),
         })
     }
 
@@ -331,6 +336,8 @@ impl AmfD3D11Encoder {
             }
         }
         self.session = None;
+        self.pending_pts.clear();
+        self.pending_encoded.clear();
 
         let comp_name = Self::component_name(self.config.codec)?;
         let comp_w: Vec<u16> = comp_name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -415,10 +422,13 @@ impl AmfD3D11Encoder {
                 &format!("{prefix}RateControlSkipFrameEnable"),
                 false,
             );
+            let _ = amf_set_property_bool(encoder, "LowLatencyInternal", true);
             let _ = amf_set_property_i64(encoder, &format!("{prefix}GOPSize"), 0);
 
             match self.config.codec {
                 VideoCodec::Hevc => {
+                    let _ = amf_set_property_i64(encoder, "HevcMaxNumRefFrames", 1);
+                    let _ = amf_set_property_i64(encoder, "HevcOutputMode", 0);
                     let _ = amf_set_property_i64(
                         encoder,
                         "HevcQualityPreset",
@@ -434,6 +444,8 @@ impl AmfD3D11Encoder {
                     let _ = amf_set_property_i64(encoder, "HevcNominalRange", 1);
                 }
                 VideoCodec::H264 => {
+                    let _ = amf_set_property_i64(encoder, "MaxNumRefFrames", 1);
+                    let _ = amf_set_property_i64(encoder, "OutputMode", 0);
                     let _ = amf_set_property_i64(
                         encoder,
                         "QualityPreset",
@@ -567,88 +579,82 @@ impl VideoEncoder for AmfD3D11Encoder {
             }
         }
 
+        let encoder_ptr = self.session.as_ref().unwrap().encoder;
+        let codec = self.config.codec;
+        drain_amf_outputs(
+            encoder_ptr,
+            codec,
+            &mut self.pending_pts,
+            &mut self.pending_encoded,
+            d3d.pts_us,
+            0,
+            false,
+            0,
+        )?;
+
         let mut rc_sub = unsafe {
             let submit: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
-                std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_SUBMIT_INPUT));
-            submit(sess.encoder, surface)
+                std::mem::transmute(*vtbl_ptr(encoder_ptr).add(VTBL_COMPONENT_SUBMIT_INPUT));
+            submit(encoder_ptr, surface)
         };
         if rc_sub == AMF_INPUT_FULL {
-            // Drain one pending output buffer first before retrying submission.
-            let mut drain_buf: *mut c_void = null_mut();
-            let rc_drain = unsafe {
-                let query: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                    std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_QUERY_OUTPUT));
-                query(sess.encoder, &mut drain_buf)
-            };
-            if rc_drain == AMF_OK && !drain_buf.is_null() {
-                unsafe { amf_release(drain_buf) };
-            }
+            // Drain pending completed outputs without dropping frames before retrying submission.
+            drain_amf_outputs(
+                encoder_ptr,
+                codec,
+                &mut self.pending_pts,
+                &mut self.pending_encoded,
+                d3d.pts_us,
+                0,
+                false,
+                4,
+            )?;
             rc_sub = unsafe {
                 let submit: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
-                    std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_SUBMIT_INPUT));
-                submit(sess.encoder, surface)
+                    std::mem::transmute(*vtbl_ptr(encoder_ptr).add(VTBL_COMPONENT_SUBMIT_INPUT));
+                submit(encoder_ptr, surface)
             };
         }
         unsafe { amf_release(surface) };
         if rc_sub != AMF_OK && rc_sub != AMF_REPEAT {
             bail!("AMFComponent::SubmitInput failed: rc={rc_sub}");
         }
+        self.pending_pts.push_back(d3d.pts_us);
 
-        let mut out_data: *mut c_void = null_mut();
         let poll_attempts = if force_idr { 30 } else { 4 };
-        for attempt in 0..poll_attempts {
-            let rc_out = unsafe {
-                let query: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
-                    std::mem::transmute(*vtbl_ptr(sess.encoder).add(VTBL_COMPONENT_QUERY_OUTPUT));
-                query(sess.encoder, &mut out_data)
-            };
-            if rc_out == AMF_OK && !out_data.is_null() {
-                break;
-            }
-            if rc_out != AMF_REPEAT || attempt + 1 >= poll_attempts {
-                if rc_out != AMF_REPEAT && rc_out != AMF_EOF {
-                    bail!("AMFComponent::QueryOutput failed: rc={rc_out}");
-                }
-                return Ok(None);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        if out_data.is_null() {
-            return Ok(None);
-        }
-
-        let bytes = unsafe {
-            let get_native: extern "C" fn(*mut c_void) -> *const u8 =
-                std::mem::transmute(*vtbl_ptr(out_data).add(VTBL_BUFFER_GET_NATIVE));
-            let get_size: extern "C" fn(*mut c_void) -> usize =
-                std::mem::transmute(*vtbl_ptr(out_data).add(VTBL_BUFFER_GET_SIZE));
-            let ptr = get_native(out_data);
-            let len = get_size(out_data);
-            let v = if !ptr.is_null() && len > 0 {
-                std::slice::from_raw_parts(ptr, len).to_vec()
-            } else {
-                Vec::new()
-            };
-            amf_release(out_data);
-            v
-        };
-
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let is_keyframe = match self.config.codec {
-            VideoCodec::H264 | VideoCodec::Hevc => {
-                crate::annex_b_contains_idr(self.config.codec, &bytes)
-            }
-            _ => force_idr,
-        };
-        Ok(Some(EncodedVideoFrame {
-            codec: self.config.codec,
-            pts_us: d3d.pts_us,
-            is_keyframe,
+        drain_amf_outputs(
+            encoder_ptr,
+            codec,
+            &mut self.pending_pts,
+            &mut self.pending_encoded,
+            d3d.pts_us,
             convert_us,
-            data: bytes,
-        }))
+            force_idr,
+            poll_attempts,
+        )?;
+        Ok(self.pending_encoded.pop_front())
+    }
+
+    fn drain_pending_encoded(&mut self) -> Option<EncodedVideoFrame> {
+        if self.pending_encoded.is_empty() {
+            if let Some(sess) = self.session.as_ref() {
+                let _ = drain_amf_outputs(
+                    sess.encoder,
+                    self.config.codec,
+                    &mut self.pending_pts,
+                    &mut self.pending_encoded,
+                    0,
+                    0,
+                    false,
+                    0,
+                );
+            }
+        }
+        self.pending_encoded.pop_front()
+    }
+
+    fn has_in_flight(&self) -> bool {
+        !self.pending_pts.is_empty() || !self.pending_encoded.is_empty()
     }
 
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u32) -> Result<()> {
@@ -683,8 +689,79 @@ impl VideoEncoder for AmfD3D11Encoder {
         self.config.fps = fps.max(1);
         self.config.bitrate_kbps = bitrate_kbps;
         self.session = None;
+        self.pending_pts.clear();
+        self.pending_encoded.clear();
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_amf_outputs(
+    encoder: *mut c_void,
+    codec: VideoCodec,
+    pending_pts: &mut VecDeque<u64>,
+    pending_encoded: &mut VecDeque<EncodedVideoFrame>,
+    fallback_pts_us: u64,
+    convert_us: u32,
+    force_idr: bool,
+    wait_attempts: u32,
+) -> Result<()> {
+    let mut waits = 0u32;
+    loop {
+        let mut out_data: *mut c_void = null_mut();
+        let rc_out = unsafe {
+            let query: extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*vtbl_ptr(encoder).add(VTBL_COMPONENT_QUERY_OUTPUT));
+            query(encoder, &mut out_data)
+        };
+        if rc_out == AMF_OK && !out_data.is_null() {
+            let bytes = unsafe {
+                let get_native: extern "C" fn(*mut c_void) -> *const u8 =
+                    std::mem::transmute(*vtbl_ptr(out_data).add(VTBL_BUFFER_GET_NATIVE));
+                let get_size: extern "C" fn(*mut c_void) -> usize =
+                    std::mem::transmute(*vtbl_ptr(out_data).add(VTBL_BUFFER_GET_SIZE));
+                let ptr = get_native(out_data);
+                let len = get_size(out_data);
+                let v = if !ptr.is_null() && len > 0 {
+                    std::slice::from_raw_parts(ptr, len).to_vec()
+                } else {
+                    Vec::new()
+                };
+                amf_release(out_data);
+                v
+            };
+            let pts_us = pending_pts.pop_front().unwrap_or(fallback_pts_us);
+            if !bytes.is_empty() {
+                let is_keyframe = match codec {
+                    VideoCodec::H264 | VideoCodec::Hevc => {
+                        crate::annex_b_contains_idr(codec, &bytes)
+                    }
+                    _ => force_idr,
+                };
+                pending_encoded.push_back(EncodedVideoFrame {
+                    codec,
+                    pts_us,
+                    is_keyframe,
+                    convert_us,
+                    data: bytes,
+                });
+            }
+            continue;
+        }
+        if rc_out == AMF_REPEAT {
+            if pending_encoded.is_empty() && waits < wait_attempts {
+                waits += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            break;
+        }
+        if rc_out == AMF_EOF {
+            break;
+        }
+        bail!("AMFComponent::QueryOutput failed: rc={rc_out}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

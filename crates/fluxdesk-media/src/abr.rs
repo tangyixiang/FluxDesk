@@ -203,7 +203,7 @@ impl AbrController {
                 if self.current.fps > 30 {
                     self.current.fps = (self.current.fps / 2).max(30);
                     self.last_step_change = now;
-                } else if self.current.resolution_scale_pct > 50 {
+                } else if loss_rate >= 0.015 && self.current.resolution_scale_pct > 50 {
                     self.current.resolution_scale_pct =
                         self.current.resolution_scale_pct.saturating_sub(25).max(50);
                     self.last_step_change = now;
@@ -289,5 +289,16 @@ mod tests {
             up = abr.on_feedback(0.0, 0.0, t0 + Duration::from_millis(400 + step * 300));
         }
         assert!(up.bitrate_kbps > down.bitrate_kbps);
+    }
+
+    #[test]
+    fn zero_loss_delay_jitter_does_not_downscale_resolution() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(25_000, 40_000, 60);
+        let mut decision = abr.current();
+        for step in 1..=30 {
+            decision = abr.on_feedback(0.0, 12_000.0, t0 + Duration::from_millis(step * 200));
+        }
+        assert_eq!(decision.resolution_scale_pct, 100);
     }
 }

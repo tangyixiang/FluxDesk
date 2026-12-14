@@ -378,9 +378,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                     }
                     // Feed measured delivery throughput when congested with sustained traffic,
                     // avoiding false downscales on idle desktops where sparse frames report low delivered_kbps.
-                    let bw_cap = if delivered_kbps >= 3_000
-                        && (loss_ratio >= 0.01 || delay_gradient_us > 8_000)
-                    {
+                    let bw_cap = if delivered_kbps >= 3_000 && loss_ratio >= 0.015 {
                         Some(delivered_kbps)
                     } else {
                         None

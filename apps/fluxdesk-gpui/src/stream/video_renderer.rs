@@ -159,6 +159,12 @@ float4 main(VSOut input) : SV_TARGET {
         y_srv: Option<ID3D11ShaderResourceView>,
         uv_srv: Option<ID3D11ShaderResourceView>,
         nv12_tex_size: (u32, u32),
+        cpu_y_tex: Option<ID3D11Texture2D>,
+        cpu_uv_tex: Option<ID3D11Texture2D>,
+        cpu_y_srv: Option<ID3D11ShaderResourceView>,
+        cpu_uv_srv: Option<ID3D11ShaderResourceView>,
+        cpu_tex_size: (u32, u32),
+        use_cpu_srvs: bool,
     }
 
     impl Drop for PipelineState {
@@ -379,6 +385,9 @@ float4 main(VSOut input) : SV_TARGET {
                     mt.Leave();
                 }
             }
+            if let Some(p) = self.pipeline.as_mut() {
+                p.use_cpu_srvs = false;
+            }
             self.diag_last_sub = frame.subresource_index;
             self.diag_ok = self.diag_ok.saturating_add(1);
 
@@ -412,27 +421,43 @@ float4 main(VSOut input) : SV_TARGET {
         fn render_cpu_nv12(&mut self, width: u32, height: u32, data: &[u8]) -> Result<()> {
             let w = (width & !1).max(2);
             let h = (height & !1).max(2);
-            let expected = (w as usize) * (h as usize) * 3 / 2;
+            let y_len = (w as usize) * (h as usize);
+            let expected = y_len * 3 / 2;
             if data.len() < expected {
                 return Ok(());
             }
             let p = self.pipeline.as_mut().context("video pipeline missing")?;
-            p.ensure_nv12_texture(w, h)?;
-            let tex = p
-                .nv12_tex
+            p.ensure_cpu_nv12_textures(w, h)?;
+            let y_tex = p
+                .cpu_y_tex
                 .as_ref()
-                .context("nv12 cpu upload texture missing")?;
+                .context("cpu nv12 y texture missing")?;
+            let uv_tex = p
+                .cpu_uv_tex
+                .as_ref()
+                .context("cpu nv12 uv texture missing")?;
 
             unsafe {
-                p.context.UpdateSubresource(
-                    tex,
-                    0,
-                    None,
-                    data.as_ptr().cast(),
-                    w,
-                    w * h * 3 / 2,
-                );
+                if let Some(mt) = &p.multithread {
+                    mt.Enter();
+                }
+                let upload_res = (|| -> Result<()> {
+                    upload_dynamic_plane(&p.context, y_tex, &data[..y_len], w as usize, h as usize)?;
+                    upload_dynamic_plane(
+                        &p.context,
+                        uv_tex,
+                        &data[y_len..expected],
+                        w as usize,
+                        (h / 2) as usize,
+                    )?;
+                    Ok(())
+                })();
+                if let Some(mt) = &p.multithread {
+                    mt.Leave();
+                }
+                upload_res?;
             }
+            p.use_cpu_srvs = true;
             self.video_w = width.max(1);
             self.video_h = height.max(1);
             let uv_max_x = (1.0 - 0.5 / w as f32).max(0.0);
@@ -446,9 +471,12 @@ float4 main(VSOut input) : SV_TARGET {
             let Some(p) = self.pipeline.as_ref() else {
                 return Ok(());
             };
-            let (Some(y_srv), Some(uv_srv), Some(rtv)) =
-                (p.y_srv.as_ref(), p.uv_srv.as_ref(), p.rtv.as_ref())
-            else {
+            let (y_opt, uv_opt) = if p.use_cpu_srvs {
+                (p.cpu_y_srv.as_ref(), p.cpu_uv_srv.as_ref())
+            } else {
+                (p.y_srv.as_ref(), p.uv_srv.as_ref())
+            };
+            let (Some(y_srv), Some(uv_srv), Some(rtv)) = (y_opt, uv_opt, p.rtv.as_ref()) else {
                 return Ok(());
             };
 
@@ -653,6 +681,12 @@ float4 main(VSOut input) : SV_TARGET {
                 y_srv: None,
                 uv_srv: None,
                 nv12_tex_size: (0, 0),
+                cpu_y_tex: None,
+                cpu_uv_tex: None,
+                cpu_y_srv: None,
+                cpu_uv_srv: None,
+                cpu_tex_size: (0, 0),
+                use_cpu_srvs: false,
             })
         }
 
@@ -742,6 +776,87 @@ float4 main(VSOut input) : SV_TARGET {
             self.nv12_tex_size = (width, height);
             Ok(())
         }
+
+        fn ensure_cpu_nv12_textures(&mut self, width: u32, height: u32) -> Result<()> {
+            if self.cpu_y_tex.is_some()
+                && self.cpu_uv_tex.is_some()
+                && self.cpu_tex_size == (width, height)
+            {
+                return Ok(());
+            }
+            let make_plane = |pw: u32,
+                              ph: u32,
+                              fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT|
+             -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: pw,
+                    Height: ph,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                let tex = unsafe {
+                    let mut out = None;
+                    self.device.CreateTexture2D(&desc, None, Some(&mut out))?;
+                    out.context("CreateTexture2D(dynamic NV12 plane) returned None")?
+                };
+                let srv = unsafe {
+                    let mut out = None;
+                    self.device
+                        .CreateShaderResourceView(&tex, None, Some(&mut out))?;
+                    out.context("CreateShaderResourceView(dynamic NV12 plane) returned None")?
+                };
+                Ok((tex, srv))
+            };
+
+            let (y_tex, y_srv) = make_plane(width, height, DXGI_FORMAT_R8_UNORM)?;
+            let (uv_tex, uv_srv) = make_plane(width / 2, height / 2, DXGI_FORMAT_R8G8_UNORM)?;
+            self.cpu_y_tex = Some(y_tex);
+            self.cpu_uv_tex = Some(uv_tex);
+            self.cpu_y_srv = Some(y_srv);
+            self.cpu_uv_srv = Some(uv_srv);
+            self.cpu_tex_size = (width, height);
+            Ok(())
+        }
+    }
+
+    unsafe fn upload_dynamic_plane(
+        ctx: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+        src: &[u8],
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            ctx.Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .context("Map dynamic NV12 plane failed")?;
+        }
+        let dst_pitch = mapped.RowPitch as usize;
+        let dst_base = mapped.pData as *mut u8;
+        if dst_pitch >= row_bytes && !dst_base.is_null() {
+            for r in 0..rows {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(r * row_bytes),
+                        dst_base.add(r * dst_pitch),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+        unsafe {
+            ctx.Unmap(tex, 0);
+        }
+        Ok(())
     }
 
     fn create_fallback_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
