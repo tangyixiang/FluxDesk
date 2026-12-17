@@ -2,6 +2,7 @@
 /dist
 /runtime-dev
 /sidecar
+/third_party
 *.log
 .DS_Store
 Thumbs.db

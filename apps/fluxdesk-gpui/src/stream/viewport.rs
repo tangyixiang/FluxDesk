@@ -355,8 +355,8 @@ impl StreamViewport {
             preset.width = None;
             preset.height = None;
         } else {
-            preset.width = Some(self.meta.negotiated.width);
-            preset.height = Some(self.meta.negotiated.height);
+            preset.width = Some(self.meta.negotiated.encode_width);
+            preset.height = Some(self.meta.negotiated.encode_height);
         }
         preset.fps = u32::from(self.meta.negotiated.fps);
         preset.bitrate_kbps = self.meta.negotiated.bitrate_kbps;
@@ -376,8 +376,8 @@ impl StreamViewport {
             Self::recommend_bitrate_kbps(width, height, fps)
         };
         if width > 0 && height > 0 {
-            self.meta.negotiated.width = width;
-            self.meta.negotiated.height = height;
+            self.meta.negotiated.encode_width = width;
+            self.meta.negotiated.encode_height = height;
         }
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
         self.bridge
@@ -391,8 +391,8 @@ impl StreamViewport {
     }
 
     fn apply_fps(&mut self, fps: u16) {
-        let width = self.meta.negotiated.width;
-        let height = self.meta.negotiated.height;
+        let width = self.meta.negotiated.encode_width;
+        let height = self.meta.negotiated.encode_height;
         let bitrate_kbps = Self::recommend_bitrate_kbps(width, height, fps);
         self.meta.negotiated.fps = fps;
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
@@ -608,8 +608,8 @@ impl Render for StreamViewport {
         };
         let codec_badge = format!(
             "{}x{} · {}fps ▾",
-            self.meta.negotiated.width,
-            self.meta.negotiated.height,
+            self.meta.negotiated.encode_width,
+            self.meta.negotiated.encode_height,
             self.meta.negotiated.fps
         );
 
@@ -940,8 +940,8 @@ impl Render for StreamViewport {
                         None => self.selected_native_res,
                         Some((w, h)) => {
                             !self.selected_native_res
-                                && self.meta.negotiated.width == *w
-                                && self.meta.negotiated.height == *h
+                                && self.meta.negotiated.encode_width == *w
+                                && self.meta.negotiated.encode_height == *h
                         }
                     };
                     let dims_val = *dims;

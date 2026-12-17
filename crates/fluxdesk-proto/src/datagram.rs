@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 
-/// Fixed 20-byte little-endian header for QUIC Unreliable Media Datagrams.
-pub const MEDIA_DATAGRAM_HEADER_LEN: usize = 20;
+/// Fixed 24-byte little-endian header for QUIC Unreliable Media Datagrams (v3).
+pub const MEDIA_DATAGRAM_HEADER_LEN: usize = 24;
 
 /// Marker `fec_group_id` identifying high-frequency relative mouse motion datagrams
 /// carried under `MediaDatagramType::Probe`.
@@ -10,16 +10,16 @@ pub const MOUSE_REL_DATAGRAM_GROUP_ID: u16 = 0x4D52;
 /// Decoded real-time Opus audio datagram received over QUIC Unreliable Datagrams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDatagram {
-    pub stream_epoch: u8,
+    pub session_epoch: u32,
     pub seq: u32,
     pub pts_us: u32,
     pub frame_ms: u8,
     pub opus_payload: Vec<u8>,
 }
 
-/// Encode an Opus audio frame into a QUIC Unreliable Datagram carrying the 20-byte header.
+/// Encode an Opus audio frame into a QUIC Unreliable Datagram carrying the 24-byte header.
 pub fn encode_audio_datagram(
-    stream_epoch: u8,
+    session_epoch: u32,
     seq: u32,
     pts_us: u32,
     frame_ms: u8,
@@ -30,7 +30,7 @@ pub fn encode_audio_datagram(
         MediaDatagramType::Audio,
         false,
         true,
-        stream_epoch,
+        session_epoch,
         seq,
         0,
         u16::from(frame_ms),
@@ -59,7 +59,7 @@ pub fn decode_audio_datagram(buf: &[u8]) -> Option<AudioDatagram> {
     let body = &buf[MEDIA_DATAGRAM_HEADER_LEN..];
     let valid_len = usize::from(hdr.payload_len).min(body.len());
     Some(AudioDatagram {
-        stream_epoch: hdr.stream_epoch,
+        session_epoch: hdr.session_epoch,
         seq: hdr.frame_id,
         pts_us: hdr.capture_ts_us,
         frame_ms: (hdr.data_shards.min(u16::from(u8::MAX))) as u8,
@@ -67,14 +67,14 @@ pub fn decode_audio_datagram(buf: &[u8]) -> Option<AudioDatagram> {
     })
 }
 
-/// Encode high-frequency relative mouse deltas (`dx`, `dy`) into a 28-byte QUIC datagram
-/// using the fixed 20-byte `MediaDatagramHeader` (`MediaDatagramType::Probe`).
-pub fn encode_mouse_rel_datagram(stream_epoch: u8, dx: i32, dy: i32, ts_us: u32) -> [u8; 28] {
+/// Encode high-frequency relative mouse deltas (`dx`, `dy`) into a 32-byte QUIC datagram
+/// using the fixed 24-byte `MediaDatagramHeader` (`MediaDatagramType::Probe`).
+pub fn encode_mouse_rel_datagram(session_epoch: u32, dx: i32, dy: i32, ts_us: u32) -> [u8; 32] {
     let hdr = MediaDatagramHeader::new(
         MediaDatagramType::Probe,
         false,
         true,
-        stream_epoch,
+        session_epoch,
         0,
         0,
         1,
@@ -83,12 +83,13 @@ pub fn encode_mouse_rel_datagram(stream_epoch: u8, dx: i32, dy: i32, ts_us: u32)
         8,
         MOUSE_REL_DATAGRAM_GROUP_ID,
     );
-    let mut out = [0u8; 28];
+    let mut out = [0u8; 32];
     let mut hdr_bytes = [0u8; MEDIA_DATAGRAM_HEADER_LEN];
     hdr.encode_into(&mut hdr_bytes);
     out[..MEDIA_DATAGRAM_HEADER_LEN].copy_from_slice(&hdr_bytes);
-    out[MEDIA_DATAGRAM_HEADER_LEN..MEDIA_DATAGRAM_HEADER_LEN + 4].copy_from_slice(&dx.to_le_bytes());
-    out[MEDIA_DATAGRAM_HEADER_LEN + 4..28].copy_from_slice(&dy.to_le_bytes());
+    out[MEDIA_DATAGRAM_HEADER_LEN..MEDIA_DATAGRAM_HEADER_LEN + 4]
+        .copy_from_slice(&dx.to_le_bytes());
+    out[MEDIA_DATAGRAM_HEADER_LEN + 4..32].copy_from_slice(&dy.to_le_bytes());
     out
 }
 
@@ -140,29 +141,31 @@ impl MediaDatagramType {
     }
 }
 
-/// Zero-copy-friendly 20-byte fixed header for real-time media datagrams.
+/// Zero-copy-friendly 24-byte fixed header for real-time media datagrams.
 ///
 /// Layout (little-endian):
 /// - `magic_flags`: u8 (bit 0..1 type, bit 2 keyframe, bit 3 end_of_frame)
-/// - `stream_epoch`: u8 (low 8 bits of stream reconfiguration epoch)
+/// - `reserved`: u8 (must be 0)
+/// - `payload_len`: u16 (valid payload byte count excluding FEC zero padding)
+/// - `session_epoch`: u32 (monotonically increasing profile/renegotiation epoch)
 /// - `frame_id`: u32 (monotonically increasing frame sequence number)
 /// - `packet_idx`: u16 (`0..k-1` data shards, `k..k+m-1` parity shards)
 /// - `data_shards`: u16 (`k`)
 /// - `parity_shards`: u16 (`m`)
-/// - `capture_ts_us`: u32 (sender monotonic capture timestamp in microseconds)
-/// - `payload_len`: u16 (valid payload byte count excluding FEC zero padding)
 /// - `fec_group_id`: u16 (FEC group identifier)
+/// - `capture_ts_us`: u32 (sender monotonic capture timestamp in microseconds)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaDatagramHeader {
     pub magic_flags: u8,
-    pub stream_epoch: u8,
+    pub reserved: u8,
+    pub payload_len: u16,
+    pub session_epoch: u32,
     pub frame_id: u32,
     pub packet_idx: u16,
     pub data_shards: u16,
     pub parity_shards: u16,
-    pub capture_ts_us: u32,
-    pub payload_len: u16,
     pub fec_group_id: u16,
+    pub capture_ts_us: u32,
 }
 
 impl MediaDatagramHeader {
@@ -171,7 +174,7 @@ impl MediaDatagramHeader {
         packet_type: MediaDatagramType,
         keyframe: bool,
         end_of_frame: bool,
-        stream_epoch: u8,
+        session_epoch: u32,
         frame_id: u32,
         packet_idx: u16,
         data_shards: u16,
@@ -189,14 +192,15 @@ impl MediaDatagramHeader {
         }
         Self {
             magic_flags,
-            stream_epoch,
+            reserved: 0,
+            payload_len,
+            session_epoch,
             frame_id,
             packet_idx,
             data_shards,
             parity_shards,
-            capture_ts_us,
-            payload_len,
             fec_group_id,
+            capture_ts_us,
         }
     }
 
@@ -214,14 +218,15 @@ impl MediaDatagramHeader {
 
     pub fn encode_into(&self, out: &mut [u8; MEDIA_DATAGRAM_HEADER_LEN]) {
         out[0] = self.magic_flags;
-        out[1] = self.stream_epoch;
-        out[2..6].copy_from_slice(&self.frame_id.to_le_bytes());
-        out[6..8].copy_from_slice(&self.packet_idx.to_le_bytes());
-        out[8..10].copy_from_slice(&self.data_shards.to_le_bytes());
-        out[10..12].copy_from_slice(&self.parity_shards.to_le_bytes());
-        out[12..16].copy_from_slice(&self.capture_ts_us.to_le_bytes());
-        out[16..18].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[1] = self.reserved;
+        out[2..4].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[4..8].copy_from_slice(&self.session_epoch.to_le_bytes());
+        out[8..12].copy_from_slice(&self.frame_id.to_le_bytes());
+        out[12..14].copy_from_slice(&self.packet_idx.to_le_bytes());
+        out[14..16].copy_from_slice(&self.data_shards.to_le_bytes());
+        out[16..18].copy_from_slice(&self.parity_shards.to_le_bytes());
         out[18..20].copy_from_slice(&self.fec_group_id.to_le_bytes());
+        out[20..24].copy_from_slice(&self.capture_ts_us.to_le_bytes());
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -234,14 +239,15 @@ impl MediaDatagramHeader {
         }
         Ok(Self {
             magic_flags: buf[0],
-            stream_epoch: buf[1],
-            frame_id: u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
-            packet_idx: u16::from_le_bytes([buf[6], buf[7]]),
-            data_shards: u16::from_le_bytes([buf[8], buf[9]]),
-            parity_shards: u16::from_le_bytes([buf[10], buf[11]]),
-            capture_ts_us: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
-            payload_len: u16::from_le_bytes([buf[16], buf[17]]),
+            reserved: buf[1],
+            payload_len: u16::from_le_bytes([buf[2], buf[3]]),
+            session_epoch: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            frame_id: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            packet_idx: u16::from_le_bytes([buf[12], buf[13]]),
+            data_shards: u16::from_le_bytes([buf[14], buf[15]]),
+            parity_shards: u16::from_le_bytes([buf[16], buf[17]]),
             fec_group_id: u16::from_le_bytes([buf[18], buf[19]]),
+            capture_ts_us: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
         })
     }
 }
@@ -256,7 +262,7 @@ mod tests {
             MediaDatagramType::VideoData,
             true,
             true,
-            7,
+            0x0102_0307,
             0x1234_5678,
             12,
             64,
@@ -272,17 +278,21 @@ mod tests {
         assert_eq!(decoded.packet_type(), Some(MediaDatagramType::VideoData));
         assert!(decoded.is_keyframe());
         assert!(decoded.is_end_of_frame());
+        assert_eq!(decoded.session_epoch, 0x0102_0307);
     }
 
     #[test]
-    fn audio_datagram_roundtrip() {
+    fn audio_and_mouse_datagram_roundtrip() {
         let opus = vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
-        let raw = encode_audio_datagram(3, 42, 123_456, 5, &opus);
+        let raw = encode_audio_datagram(300, 42, 123_456, 5, &opus);
         let decoded = decode_audio_datagram(&raw).expect("valid audio datagram");
-        assert_eq!(decoded.stream_epoch, 3);
+        assert_eq!(decoded.session_epoch, 300);
         assert_eq!(decoded.seq, 42);
         assert_eq!(decoded.pts_us, 123_456);
         assert_eq!(decoded.frame_ms, 5);
         assert_eq!(decoded.opus_payload, opus);
+
+        let mouse = encode_mouse_rel_datagram(512, -17, 42, 999);
+        assert_eq!(decode_mouse_rel_datagram(&mouse), Some((-17, 42)));
     }
 }

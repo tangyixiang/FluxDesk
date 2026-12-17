@@ -39,6 +39,7 @@ Section "FluxDesk Core" SecCore
   SetOutPath "$INSTDIR"
   File "${DIST_DIR}\${APP_EXE}"
   File "${DIST_DIR}\${APP_CLI}"
+  File /nonfatal "${DIST_DIR}\*.dll"
 
   SetOutPath "$INSTDIR\runtime\easytier"
   File /r "${DIST_DIR}\runtime\easytier\*.*"
@@ -66,6 +67,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_CLI}"
+  Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\runtime"
   RMDir "$INSTDIR"

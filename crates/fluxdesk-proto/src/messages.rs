@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,79 +38,85 @@ impl OsKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
-    H264,
     Hevc,
-    Av1,
+    H264,
     Vp9,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ChromaSubsampling {
-    Yuv420,
-    Yuv444,
+#[serde(rename_all = "snake_case")]
+pub enum MediaBackend {
+    // Host encode backends
+    FfmpegNvenc,
+    FfmpegAmf,
+    FfmpegQsv,
+    FfmpegOpenH264,
+    FfmpegVpx,
+    // Client decode backends
+    FfmpegD3d11va,
+    FfmpegSw,
+    // macOS VideoToolbox
+    MacosVt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VideoCodecCap {
+pub struct CodecCapability {
     pub codec: VideoCodec,
-    pub bit_depth: u8,
-    pub chroma: ChromaSubsampling,
-    pub hardware: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaCapabilityOffer {
-    pub protocol_version: u16,
-    pub supported_codecs: Vec<VideoCodecCap>,
+    pub backend: MediaBackend,
+    pub is_hardware: bool,
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u16,
+    pub priority: u8,
+}
+
+/// Node media capabilities with strictly separated encoder and decoder tables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCapabilities {
+    pub encoders: Vec<CodecCapability>,
+    pub decoders: Vec<CodecCapability>,
     pub hdr_supported: bool,
     pub audio_opus_frame_ms: u8,
-    pub initial_mtu_hint: u16,
     pub take_over_if_busy: bool,
 }
 
-impl Default for MediaCapabilityOffer {
+impl Default for MediaCapabilities {
     fn default() -> Self {
         Self {
-            protocol_version: PROTOCOL_VERSION,
-            supported_codecs: vec![
-                VideoCodecCap {
-                    codec: VideoCodec::Hevc,
-                    bit_depth: 8,
-                    chroma: ChromaSubsampling::Yuv420,
-                    hardware: true,
-                },
-                VideoCodecCap {
-                    codec: VideoCodec::H264,
-                    bit_depth: 8,
-                    chroma: ChromaSubsampling::Yuv420,
-                    hardware: true,
-                },
-            ],
-            max_width: 3840,
-            max_height: 2160,
-            max_fps: 120,
+            encoders: Vec::new(),
+            decoders: Vec::new(),
             hdr_supported: false,
             audio_opus_frame_ms: 5,
-            initial_mtu_hint: 1200,
             take_over_if_busy: true,
         }
     }
 }
 
+/// Negotiated single-tier streaming profile decoupling capture size from encode size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaCapabilityAnswer {
-    pub selected_codec: VideoCodecCap,
-    pub width: u32,
-    pub height: u32,
+pub struct StreamProfile {
+    pub tier_index: usize,
+    pub codec: VideoCodec,
+    pub host_backend: MediaBackend,
+    pub client_backend: MediaBackend,
+    pub capture_width: u32,
+    pub capture_height: u32,
+    pub encode_width: u32,
+    pub encode_height: u32,
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hdr: bool,
     pub audio_opus_frame_ms: u8,
     pub mtu: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FallbackReason {
+    DecoderInitFailed(String),
+    FirstFrameTimeout,
+    ConsecutiveDecodeErrors { count: u32, last_error: String },
+    ConsecutiveRenderErrors { count: u32, last_error: String },
+    EncoderRuntimeFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,12 +143,11 @@ pub struct NodeCapabilities {
     pub hostname: String,
     pub os: OsKind,
     pub arch: String,
-    pub control_port: u16,
     pub quic_port: u16,
     pub host_enabled: bool,
     pub virtual_display_supported: bool,
     pub displays: Vec<DisplayInfo>,
-    pub media: MediaCapabilityOffer,
+    pub media: MediaCapabilities,
     pub lan_addrs: Vec<String>,
     pub versions: RuntimeVersions,
 }
@@ -161,17 +166,6 @@ pub struct StreamRequestSpec {
     pub use_virtual_display: bool,
     pub enable_clipboard_sync: bool,
     pub enable_audio: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamReconfig {
-    pub stream_epoch: u32,
-    pub codec: VideoCodecCap,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u16,
-    pub bitrate_kbps: u32,
-    pub hdr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,15 +214,12 @@ pub struct CursorShapeUpdate {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryStats {
-    pub stream_epoch: u32,
+    pub session_epoch: u32,
     pub capture_p50_us: u32,
-    #[serde(default)]
     pub capture_p95_us: u32,
     pub convert_p50_us: u32,
     pub encode_p50_us: u32,
-    #[serde(default)]
     pub encode_p95_us: u32,
-    #[serde(default)]
     pub encode_p99_us: u32,
     pub pack_p50_us: u32,
     pub decode_p50_us: u32,
@@ -238,7 +229,6 @@ pub struct TelemetryStats {
     pub fec_recovery_pct: f32,
     pub bitrate_kbps: u32,
     pub fps: u16,
-    #[serde(default)]
     pub encoder_backend: String,
 }
 
@@ -291,18 +281,32 @@ pub enum ControlMessage {
     PrepareStream {
         session_id: String,
         spec: StreamRequestSpec,
+        client_decoders: Vec<CodecCapability>,
+        prefer_compat_mode: bool,
     },
     StreamReady {
         session_id: String,
-        quic_port: u16,
-        negotiated: MediaCapabilityAnswer,
+        session_epoch: u32,
+        active_profile: StreamProfile,
+        available_tiers: usize,
         virtual_display_id: Option<String>,
     },
     StreamFailed {
         session_id: String,
         reason: String,
     },
-    StreamReconfig(StreamReconfig),
+    HostSelectProfile {
+        session_epoch: u32,
+        profile: StreamProfile,
+    },
+    FallbackRequest {
+        session_epoch: u32,
+        failed_tier: usize,
+        reason: FallbackReason,
+    },
+    SwitchCompatMode {
+        enable: bool,
+    },
     RequestStreamReconfig {
         width: u32,
         height: u32,
@@ -321,7 +325,6 @@ pub enum ControlMessage {
         loss_rate_pct: f32,
         fec_recovery_pct: f32,
         delay_gradient_us: i32,
-        #[serde(default)]
         delivered_kbps: u32,
     },
     SessionPreempted {
@@ -329,15 +332,15 @@ pub enum ControlMessage {
         by_device_name: String,
     },
     Rpsi {
-        stream_epoch: u32,
+        session_epoch: u32,
         reference_frame_id: u32,
     },
     RequestKeyFrame {
-        stream_epoch: u32,
+        session_epoch: u32,
         last_good_frame_id: Option<u32>,
     },
     NackFrame {
-        stream_epoch: u32,
+        session_epoch: u32,
         frame_id: u32,
         missing_bitmap: u64,
     },

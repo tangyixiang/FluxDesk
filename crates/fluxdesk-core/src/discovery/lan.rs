@@ -15,7 +15,6 @@ pub struct LanPeerRecord {
     pub hostname: String,
     pub os: OsKind,
     pub ipv4: String,
-    pub control_port: u16,
     pub quic_port: u16,
     pub host_enabled: bool,
 }
@@ -65,11 +64,14 @@ impl LanDiscovery {
                                 Some("macos") => OsKind::MacOs,
                                 _ => OsKind::Linux,
                             };
-                            let control_port = info.get_port();
                             let quic_port = info
                                 .get_property_val_str("quic_port")
                                 .and_then(|v| v.parse::<u16>().ok())
-                                .unwrap_or(DEFAULT_QUIC_PORT);
+                                .filter(|p| *p > 0)
+                                .unwrap_or_else(|| {
+                                    let p = info.get_port();
+                                    if p > 0 { p } else { DEFAULT_QUIC_PORT }
+                                });
                             let host_enabled = info
                                 .get_property_val_str("host_enabled")
                                 .map(|v| v == "1")
@@ -80,7 +82,6 @@ impl LanDiscovery {
                                 hostname,
                                 os,
                                 ipv4: ipv4.to_string(),
-                                control_port,
                                 quic_port,
                                 host_enabled,
                             };
@@ -113,7 +114,6 @@ impl LanDiscovery {
         device_id: &str,
         hostname: &str,
         os: OsKind,
-        control_port: u16,
         quic_port: u16,
         host_enabled: bool,
     ) -> Result<()> {
@@ -144,7 +144,7 @@ impl LanDiscovery {
             &instance_name,
             &host_label,
             "",
-            control_port,
+            quic_port,
             &props[..],
         )?
         .enable_addr_auto();

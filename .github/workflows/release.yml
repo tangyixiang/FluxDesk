@@ -40,10 +40,21 @@ jobs:
           New-Item -ItemType Directory -Force -Path sidecar\easytier | Out-Null
           Invoke-WebRequest -Uri "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip" -OutFile et.zip
           Expand-Archive -Path et.zip -DestinationPath sidecar\easytier -Force
+      - name: Cache FFmpeg LGPL Windows SDK
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: third_party/ffmpeg-lgpl-win64
+          key: ffmpeg-lgpl-win64-${{ hashFiles('scripts/windows/build-ffmpeg-lgpl.ps1') }}
+      - name: Build FFmpeg LGPL Windows SDK
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: pwsh -File scripts/windows/build-ffmpeg-lgpl.ps1
       - name: Build Windows portable and NSIS installer
         shell: pwsh
         env:
           EASYTIER_DIR: ${{ github.workspace }}\sidecar\easytier\easytier-windows-x86_64
+          FFMPEG_DIR: ${{ github.workspace }}\third_party\ffmpeg-lgpl-win64
         run: pwsh -File packaging/windows/package.ps1
       - uses: actions/upload-artifact@v7
         with:

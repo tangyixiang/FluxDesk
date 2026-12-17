@@ -236,9 +236,8 @@ async fn dispatch_command(
                 let name = device.hostname.clone();
                 set_status(&snap, format!("正在协商并连接 {name}..."));
                 let bridge_frame = Arc::clone(&bridge);
-                let frame_sink: fluxdesk_core::DecodedFrameSink = Arc::new(move |frame| {
-                    bridge_frame.emit_frame(&frame);
-                });
+                let frame_sink: fluxdesk_core::DecodedFrameSink =
+                    Arc::new(move |frame| bridge_frame.emit_frame(&frame));
                 let bridge_cursor = Arc::clone(&bridge);
                 let cursor_sink: fluxdesk_core::CursorShapeSink = Arc::new(move |shape| {
                     bridge_cursor.emit_cursor(shape);
@@ -265,9 +264,9 @@ async fn dispatch_command(
                 };
                 match res {
                     Ok((session, game_mode, scale_mode)) => {
-                        let codec = session.negotiated.selected_codec.codec;
-                        let w = session.negotiated.width;
-                        let h = session.negotiated.height;
+                        let codec = session.negotiated.codec;
+                        let w = session.negotiated.encode_width;
+                        let h = session.negotiated.encode_height;
                         let fps = session.negotiated.fps;
                         let session_id = session.session_id.clone();
                         let route_label = route_kind_label(session.endpoint.route);
@@ -480,9 +479,8 @@ fn reconcile_active_stream_route(
     let flag = Arc::clone(promoting_lan);
     tokio::spawn(async move {
         let bridge_frame = Arc::clone(&bridge);
-        let frame_sink: fluxdesk_core::DecodedFrameSink = Arc::new(move |frame| {
-            bridge_frame.emit_frame(&frame);
-        });
+        let frame_sink: fluxdesk_core::DecodedFrameSink =
+            Arc::new(move |frame| bridge_frame.emit_frame(&frame));
         let bridge_cursor = Arc::clone(&bridge);
         let cursor_sink: fluxdesk_core::CursorShapeSink = Arc::new(move |shape| {
             bridge_cursor.emit_cursor(shape);

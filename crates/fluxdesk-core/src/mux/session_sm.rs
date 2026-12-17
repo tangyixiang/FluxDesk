@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use fluxdesk_proto::MediaCapabilityOffer;
+use fluxdesk_proto::MediaCapabilities;
 
 use crate::transport::RouteKind;
 
@@ -40,7 +40,7 @@ pub enum SessionState {
         peer_ed25519: [u8; 32],
     },
     Negotiating {
-        offer: MediaCapabilityOffer,
+        offer: MediaCapabilities,
     },
     Streaming {
         session_id: u64,

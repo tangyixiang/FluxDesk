@@ -15,14 +15,14 @@ pub fn render_runtime(
     let perms = &snap.permissions;
     let et_ready = versions.easytier.is_some();
 
-    let codec_list = if snap.capabilities.media.supported_codecs.is_empty() {
+    let codec_list = if snap.capabilities.media.encoders.is_empty() {
         "尚未探测".to_string()
     } else {
         snap.capabilities
             .media
-            .supported_codecs
+            .encoders
             .iter()
-            .map(|c| format!("{:?}({}bit)", c.codec, c.bit_depth))
+            .map(|c| format!("{:?}({:?})", c.codec, c.backend))
             .collect::<Vec<_>>()
             .join(", ")
     };

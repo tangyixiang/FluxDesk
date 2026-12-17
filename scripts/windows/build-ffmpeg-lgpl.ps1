@@ -1,0 +1,127 @@
+param(
+    [string]$OutDir = "",
+    [string]$WorkDir = "",
+    [string]$FfmpegVersion = "7.1.1"
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir = (Resolve-Path "$PSScriptRoot\..\..").Path
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $RootDir "third_party\ffmpeg-lgpl-win64"
+}
+if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+    $WorkDir = Join-Path $RootDir "sidecar\ffmpeg-build"
+}
+
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
+$WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
+
+if (Test-Path (Join-Path $OutDir "lib\avcodec.lib")) {
+    Write-Host "FFmpeg LGPL SDK already present at $OutDir"
+    exit 0
+}
+
+$VcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+$VcpkgExe = Join-Path $VcpkgRoot "vcpkg.exe"
+if (-not (Test-Path $VcpkgExe)) {
+    throw "vcpkg not found at $VcpkgExe. Set VCPKG_INSTALLATION_ROOT or install vcpkg."
+}
+
+Write-Host "Installing LGPL/BSD codec dependencies via vcpkg (x64-windows)..."
+& $VcpkgExe install `
+    openh264:x64-windows `
+    libvpx:x64-windows `
+    libvpl:x64-windows `
+    nv-codec-headers:x64-windows `
+    amf:x64-windows
+
+$VcpkgInstalled = Join-Path $VcpkgRoot "installed\x64-windows"
+$VcpkgInclude = Join-Path $VcpkgInstalled "include"
+$VcpkgLib = Join-Path $VcpkgInstalled "lib"
+$VcpkgBin = Join-Path $VcpkgInstalled "bin"
+
+$MsysBash = @(
+    "C:\msys64\usr\bin\bash.exe",
+    "C:\tools\msys64\usr\bin\bash.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+if (-not $MsysBash) {
+    throw "MSYS2 bash.exe not found (expected C:\msys64\usr\bin\bash.exe) for FFmpeg configure/make."
+}
+
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+$SrcArchive = Join-Path $WorkDir "ffmpeg-$FfmpegVersion.tar.xz"
+$SrcDir = Join-Path $WorkDir "ffmpeg-$FfmpegVersion"
+if (-not (Test-Path $SrcDir)) {
+    $Url = "https://ffmpeg.org/releases/ffmpeg-$FfmpegVersion.tar.xz"
+    Write-Host "Downloading FFmpeg $FfmpegVersion from $Url..."
+    Invoke-WebRequest -Uri $Url -OutFile $SrcArchive
+    tar -xf $SrcArchive -C $WorkDir
+}
+
+$BuildDir = Join-Path $WorkDir "build-win64-lgpl"
+if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
+New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+
+function Convert-ToMsysPath([string]$WinPath) {
+    $p = $WinPath -replace '\\', '/'
+    if ($p -match '^([A-Za-z]):/(.*)$') {
+        return "/$($matches[1].ToLower())/$($matches[2])"
+    }
+    return $p
+}
+
+$MsysSrc = Convert-ToMsysPath $SrcDir
+$MsysBuild = Convert-ToMsysPath $BuildDir
+$MsysOut = Convert-ToMsysPath $OutDir
+$MsysVcpkgInc = Convert-ToMsysPath $VcpkgInclude
+$MsysVcpkgLib = Convert-ToMsysPath $VcpkgLib
+
+$BashScript = @"
+set -euo pipefail
+export PATH="/usr/bin:/mingw64/bin:`$PATH"
+if ! command -v make >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+  pacman -Sy --noconfirm make pkgconf diffutils
+fi
+cd "$MsysBuild"
+export PKG_CONFIG_PATH="$MsysVcpkgLib/pkgconfig"
+"$MsysSrc/configure" \
+  --prefix="$MsysOut" \
+  --toolchain=msvc \
+  --arch=x86_64 \
+  --enable-shared --disable-static \
+  --disable-programs --disable-doc --disable-everything \
+  --enable-d3d11va --enable-nvenc --enable-amf --enable-libvpl \
+  --enable-libopenh264 --enable-libvpx \
+  --enable-encoder=h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,libopenh264,libvpx_vp9 \
+  --enable-decoder=h264,hevc,vp9,libvpx_vp9 \
+  --enable-hwaccel=h264_d3d11va,hevc_d3d11va \
+  --enable-parser=h264,hevc,vp9 \
+  --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,dump_extra \
+  --extra-cflags="-I$MsysVcpkgInc" \
+  --extra-ldflags="-LIBPATH:$MsysVcpkgLib"
+make -j`$(nproc)
+make install
+"@
+
+$BashCmdFile = Join-Path $WorkDir "run_build.sh"
+[System.IO.File]::WriteAllText($BashCmdFile, ($BashScript -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+$MsysBashCmd = Convert-ToMsysPath $BashCmdFile
+
+$env:MSYS2_PATH_TYPE = "inherit"
+& $MsysBash -lc "bash '$MsysBashCmd'"
+if ($LASTEXITCODE -ne 0) {
+    throw "FFmpeg LGPL build failed with exit code $LASTEXITCODE"
+}
+
+$OutBin = Join-Path $OutDir "bin"
+foreach ($ExtraDllPattern in @("openh264*.dll", "vpx*.dll", "libvpl*.dll", "vpl*.dll")) {
+    Get-ChildItem -Path $VcpkgBin -Filter $ExtraDllPattern -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item $_.FullName $OutBin -Force
+    }
+}
+
+Write-Host "FFmpeg LGPL Windows x64 SDK built at $OutDir"

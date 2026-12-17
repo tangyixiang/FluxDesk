@@ -15,7 +15,7 @@ pub const LAN_SAFE_PAYLOAD_BYTES: usize = 1360;
 /// Fragments encoded video frames into fixed-header QUIC media datagrams with optional FEC.
 pub struct MediaPacketizer {
     max_payload_bytes: usize,
-    stream_epoch: u8,
+    session_epoch: u32,
     next_frame_id: u32,
     next_fec_group_id: u16,
     fec: FecCodec,
@@ -25,15 +25,15 @@ impl MediaPacketizer {
     pub fn new(max_payload_bytes: usize) -> Self {
         Self {
             max_payload_bytes: max_payload_bytes.clamp(256, 1400),
-            stream_epoch: 0,
+            session_epoch: 0,
             next_frame_id: 1,
             next_fec_group_id: 1,
             fec: FecCodec::new(),
         }
     }
 
-    pub fn set_stream_epoch(&mut self, epoch: u32) {
-        self.stream_epoch = (epoch & 0xff) as u8;
+    pub fn set_session_epoch(&mut self, epoch: u32) {
+        self.session_epoch = epoch;
     }
 
     pub fn current_frame_id(&self) -> u32 {
@@ -80,7 +80,7 @@ impl MediaPacketizer {
                 MediaDatagramType::VideoData,
                 is_keyframe,
                 idx + 1 == raw_chunks.len() && parity_shards == 0,
-                self.stream_epoch,
+                self.session_epoch,
                 frame_id,
                 idx as u16,
                 data_shards,
@@ -104,7 +104,7 @@ impl MediaPacketizer {
                     MediaDatagramType::VideoFec,
                     is_keyframe,
                     p_idx + 1 == parity.len(),
-                    self.stream_epoch,
+                    self.session_epoch,
                     frame_id,
                     idx,
                     data_shards,
@@ -126,7 +126,7 @@ fn build_datagram(
     packet_type: MediaDatagramType,
     keyframe: bool,
     end_of_frame: bool,
-    stream_epoch: u8,
+    session_epoch: u32,
     frame_id: u32,
     packet_idx: u16,
     data_shards: u16,
@@ -140,7 +140,7 @@ fn build_datagram(
         packet_type,
         keyframe,
         end_of_frame,
-        stream_epoch,
+        session_epoch,
         frame_id,
         packet_idx,
         data_shards,
@@ -160,7 +160,7 @@ fn build_datagram(
 /// Reassembled video frame emitted by `FrameReassembler` using a 1-frame drain model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledFrame {
-    pub stream_epoch: u8,
+    pub session_epoch: u32,
     pub frame_id: u32,
     pub is_keyframe: bool,
     pub capture_ts_us: u32,
@@ -188,10 +188,10 @@ pub struct ReassemblerStats {
     pub delivered_kbps: u32,
 }
 
-/// Sans-I/O video frame reassembler that filters stale `stream_epoch` datagrams,
+/// Sans-I/O video frame reassembler that filters stale `session_epoch` datagrams,
 /// supports instant RS-FEC reconstruction, and emits completed frames immediately.
 pub struct FrameReassembler {
-    active_epoch: u8,
+    active_epoch: u32,
     last_emitted_frame_id: Option<u32>,
     pending: HashMap<u32, PendingFrame>,
     max_pending_frames: usize,
@@ -210,7 +210,7 @@ pub struct FrameReassembler {
 impl FrameReassembler {
     pub fn new(active_epoch: u32) -> Self {
         Self {
-            active_epoch: (active_epoch & 0xff) as u8,
+            active_epoch,
             last_emitted_frame_id: None,
             pending: HashMap::new(),
             max_pending_frames: 8,
@@ -282,9 +282,8 @@ impl FrameReassembler {
     }
 
     pub fn set_active_epoch(&mut self, epoch: u32) {
-        let next = (epoch & 0xff) as u8;
-        if next != self.active_epoch {
-            self.active_epoch = next;
+        if epoch != self.active_epoch {
+            self.active_epoch = epoch;
             self.pending.clear();
             self.last_emitted_frame_id = None;
         }
@@ -301,7 +300,7 @@ impl FrameReassembler {
             bail!("datagram shorter than MediaDatagramHeader");
         }
         let hdr = MediaDatagramHeader::decode(&datagram[..MEDIA_DATAGRAM_HEADER_LEN])?;
-        if hdr.stream_epoch != self.active_epoch {
+        if hdr.session_epoch != self.active_epoch {
             return Ok(None);
         }
         let Some(pkt_type) = hdr.packet_type() else {
@@ -422,7 +421,7 @@ impl FrameReassembler {
             }
             self.pending.retain(|&id, _| id > hdr.frame_id);
             return Ok(Some(AssembledFrame {
-                stream_epoch: hdr.stream_epoch,
+                session_epoch: hdr.session_epoch,
                 frame_id: hdr.frame_id,
                 is_keyframe: completed.is_keyframe,
                 capture_ts_us: completed.capture_ts_us,
@@ -447,7 +446,7 @@ mod tests {
     #[test]
     fn packetizer_and_reassembler_handle_out_of_order_fec_and_epoch_filter() {
         let mut pkt = MediaPacketizer::new(300);
-        pkt.set_stream_epoch(2);
+        pkt.set_session_epoch(2);
         let payload: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
         // Keyframe attaches >= 20% parity: 4 data shards -> 1 parity shard
         let mut datagrams = pkt.packetize_video_frame(&payload, true, 123_456, 0.0).unwrap();
@@ -470,7 +469,7 @@ mod tests {
         assert_eq!(frame.capture_ts_us, 123_456);
 
         // Stale epoch packets are silently dropped
-        pkt.set_stream_epoch(1);
+        pkt.set_session_epoch(1);
         let stale = pkt.packetize_video_frame(&payload, false, 999, 0.0).unwrap();
         assert!(rx.push_datagram(&stale[0]).unwrap().is_none());
     }
@@ -479,7 +478,7 @@ mod tests {
     fn phase2_wan_5pct_loss_40ms_rtt_simulation_recovers_frames_without_stutter() {
         // Deterministic pseudo-random 5% packet loss under EasyTier MTU (1120 B) across 120 frames (2s @ 60fps).
         let mut pkt = MediaPacketizer::new(EASYTIER_SAFE_PAYLOAD_BYTES);
-        pkt.set_stream_epoch(1);
+        pkt.set_session_epoch(1);
         let mut rx = FrameReassembler::new(1);
 
         let mut rng_state: u64 = 0x5EED_F10C_CAFE_BABE;

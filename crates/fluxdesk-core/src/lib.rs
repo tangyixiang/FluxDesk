@@ -3,6 +3,7 @@ pub mod control;
 pub mod discovery;
 pub mod identity_store;
 pub mod mux;
+pub mod negotiation;
 pub mod pipeline;
 pub mod runtime;
 pub mod service;
@@ -16,12 +17,20 @@ pub use control::{TransferDirection, TransferRecord, TransferStatus};
 pub use discovery::DeviceSnapshot;
 #[cfg(target_os = "windows")]
 pub use fluxdesk_codec::D3D11DecodedFrame;
-pub use fluxdesk_codec::{DecodedVideoFrame, probe_available_encoder_backends, probe_hardware_decoders};
+pub use fluxdesk_codec::{
+    CodecCapabilityCache, DecodedVideoFrame, load_or_probe_capabilities,
+    parse_backend_name as parse_codec_backend_name, probe_available_encoder_backends,
+    probe_hardware_decoders, run_probe_cli as run_codec_probe_cli,
+};
 pub use fluxdesk_input::hid_map::{gpui_key_to_hid_usage, win_scancode_to_hid_usage};
 #[cfg(target_os = "windows")]
 pub use fluxdesk_input::windows_input::{CursorLookup, WindowsCursorCache};
 pub use fluxdesk_input::{KeyMappingMode, MouseCoalescer};
-pub use pipeline::{CursorShapeSink, DecodedFrameSink, LiveStreamHudStats};
+pub use negotiation::build_profile_ladder;
+pub use pipeline::{
+    ClientPipelineParams, CursorShapeSink, DecodedFrameSink, DecoderFactory, EncoderFactory,
+    HostPipelineParams, LiveStreamHudStats, StreamPhase, StreamUiState,
+};
 pub use runtime::EasyTierPeer;
 pub use service::{EngineEvent, FluxDeskEngine};
 pub use session::{ActiveStreamSession, PendingPairRequest};

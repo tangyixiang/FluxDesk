@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use fluxdesk_proto::{
-    ControlMessage, DeviceIdentity, InputEvent, MediaCapabilityAnswer, NodeCapabilities,
-    StreamRequestSpec, VideoCodec,
+    ControlMessage, DeviceIdentity, InputEvent, NodeCapabilities, StreamProfile, StreamRequestSpec,
+    VideoCodec,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::config::{AppConfig, StreamPreset, TransportMode};
@@ -20,7 +20,8 @@ use crate::mux::{
     send_file_over_quic,
 };
 use crate::pipeline::{
-    CursorShapeSink, DecodedFrameSink, LiveStreamHudStats, spawn_client_media_pipeline,
+    ClientPipelineParams, CursorShapeSink, DecodedFrameSink, LiveStreamHudStats, StreamPhase,
+    StreamUiState, spawn_client_media_pipeline,
 };
 use crate::transport::{ForwardSessionGuard, PortForwardBackend, RouteKind, StreamEndpoint};
 
@@ -39,10 +40,11 @@ pub struct ActiveStreamSession {
     pub device_name: String,
     pub session_id: String,
     pub endpoint: StreamEndpoint,
-    pub negotiated: MediaCapabilityAnswer,
+    pub negotiated: StreamProfile,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
+    pub ui_state: watch::Receiver<StreamUiState>,
     pub audio_muted: Arc<AtomicBool>,
     quic_connection: quinn::Connection,
     _stream_guard: ForwardSessionGuard,
@@ -101,6 +103,10 @@ impl ActiveStreamSession {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn snapshot_ui_state(&self) -> StreamUiState {
+        self.ui_state.borrow().clone()
     }
 
     /// Send a file over Stream 2+ of this live QUIC connection paced to <= 20% video budget.
@@ -200,7 +206,6 @@ pub async fn start_stream_session(
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
 ) -> Result<ActiveStreamSession> {
-    let local_caps = client_stream_capabilities(local_caps);
     let (stream_guard, quic_endpoint, mut quic_session, endpoint) = connect_quic_parallel(
         identity,
         device,
@@ -229,11 +234,18 @@ pub async fn start_stream_session(
                 enable_clipboard_sync: preset.clipboard_sync,
                 enable_audio: preset.enable_audio,
             },
+            client_decoders: local_caps.media.decoders.clone(),
+            prefer_compat_mode: cfg.host.compat_mode,
         })
         .await?;
 
-    let negotiated = match quic_session.recv_control().await? {
-        ControlMessage::StreamReady { negotiated, .. } => negotiated,
+    let (session_epoch, negotiated, available_tiers) = match quic_session.recv_control().await? {
+        ControlMessage::StreamReady {
+            session_epoch,
+            active_profile,
+            available_tiers,
+            ..
+        } => (session_epoch, active_profile, available_tiers),
         ControlMessage::StreamFailed { reason, .. } => {
             bail!("remote host failed to prepare stream: {reason}");
         }
@@ -260,30 +272,41 @@ pub async fn start_stream_session(
         route: Some(endpoint.route),
         ..Default::default()
     }));
+    let (ui_state_tx, ui_state_rx) = watch::channel(StreamUiState::initial(
+        StreamPhase::Negotiating,
+        session_epoch,
+        available_tiers,
+        &negotiated,
+    ));
     let quic_connection = quic_session.connection.clone();
     let media_task = spawn_client_media_pipeline(
         quic_session,
-        negotiated.clone(),
-        endpoint.route,
+        ClientPipelineParams::new(
+            negotiated.clone(),
+            session_epoch,
+            available_tiers,
+            endpoint.route,
+            session_id.clone(),
+            frame_sink,
+            cursor_sink,
+            Arc::clone(&hud_stats),
+            Arc::clone(&audio_muted),
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+            ui_state_tx,
+        ),
         input_rx,
         ctrl_cmd_rx,
         clip_rx,
-        session_id.clone(),
-        frame_sink,
-        cursor_sink,
-        Arc::clone(&hud_stats),
-        Arc::clone(&audio_muted),
-        Arc::clone(&ended),
-        Arc::clone(&preempted),
     );
 
     info!(
         "unified QUIC stream active with {} via {:?} ({:?} {}x{}@{})",
         device.hostname,
         endpoint.route,
-        negotiated.selected_codec.codec,
-        negotiated.width,
-        negotiated.height,
+        negotiated.codec,
+        negotiated.encode_width,
+        negotiated.encode_height,
         negotiated.fps
     );
 
@@ -296,6 +319,7 @@ pub async fn start_stream_session(
         input_tx,
         ctrl_cmd_tx,
         hud_stats,
+        ui_state: ui_state_rx,
         audio_muted,
         quic_connection,
         _stream_guard: stream_guard,
@@ -324,7 +348,6 @@ pub async fn promote_stream_to_lan(
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
 ) -> Result<ActiveStreamSession> {
-    let local_caps = client_stream_capabilities(local_caps);
     let lan_addr: SocketAddr = format!("{lan_ipv4}:{}", device.quic_port)
         .parse()
         .with_context(|| format!("invalid LAN promote address {lan_ipv4}:{}", device.quic_port))?;
@@ -366,11 +389,18 @@ pub async fn promote_stream_to_lan(
                 enable_clipboard_sync: preset.clipboard_sync,
                 enable_audio: preset.enable_audio,
             },
+            client_decoders: local_caps.media.decoders.clone(),
+            prefer_compat_mode: cfg.host.compat_mode,
         })
         .await?;
 
-    let negotiated = match quic_session.recv_control().await? {
-        ControlMessage::StreamReady { negotiated, .. } => negotiated,
+    let (session_epoch, negotiated, available_tiers) = match quic_session.recv_control().await? {
+        ControlMessage::StreamReady {
+            session_epoch,
+            active_profile,
+            available_tiers,
+            ..
+        } => (session_epoch, active_profile, available_tiers),
         ControlMessage::StreamFailed { reason, .. } => {
             bail!("LAN promotion rejected by host: {reason}");
         }
@@ -402,21 +432,32 @@ pub async fn promote_stream_to_lan(
         route: Some(RouteKind::LanDirect),
         ..Default::default()
     }));
+    let (ui_state_tx, ui_state_rx) = watch::channel(StreamUiState::initial(
+        StreamPhase::Negotiating,
+        session_epoch,
+        available_tiers,
+        &negotiated,
+    ));
     let quic_connection = quic_session.connection.clone();
     let media_task = spawn_client_media_pipeline(
         quic_session,
-        negotiated.clone(),
-        RouteKind::LanDirect,
+        ClientPipelineParams::new(
+            negotiated.clone(),
+            session_epoch,
+            available_tiers,
+            RouteKind::LanDirect,
+            session_id.to_string(),
+            frame_sink,
+            cursor_sink,
+            Arc::clone(&hud_stats),
+            Arc::clone(&audio_muted),
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+            ui_state_tx,
+        ),
         input_rx,
         ctrl_cmd_rx,
         clip_rx,
-        session_id.to_string(),
-        frame_sink,
-        cursor_sink,
-        Arc::clone(&hud_stats),
-        Arc::clone(&audio_muted),
-        Arc::clone(&ended),
-        Arc::clone(&preempted),
     );
 
     info!(
@@ -433,6 +474,7 @@ pub async fn promote_stream_to_lan(
         input_tx,
         ctrl_cmd_tx,
         hud_stats,
+        ui_state: ui_state_rx,
         audio_muted,
         quic_connection,
         _stream_guard: ForwardSessionGuard::empty(),
@@ -468,16 +510,6 @@ where
         on_progress,
     )
     .await
-}
-
-/// Override `supported_codecs` with the client's available decoders before opening a
-/// remote stream so host negotiation never picks a codec this machine cannot decode.
-fn client_stream_capabilities(mut local_caps: NodeCapabilities) -> NodeCapabilities {
-    let dec_caps = fluxdesk_codec::probe_hardware_decoders();
-    if !dec_caps.is_empty() {
-        local_caps.media.supported_codecs = dec_caps;
-    }
-    local_caps
 }
 
 /// Probe LAN direct (80 ms preference window) vs EasyTier single-UDP forward in parallel.
@@ -670,44 +702,7 @@ fn parse_codec_preference(raw: &str) -> Option<VideoCodec> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "h264" | "h.264" | "avc" => Some(VideoCodec::H264),
         "hevc" | "h265" | "h.265" => Some(VideoCodec::Hevc),
-        "av1" => Some(VideoCodec::Av1),
         "vp9" => Some(VideoCodec::Vp9),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use fluxdesk_proto::{
-        ChromaSubsampling, MediaCapabilityOffer, OsKind, RuntimeVersions, VideoCodecCap,
-    };
-
-    #[test]
-    fn client_stream_capabilities_uses_probed_decoders() {
-        let caps = NodeCapabilities {
-            device_id: "c1".to_string(),
-            hostname: "client".to_string(),
-            os: OsKind::current(),
-            arch: std::env::consts::ARCH.to_string(),
-            control_port: 0,
-            quic_port: 0,
-            host_enabled: true,
-            virtual_display_supported: false,
-            displays: Vec::new(),
-            media: MediaCapabilityOffer {
-                supported_codecs: vec![VideoCodecCap {
-                    codec: VideoCodec::Vp9,
-                    bit_depth: 8,
-                    chroma: ChromaSubsampling::Yuv420,
-                    hardware: true,
-                }],
-                ..Default::default()
-            },
-            lan_addrs: Vec::new(),
-            versions: RuntimeVersions::default(),
-        };
-        let out = client_stream_capabilities(caps);
-        assert_eq!(out.media.supported_codecs, fluxdesk_codec::probe_hardware_decoders());
     }
 }

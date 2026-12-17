@@ -15,7 +15,7 @@ pub fn render_settings(
     let auto_vdisp = snap.config.host.auto_virtual_display;
     let enable_privacy = snap.config.host.enable_privacy_screen;
     let use_sys_svc = snap.config.host.use_system_service;
-    let prefer_direct_hw = snap.config.host.prefer_direct_hw_encoders;
+    let compat_mode = snap.config.host.compat_mode;
     let active_codec = app.drafts.video_codec.as_str();
     let active_transport = app.drafts.transport_mode;
 
@@ -42,18 +42,8 @@ pub fn render_settings(
                             cx,
                         ))
                         .child(editable_field(
-                            "field-control-port",
-                            "控制信道端口 (TLS)",
-                            "39800",
-                            &app.drafts.control_port,
-                            false,
-                            EditField::ControlPort,
-                            app,
-                            cx,
-                        ))
-                        .child(editable_field(
                             "field-quic-port",
-                            "统一 QUIC 媒体端口 (UDP)",
+                            "统一 QUIC 端口 (UDP)",
                             "17900",
                             &app.drafts.quic_port,
                             false,
@@ -131,12 +121,12 @@ pub fn render_settings(
                     cx,
                 ))
                 .child(host_toggle_row(
-                    "toggle-direct-hw-enc",
-                    "优先硬件直连编码 (NVENC / AMF / oneVPL)",
-                    prefer_direct_hw,
+                    "toggle-compat-mode",
+                    "兼容模式 (跳过硬编硬解直连，优先软件保底)",
+                    compat_mode,
                     move |this, _, _, cx| {
                         let mut cfg = this.backend.read_snapshot().config;
-                        cfg.host.prefer_direct_hw_encoders = !prefer_direct_hw;
+                        cfg.host.compat_mode = !compat_mode;
                         this.backend.send(BackendCommand::SaveConfig(cfg));
                         cx.notify();
                     },

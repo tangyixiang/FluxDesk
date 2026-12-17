@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 pub enum RecoveryAction {
     /// Request single retransmission of missing shards (only when RTT < 35 ms).
     SendNack {
-        stream_epoch: u32,
+        session_epoch: u32,
         frame_id: u32,
         missing_bitmap: u64,
     },
     /// Anchor prediction to the latest intact decoded reference frame without emitting an IDR spike.
     SendRpsi {
-        stream_epoch: u32,
+        session_epoch: u32,
         reference_frame_id: u32,
     },
     /// Request throttled IDR keyframe (PLI/FIR).
     RequestKeyFrame {
-        stream_epoch: u32,
+        session_epoch: u32,
         last_good_frame_id: Option<u32>,
     },
 }
@@ -61,7 +61,7 @@ impl RecoveryScheduler {
 
     pub fn on_incomplete_frame(
         &mut self,
-        stream_epoch: u32,
+        session_epoch: u32,
         frame_id: u32,
         missing_bitmap: u64,
         last_good_frame_id: Option<u32>,
@@ -75,7 +75,7 @@ impl RecoveryScheduler {
         {
             self.last_nacked_frame = Some(frame_id);
             return Some(RecoveryAction::SendNack {
-                stream_epoch,
+                session_epoch,
                 frame_id,
                 missing_bitmap,
             });
@@ -92,7 +92,7 @@ impl RecoveryScheduler {
                 if can_rpsi {
                     self.last_rpsi = Some(now);
                     return Some(RecoveryAction::SendRpsi {
-                        stream_epoch,
+                        session_epoch,
                         reference_frame_id: ref_fid,
                     });
                 }
@@ -108,7 +108,7 @@ impl RecoveryScheduler {
         if can_pli {
             self.last_pli = Some(now);
             return Some(RecoveryAction::RequestKeyFrame {
-                stream_epoch,
+                session_epoch,
                 last_good_frame_id,
             });
         }
@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(
             sched.on_incomplete_frame(1, 10, 0b101, Some(9), Duration::from_millis(12), t0),
             Some(RecoveryAction::SendNack {
-                stream_epoch: 1,
+                session_epoch: 1,
                 frame_id: 10,
                 missing_bitmap: 0b101,
             })
@@ -146,7 +146,7 @@ mod tests {
                 t0 + Duration::from_millis(50),
             ),
             Some(RecoveryAction::SendRpsi {
-                stream_epoch: 1,
+                session_epoch: 1,
                 reference_frame_id: 9,
             })
         );
@@ -163,7 +163,7 @@ mod tests {
                 t0 + Duration::from_millis(100),
             ),
             Some(RecoveryAction::RequestKeyFrame {
-                stream_epoch: 1,
+                session_epoch: 1,
                 last_good_frame_id: Some(9),
             })
         );

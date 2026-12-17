@@ -253,12 +253,21 @@ float4 main(VSOut input) : SV_TARGET {
             let res = match frame {
                 DecodedVideoFrame::D3D11(d3d) => self.render_d3d11(d3d),
                 DecodedVideoFrame::CpuNv12 {
+                    y_plane,
+                    uv_plane,
+                    y_stride,
+                    uv_stride,
                     width,
                     height,
-                    data,
                     ..
-                } => self.render_cpu_nv12(*width, *height, data),
-                DecodedVideoFrame::GpuTexture { .. } => return,
+                } => self.render_cpu_nv12(
+                    *width,
+                    *height,
+                    y_plane,
+                    *y_stride,
+                    uv_plane,
+                    *uv_stride,
+                ),
             };
             match res {
                 Ok(()) => {
@@ -418,13 +427,23 @@ float4 main(VSOut input) : SV_TARGET {
             res
         }
 
-        fn render_cpu_nv12(&mut self, width: u32, height: u32, data: &[u8]) -> Result<()> {
+        fn render_cpu_nv12(
+            &mut self,
+            width: u32,
+            height: u32,
+            y_plane: &[u8],
+            y_stride: usize,
+            uv_plane: &[u8],
+            uv_stride: usize,
+        ) -> Result<()> {
             let w = (width & !1).max(2);
             let h = (height & !1).max(2);
-            let y_len = (w as usize) * (h as usize);
-            let expected = y_len * 3 / 2;
-            if data.len() < expected {
-                return Ok(());
+            if y_stride < (w as usize)
+                || uv_stride < (w as usize)
+                || y_plane.len() < y_stride * (h as usize)
+                || uv_plane.len() < uv_stride * ((h / 2) as usize)
+            {
+                anyhow::bail!("invalid CpuNv12 plane stride/length");
             }
             let p = self.pipeline.as_mut().context("video pipeline missing")?;
             p.ensure_cpu_nv12_textures(w, h)?;
@@ -442,11 +461,19 @@ float4 main(VSOut input) : SV_TARGET {
                     mt.Enter();
                 }
                 let upload_res = (|| -> Result<()> {
-                    upload_dynamic_plane(&p.context, y_tex, &data[..y_len], w as usize, h as usize)?;
+                    upload_dynamic_plane(
+                        &p.context,
+                        y_tex,
+                        y_plane,
+                        y_stride,
+                        w as usize,
+                        h as usize,
+                    )?;
                     upload_dynamic_plane(
                         &p.context,
                         uv_tex,
-                        &data[y_len..expected],
+                        uv_plane,
+                        uv_stride,
                         w as usize,
                         (h / 2) as usize,
                     )?;
@@ -832,6 +859,7 @@ float4 main(VSOut input) : SV_TARGET {
         ctx: &ID3D11DeviceContext,
         tex: &ID3D11Texture2D,
         src: &[u8],
+        src_stride: usize,
         row_bytes: usize,
         rows: usize,
     ) -> Result<()> {
@@ -846,7 +874,7 @@ float4 main(VSOut input) : SV_TARGET {
             for r in 0..rows {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        src.as_ptr().add(r * row_bytes),
+                        src.as_ptr().add(r * src_stride),
                         dst_base.add(r * dst_pitch),
                         row_bytes,
                     );
@@ -1418,7 +1446,7 @@ fragment float4 p010_fs(
 
         pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
             let t0 = Instant::now();
-            if let DecodedVideoFrame::GpuTexture {
+            if let DecodedVideoFrame::CvPixelBuffer {
                 raw_ptr,
                 width,
                 height,
@@ -1692,8 +1720,11 @@ impl NativeVideoRenderer {
         match frame {
             #[cfg(target_os = "windows")]
             DecodedVideoFrame::D3D11(f) => self.last_video_size = (f.width.max(1), f.height.max(1)),
-            DecodedVideoFrame::CpuNv12 { width, height, .. }
-            | DecodedVideoFrame::GpuTexture { width, height, .. } => {
+            #[cfg(target_os = "macos")]
+            DecodedVideoFrame::CvPixelBuffer { width, height, .. } => {
+                self.last_video_size = ((*width).max(1), (*height).max(1));
+            }
+            DecodedVideoFrame::CpuNv12 { width, height, .. } => {
                 self.last_video_size = ((*width).max(1), (*height).max(1));
             }
         }

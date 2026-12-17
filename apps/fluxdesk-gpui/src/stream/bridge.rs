@@ -5,7 +5,7 @@ use std::time::Instant;
 use fluxdesk_core::{
     DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, VideoScaleMode,
 };
-use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, InputEvent, MediaCapabilityAnswer};
+use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, InputEvent, StreamProfile};
 use tokio::sync::mpsc;
 
 use super::video_renderer::NativeVideoRenderer;
@@ -15,7 +15,7 @@ use super::video_renderer::NativeVideoRenderer;
 pub struct ActiveStreamMeta {
     pub session_id: String,
     pub device: DeviceSnapshot,
-    pub negotiated: MediaCapabilityAnswer,
+    pub negotiated: StreamProfile,
     pub game_mode: bool,
     pub scale_mode: VideoScaleMode,
     pub route_label: String,
@@ -86,8 +86,8 @@ impl StreamBridge {
             self.scale_mode.store(m.scale_mode.to_u8(), Ordering::Relaxed);
             self.remote_cursor_hidden.store(false, Ordering::Relaxed);
             self.pointer_lock_manual.store(false, Ordering::Relaxed);
-            self.native_host_w.store(m.negotiated.width, Ordering::Relaxed);
-            self.native_host_h.store(m.negotiated.height, Ordering::Relaxed);
+            self.native_host_w.store(m.negotiated.capture_width, Ordering::Relaxed);
+            self.native_host_h.store(m.negotiated.capture_height, Ordering::Relaxed);
         } else {
             self.game_mode.store(false, Ordering::Relaxed);
             self.remote_cursor_hidden.store(false, Ordering::Relaxed);
@@ -167,7 +167,7 @@ impl StreamBridge {
         } else if vw > 0 && vh > 0 {
             (vw, vh)
         } else if let Some(m) = self.active_meta() {
-            (m.negotiated.width, m.negotiated.height)
+            (m.negotiated.capture_width, m.negotiated.capture_height)
         } else {
             return 1.0;
         };
@@ -177,8 +177,8 @@ impl StreamBridge {
         sx.min(sy).clamp(0.35, 1.0)
     }
 
-    /// Directly render decoded video frames onto the DirectComposition bottom swapchain.
-    pub fn emit_frame(&self, frame: &DecodedVideoFrame) {
+    /// Directly render decoded video frames onto the native video swapchain/layer.
+    pub fn emit_frame(&self, frame: &DecodedVideoFrame) -> anyhow::Result<()> {
         if let Ok(mut g) = self.video_renderer.lock() {
             if let Some(renderer) = g.as_mut() {
                 renderer.render_frame(frame);
@@ -191,6 +191,7 @@ impl StreamBridge {
                     .store(renderer.render_p50_us(), Ordering::Relaxed);
             }
         }
+        Ok(())
     }
 
     /// Store latest remote hardware cursor shape and wake the attached stream HWND to refresh it.

@@ -30,7 +30,6 @@ pub enum EditField {
     NetworkSecret,
     Peers,
     DeviceName,
-    ControlPort,
     QuicPort,
     Fps,
     Bitrate,
@@ -119,7 +118,6 @@ pub struct FormDrafts {
     pub network_secret: String,
     pub peers: String,
     pub device_name: String,
-    pub control_port: String,
     pub quic_port: String,
     pub transport_mode: TransportMode,
     pub video_codec: String,
@@ -143,7 +141,6 @@ impl FormDrafts {
             network_secret: cfg.easytier.network_secret.clone(),
             peers: cfg.easytier.effective_peers().join(", "),
             device_name: cfg.device_name.clone().unwrap_or_default(),
-            control_port: cfg.host.control_port.to_string(),
             quic_port: cfg.host.quic_port.to_string(),
             transport_mode: cfg.host.transport_mode,
             video_codec: cfg.stream_defaults.video_codec.clone(),
@@ -202,13 +199,6 @@ impl FormDrafts {
     }
 
     pub fn apply_host_to_config(&self, cfg: &mut AppConfig) -> Result<(), String> {
-        let ctrl_port = self
-            .control_port
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|p| *p >= 1024)
-            .ok_or_else(|| "控制端口须为 1024-65535 之间的整数".to_string())?;
         let quic_port = self
             .quic_port
             .trim()
@@ -216,9 +206,6 @@ impl FormDrafts {
             .ok()
             .filter(|p| *p >= 1024)
             .ok_or_else(|| "QUIC 端口须为 1024-65535 之间的整数".to_string())?;
-        if ctrl_port == quic_port {
-            return Err("控制端口与 QUIC 端口不能相同".to_string());
-        }
 
         let trimmed_name = self.device_name.trim().to_string();
         cfg.device_name = if trimmed_name.is_empty() {
@@ -226,7 +213,6 @@ impl FormDrafts {
         } else {
             Some(trimmed_name)
         };
-        cfg.host.control_port = ctrl_port;
         cfg.host.quic_port = quic_port;
         cfg.host.transport_mode = self.transport_mode;
         Ok(())
@@ -252,7 +238,6 @@ impl FormDrafts {
             EditField::NetworkSecret => Some(&self.network_secret),
             EditField::Peers => Some(&self.peers),
             EditField::DeviceName => Some(&self.device_name),
-            EditField::ControlPort => Some(&self.control_port),
             EditField::QuicPort => Some(&self.quic_port),
             EditField::Fps => Some(&self.fps),
             EditField::Bitrate => Some(&self.bitrate),
@@ -279,7 +264,6 @@ impl FormDrafts {
             EditField::NetworkSecret => Some(&mut self.network_secret),
             EditField::Peers => Some(&mut self.peers),
             EditField::DeviceName => Some(&mut self.device_name),
-            EditField::ControlPort => Some(&mut self.control_port),
             EditField::QuicPort => Some(&mut self.quic_port),
             EditField::Fps => Some(&mut self.fps),
             EditField::Bitrate => Some(&mut self.bitrate),
