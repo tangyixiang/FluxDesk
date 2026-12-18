@@ -91,7 +91,9 @@ pub fn load_cached_capabilities_only(
     let mem_lock = MEM_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = mem_lock.lock() {
         if let Some(cached) = guard.as_ref() {
-            if is_cache_usable(cached, &env_fp.fingerprint) {
+            if cached.schema_version == CACHE_SCHEMA_VERSION
+                && cached.fingerprint == env_fp.fingerprint
+            {
                 return Some(cached.clone());
             }
         }
@@ -291,10 +293,14 @@ fn invoke_probe_child(
     out_file: &Path,
     backend: Option<MediaBackend>,
 ) -> Result<CodecCapabilityCache> {
+    let stderr_file = out_file.with_extension("stderr.log");
     let mut cmd = Command::new(exe);
     cmd.arg("--probe-codecs").arg("--out").arg(out_file);
     if let Some(b) = backend {
         cmd.arg("--backend").arg(backend_cli_name(b));
+    }
+    if let Ok(file) = std::fs::File::create(&stderr_file) {
+        cmd.stderr(std::process::Stdio::from(file));
     }
     #[cfg(target_os = "windows")]
     {
@@ -307,22 +313,45 @@ fn invoke_probe_child(
         .spawn()
         .with_context(|| format!("spawn probe subprocess {}", exe.display()))?;
     let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
+    let mut child_failed: Option<String> = None;
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
-                bail!("probe subprocess exited with {status}");
+                child_failed = Some(format!("probe subprocess exited with {status}"));
             }
             break;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("probe subprocess timed out after {:?}", SUBPROCESS_TIMEOUT);
+            child_failed = Some(format!(
+                "probe subprocess timed out after {:?}",
+                SUBPROCESS_TIMEOUT
+            ));
+            break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    read_cache_file(out_file).context("probe subprocess produced no readable output JSON")
+    let stderr_log = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&stderr_file);
+    if let Some(err_msg) = child_failed {
+        let trimmed = stderr_log.trim();
+        if !trimmed.is_empty() {
+            warn!("codec probe subprocess stderr:\n{trimmed}");
+        }
+        bail!("{err_msg}");
+    }
+
+    let cache =
+        read_cache_file(out_file).context("probe subprocess produced no readable output JSON")?;
+    if !should_persist_cache(&cache) {
+        let trimmed = stderr_log.trim();
+        if !trimmed.is_empty() {
+            warn!("codec probe subprocess diagnostics:\n{trimmed}");
+        }
+    }
+    Ok(cache)
 }
 
 fn all_platform_backends() -> &'static [MediaBackend] {
@@ -603,7 +632,14 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
     }) {
         Ok(enc) => enc,
         Err(err) => {
-            warn!("probe encoder create failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+            warn!(
+                "probe encoder create failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
+            eprintln!(
+                "probe encoder create failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
             return false;
         }
     };
@@ -613,7 +649,14 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
     let mut packet = match enc.encode(&frame, true) {
         Ok(p) => p,
         Err(err) => {
-            warn!("probe encoder encode failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+            warn!(
+                "probe encoder encode failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
+            eprintln!(
+                "probe encoder encode failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
             return false;
         }
     };
@@ -638,25 +681,40 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            warn!("probe encoder second-frame pump failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+                            let msg = format!(
+                                "probe encoder second-frame pump failed: {:?} ({:?}) {}x{}: {}",
+                                codec, backend, width, height, err
+                            );
+                            warn!("{msg}");
+                            eprintln!("{msg}");
                             return false;
                         }
                     }
                 }
             }
             Err(err) => {
-                warn!("probe encoder drain failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+                let msg = format!(
+                    "probe encoder drain failed: {:?} ({:?}) {}x{}: {}",
+                    codec, backend, width, height, err
+                );
+                warn!("{msg}");
+                eprintln!("{msg}");
                 return false;
             }
         }
     }
     let Some(pkt) = packet else {
-        warn!("probe encoder timed out without packet: {:?} ({:?}) {}x{}", codec, backend, width, height);
+        let msg = format!(
+            "probe encoder timed out without packet: {:?} ({:?}) {}x{}",
+            codec, backend, width, height
+        );
+        warn!("{msg}");
+        eprintln!("{msg}");
         return false;
     };
     let valid = pkt.is_keyframe && validate_keyframe_bitstream(codec, &pkt.data);
     if !valid {
-        warn!(
+        let msg = format!(
             "probe encoder produced invalid/non-keyframe packet: {:?} ({:?}) {}x{} is_keyframe={} bytes={}",
             codec,
             backend,
@@ -665,6 +723,8 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
             pkt.is_keyframe,
             pkt.data.len()
         );
+        warn!("{msg}");
+        eprintln!("{msg}");
     }
     valid
 }

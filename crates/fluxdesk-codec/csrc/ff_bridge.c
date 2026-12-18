@@ -249,6 +249,7 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         av_opt_set(ctx->priv_data, "preset", "p1", 0);
         av_opt_set(ctx->priv_data, "tune", "ull", 0);
         av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
+        av_opt_set_int(ctx->priv_data, "delay", 0, 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
         av_opt_set(ctx->priv_data, "rc", "cbr", 0);
         av_opt_set(ctx->priv_data, "repeat_headers", "1", 0);
