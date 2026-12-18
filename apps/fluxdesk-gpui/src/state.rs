@@ -5,9 +5,7 @@ use fluxdesk_core::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
     Devices,
-    Transfers,
     Network,
-    Runtime,
     Settings,
 }
 
@@ -15,9 +13,7 @@ impl ActiveView {
     pub fn title(self) -> &'static str {
         match self {
             Self::Devices => "设备",
-            Self::Transfers => "剪贴板与传输",
-            Self::Network => "EasyTier 网络",
-            Self::Runtime => "运行时与权限",
+            Self::Network => "网络",
             Self::Settings => "设置",
         }
     }
@@ -33,13 +29,10 @@ pub enum EditField {
     QuicPort,
     Fps,
     Bitrate,
-    PacketSize,
-    TransferPath,
     PresetWidth,
     PresetHeight,
     PresetFps,
     PresetBitrate,
-    PresetPacketSize,
 }
 
 #[derive(Debug, Clone)]
@@ -49,12 +42,12 @@ pub struct StreamPresetModalState {
     pub height: String,
     pub fps: String,
     pub bitrate: String,
-    pub packet_size: String,
     pub video_codec: String,
-    pub hdr: bool,
-    pub yuv444: bool,
-    pub game_mode: bool,
+    pub sharpen: bool,
     pub clipboard_sync: bool,
+    pub enable_audio: bool,
+    pub fullscreen: bool,
+    pub use_virtual_display: bool,
 }
 
 impl StreamPresetModalState {
@@ -65,12 +58,12 @@ impl StreamPresetModalState {
             height: preset.height.map(|v| v.to_string()).unwrap_or_default(),
             fps: preset.fps.to_string(),
             bitrate: preset.bitrate_kbps.to_string(),
-            packet_size: preset.packet_size_wan.to_string(),
             video_codec: preset.video_codec.clone(),
-            hdr: preset.hdr,
-            yuv444: preset.yuv444,
-            game_mode: preset.game_mode,
+            sharpen: preset.sharpen,
             clipboard_sync: preset.clipboard_sync,
+            enable_audio: preset.enable_audio,
+            fullscreen: preset.fullscreen,
+            use_virtual_display: preset.display_id.as_deref() == Some("__virtual__"),
         }
     }
 
@@ -94,14 +87,18 @@ impl StreamPresetModalState {
         if let Ok(v) = self.bitrate.trim().parse::<u32>() {
             out.bitrate_kbps = v.clamp(1000, 150000);
         }
-        if let Ok(v) = self.packet_size.trim().parse::<u32>() {
-            out.packet_size_wan = v.clamp(512, 1392);
-        }
         out.video_codec = self.video_codec.clone();
-        out.hdr = self.hdr;
-        out.yuv444 = self.yuv444;
-        out.game_mode = self.game_mode;
+        out.sharpen = self.sharpen;
         out.clipboard_sync = self.clipboard_sync;
+        out.enable_audio = self.enable_audio;
+        out.fullscreen = self.fullscreen;
+        out.display_id = if self.use_virtual_display {
+            Some("__virtual__".to_string())
+        } else if out.display_id.as_deref() == Some("__virtual__") {
+            None
+        } else {
+            out.display_id
+        };
         out
     }
 }
@@ -113,6 +110,11 @@ pub struct FormDrafts {
     pub cursor: usize,
     pub select_all: bool,
     pub device_search: String,
+    pub device_filter_online: bool,
+    pub alert_dismissed: bool,
+    pub transfer_history_open: bool,
+    pub transfer_modal_device: Option<DeviceSnapshot>,
+    pub host_id_copied: bool,
     pub node_mode: EasyTierNodeMode,
     pub network_name: String,
     pub network_secret: String,
@@ -123,9 +125,6 @@ pub struct FormDrafts {
     pub video_codec: String,
     pub fps: String,
     pub bitrate: String,
-    pub packet_size: String,
-    pub transfer_path: String,
-    pub selected_transfer_device_id: Option<String>,
     pub preset_modal: Option<StreamPresetModalState>,
 }
 
@@ -136,6 +135,11 @@ impl FormDrafts {
             cursor: 0,
             select_all: false,
             device_search: String::new(),
+            device_filter_online: false,
+            alert_dismissed: false,
+            transfer_history_open: false,
+            transfer_modal_device: None,
+            host_id_copied: false,
             node_mode: cfg.easytier.node_mode,
             network_name: cfg.easytier.network_name.clone(),
             network_secret: cfg.easytier.network_secret.clone(),
@@ -146,9 +150,6 @@ impl FormDrafts {
             video_codec: cfg.stream_defaults.video_codec.clone(),
             fps: cfg.stream_defaults.fps.to_string(),
             bitrate: cfg.stream_defaults.bitrate_kbps.to_string(),
-            packet_size: cfg.stream_defaults.packet_size_wan.to_string(),
-            transfer_path: String::new(),
-            selected_transfer_device_id: None,
             preset_modal: None,
         }
     }
@@ -205,7 +206,7 @@ impl FormDrafts {
             .parse::<u16>()
             .ok()
             .filter(|p| *p >= 1024)
-            .ok_or_else(|| "QUIC 端口须为 1024-65535 之间的整数".to_string())?;
+            .ok_or_else(|| "连接端口须为 1024-65535 之间的整数".to_string())?;
 
         let trimmed_name = self.device_name.trim().to_string();
         cfg.device_name = if trimmed_name.is_empty() {
@@ -226,9 +227,6 @@ impl FormDrafts {
         if let Ok(v) = self.bitrate.trim().parse::<u32>() {
             cfg.stream_defaults.bitrate_kbps = v.clamp(1000, 150000);
         }
-        if let Ok(v) = self.packet_size.trim().parse::<u32>() {
-            cfg.stream_defaults.packet_size_wan = v.clamp(512, 1392);
-        }
     }
 
     pub fn field_value(&self, field: EditField) -> Option<&str> {
@@ -241,15 +239,10 @@ impl FormDrafts {
             EditField::QuicPort => Some(&self.quic_port),
             EditField::Fps => Some(&self.fps),
             EditField::Bitrate => Some(&self.bitrate),
-            EditField::PacketSize => Some(&self.packet_size),
-            EditField::TransferPath => Some(&self.transfer_path),
             EditField::PresetWidth => self.preset_modal.as_ref().map(|m| m.width.as_str()),
             EditField::PresetHeight => self.preset_modal.as_ref().map(|m| m.height.as_str()),
             EditField::PresetFps => self.preset_modal.as_ref().map(|m| m.fps.as_str()),
             EditField::PresetBitrate => self.preset_modal.as_ref().map(|m| m.bitrate.as_str()),
-            EditField::PresetPacketSize => {
-                self.preset_modal.as_ref().map(|m| m.packet_size.as_str())
-            }
         }
     }
 
@@ -267,13 +260,10 @@ impl FormDrafts {
             EditField::QuicPort => Some(&mut self.quic_port),
             EditField::Fps => Some(&mut self.fps),
             EditField::Bitrate => Some(&mut self.bitrate),
-            EditField::PacketSize => Some(&mut self.packet_size),
-            EditField::TransferPath => Some(&mut self.transfer_path),
             EditField::PresetWidth => self.preset_modal.as_mut().map(|m| &mut m.width),
             EditField::PresetHeight => self.preset_modal.as_mut().map(|m| &mut m.height),
             EditField::PresetFps => self.preset_modal.as_mut().map(|m| &mut m.fps),
             EditField::PresetBitrate => self.preset_modal.as_mut().map(|m| &mut m.bitrate),
-            EditField::PresetPacketSize => self.preset_modal.as_mut().map(|m| &mut m.packet_size),
         }
     }
 

@@ -228,6 +228,15 @@ impl MacOsSckCapturer {
     pub fn new(config: CaptureConfig) -> Result<Self> {
         let has_tcc = unsafe { CGPreflightScreenCaptureAccess() };
         if !has_tcc {
+            let perms = fluxdesk_platform::refresh_permissions_cache();
+            if matches!(
+                perms.screen_recording,
+                fluxdesk_platform::PermissionState::RestartRequired
+            ) {
+                bail!(
+                    "macOS Screen Recording TCC permission was granted, but FluxDesk must be restarted to activate screen capture"
+                );
+            }
             bail!(
                 "macOS Screen Recording TCC permission not granted; enable FluxDesk in System Settings -> Privacy & Security -> Screen & System Audio Recording"
             );

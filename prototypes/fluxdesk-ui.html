@@ -1,948 +1,1912 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>FluxDesk UI Prototype (1:1 GPUI Spec)</title>
-<style>
-  :root {
-    --bg-app: #111317;
-    --bg-sidebar: #16191f;
-    --bg-surface: #1b1f27;
-    --bg-surface-hover: #222731;
-    --bg-input: #13161b;
-    --border: #272d38;
-    --border-strong: #343c4b;
-    --text-primary: #eef1f6;
-    --text-secondary: #98a2b3;
-    --text-muted: #667085;
-    --accent: #3b82f6;
-    --accent-hover: #2563eb;
-    --accent-soft: rgba(59, 130, 246, 0.14);
-    --green: #22c55e;
-    --green-soft: rgba(34, 197, 94, 0.14);
-    --amber: #f59e0b;
-    --amber-soft: rgba(245, 158, 11, 0.14);
-    --red: #ef4444;
-    --red-soft: rgba(239, 68, 68, 0.14);
-    --radius-sm: 6px;
-    --radius-md: 8px;
-    --radius-lg: 10px;
-    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Consolas, monospace;
-  }
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FluxDesk UI Prototype</title>
+  <style>
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    background: #090a0d;
-    color: var(--text-primary);
-    font-family: var(--font-sans);
-    font-size: 13px;
-    line-height: 1.45;
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    -webkit-font-smoothing: antialiased;
-  }
+      --bg-stage: #e9edf3;
+      --bg-app: #f6f7f9;
+      --bg-sidebar: #f0f2f5;
+      --bg-card: #ffffff;
+      --bg-card-hover: #fbfcfe;
+      --bg-subtle: #edf0f5;
+      --bg-input: #ffffff;
+      --bg-popover: rgba(255, 255, 255, 0.94);
+      --bg-pill: rgba(255, 255, 255, 0.90);
 
-  /* Prototype state switcher bar (outside GPUI window) */
-  .proto-toolbar {
-    width: 1040px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 10px;
-    padding: 6px 10px;
-    background: #14171d;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-  .proto-toolbar-actions { display: flex; gap: 6px; }
-  .proto-btn {
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    color: var(--text-secondary);
-    padding: 4px 10px;
-    border-radius: 5px;
-    cursor: pointer;
-    font-size: 12px;
-  }
-  .proto-btn:hover { color: var(--text-primary); border-color: var(--border-strong); }
+      --text-primary: #111827;
+      --text-secondary: #4b5563;
+      --text-muted: #6b7280;
 
-  /* GPUI Window Frame (1040 x 660) */
-  .window {
-    width: 1040px;
-    height: 660px;
-    background: var(--bg-app);
-    border: 1px solid var(--border-strong);
-    border-radius: 12px;
-    display: flex;
-    overflow: hidden;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-    position: relative;
-  }
+      --border: #e2e6ed;
+      --border-strong: #cfd6e2;
 
-  /* Sidebar */
-  .sidebar {
-    width: 216px;
-    background: var(--bg-sidebar);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
-  }
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.10);
+      --accent-text: #ffffff;
 
-  .titlebar-drag {
-    height: 44px;
-    padding: 0 16px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    border-bottom: 1px solid var(--border);
-  }
-  .traffic-lights { display: flex; gap: 6px; margin-right: 6px; }
-  .tl { width: 10px; height: 10px; border-radius: 50%; background: #2c3340; }
-  .brand-name { font-weight: 600; font-size: 13.5px; letter-spacing: 0.2px; }
-  .brand-ver {
-    font-size: 10.5px;
-    font-family: var(--font-mono);
-    color: var(--text-muted);
-    background: var(--bg-app);
-    border: 1px solid var(--border);
-    padding: 1px 5px;
-    border-radius: 4px;
-    margin-left: auto;
-  }
+      --green: #16a34a;
+      --green-soft: rgba(22, 163, 74, 0.11);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.11);
 
-  .nav { padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; flex: 1; }
-  .nav-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    color: var(--text-secondary);
-    cursor: pointer;
-    border: 1px solid transparent;
-    background: transparent;
-    text-align: left;
-    font-size: 13px;
-    width: 100%;
-    transition: background 0.12s, color 0.12s;
-  }
-  .nav-item:hover { background: var(--bg-surface); color: var(--text-primary); }
-  .nav-item.active {
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    border-color: var(--border);
-    font-weight: 500;
-  }
-  .nav-item svg { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }
-  .nav-badge {
-    margin-left: auto;
-    font-size: 11px;
-    font-family: var(--font-mono);
-    color: var(--text-muted);
-  }
+      --shadow-window: 0 24px 60px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.06);
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-popover: 0 14px 36px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.07);
+    }
 
-  .host-footer {
-    padding: 12px;
-    border-top: 1px solid var(--border);
-    background: rgba(17, 19, 23, 0.45);
-  }
-  .host-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 6px;
-  }
-  .host-name { font-size: 12.5px; font-weight: 500; color: var(--text-primary); }
-  .host-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11px;
-    font-family: var(--font-mono);
-    color: var(--text-muted);
-  }
-  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 5px; }
-  .dot.green { background: var(--green); }
-  .dot.amber { background: var(--amber); }
-  .dot.red { background: var(--red); }
+    [data-theme="dark"] {
+      --bg-stage: #090b0f;
+      --bg-app: #111419;
+      --bg-sidebar: #161a21;
+      --bg-card: #1b2028;
+      --bg-card-hover: #212731;
+      --bg-subtle: #232a35;
+      --bg-input: #14181e;
+      --bg-popover: rgba(26, 31, 39, 0.94);
+      --bg-pill: rgba(24, 28, 36, 0.88);
 
-  /* Main Area */
-  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  .topbar {
-    height: 44px;
-    padding: 0 20px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .topbar-title { font-size: 14px; font-weight: 600; }
-  .topbar-controls { display: flex; align-items: center; gap: 8px; }
+      --text-primary: #f3f4f6;
+      --text-secondary: #b6bfcc;
+      --text-muted: #7c8798;
 
-  .content { flex: 1; overflow-y: auto; padding: 18px 20px; }
-  .view { display: none; }
-  .view.active { display: block; }
+      --border: #262d38;
+      --border-strong: #353f4f;
 
-  /* Inputs & Buttons */
-  .input, .select {
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    color: var(--text-primary);
-    border-radius: var(--radius-sm);
-    padding: 6px 10px;
-    font-size: 12.5px;
-    font-family: inherit;
-    outline: none;
-  }
-  .input:focus, .select:focus { border-color: var(--accent); }
-  .input.mono { font-family: var(--font-mono); }
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --accent-text: #ffffff;
 
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 6px 12px;
-    border-radius: var(--radius-sm);
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-    border: 1px solid var(--border);
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    transition: background 0.12s, border-color 0.12s;
-  }
-  .btn:hover { background: var(--bg-surface-hover); border-color: var(--border-strong); }
-  .btn.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
-  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-  .btn.danger { background: var(--red-soft); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
-  .btn.sm { padding: 4px 9px; font-size: 12px; }
-  .btn.icon-only { padding: 6px; width: 28px; height: 28px; }
+      --green: #22c55e;
+      --green-soft: rgba(34, 197, 94, 0.15);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --red: #ef4444;
+      --red-soft: rgba(239, 68, 68, 0.16);
 
-  /* Badges */
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 7px;
-    border-radius: 4px;
-    font-size: 11px;
-    font-family: var(--font-mono);
-    font-weight: 500;
-  }
-  .badge.lan { background: var(--green-soft); color: #4ade80; }
-  .badge.p2p { background: var(--accent-soft); color: #60a5fa; }
-  .badge.relay { background: var(--amber-soft); color: #fbbf24; }
-  .badge.missing { background: var(--red-soft); color: #f87171; }
-  .badge.neutral { background: #232833; color: var(--text-secondary); }
+      --shadow-window: 0 28px 70px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
+      --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    }
 
-  /* Alert Banner */
-  .banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 14px;
-    border-radius: var(--radius-md);
-    border: 1px solid rgba(245, 158, 11, 0.35);
-    background: rgba(245, 158, 11, 0.08);
-    margin-bottom: 16px;
-    font-size: 12.5px;
-    color: #fcd34d;
-  }
-  .banner.hidden { display: none; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg-stage);
+      color: var(--text-primary);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px 20px 28px;
+      gap: 12px;
+      -webkit-font-smoothing: antialiased;
+    }
 
-  /* Device Grid */
-  .device-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-  }
-  .device-card {
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    transition: border-color 0.12s;
-  }
-  .device-card:hover { border-color: var(--border-strong); }
-  .device-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-  .device-id-block { display: flex; align-items: center; gap: 10px; }
-  .os-icon {
-    width: 34px;
-    height: 34px;
-    border-radius: 8px;
-    background: var(--bg-app);
-    border: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-secondary);
-  }
-  .device-name { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
-  .device-sub { font-size: 11.5px; font-family: var(--font-mono); color: var(--text-muted); margin-top: 2px; }
-  .device-metrics {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 8px 10px;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    font-size: 11.5px;
-    font-family: var(--font-mono);
-    color: var(--text-secondary);
-  }
-  .metric-sep { color: var(--border-strong); }
-  .device-actions { display: flex; align-items: center; gap: 8px; }
-  .device-actions .btn.primary { flex: 1; }
+    .proto-bar {
+      width: 100%;
+      max-width: 1180px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 8px 14px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      box-shadow: var(--shadow-card);
+    }
+    .proto-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .proto-label {
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+    .seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      gap: 2px;
+    }
+    .seg button {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .seg button.active {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .proto-chip {
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .proto-chip:hover {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+    .proto-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
 
-  /* Empty State */
-  .empty-state {
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius-lg);
-    padding: 44px 20px;
-    text-align: center;
-    color: var(--text-secondary);
-  }
-  .empty-state.hidden { display: none; }
-  .empty-title { font-size: 14px; font-weight: 500; color: var(--text-primary); margin-bottom: 6px; }
-  .empty-desc { font-size: 12.5px; color: var(--text-muted); margin-bottom: 14px; }
+    /* App Window Shell */
+    .window-frame {
+      width: 100%;
+      max-width: 1180px;
+      height: 730px;
+      background: var(--bg-app);
+      border-radius: 14px;
+      box-shadow: var(--shadow-window);
+      overflow: hidden;
+      display: flex;
+      position: relative;
+    }
 
-  /* Panels & Forms */
-  .panel {
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 16px;
-    margin-bottom: 14px;
-  }
-  .panel-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 12px;
-  }
-  .panel-title { font-size: 13px; font-weight: 600; }
-  .form-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-  }
-  .field { display: flex; flex-direction: column; gap: 5px; }
-  .field.full { grid-column: 1 / -1; }
-  .field label { font-size: 12px; color: var(--text-secondary); }
+    /* Sidebar (3 Menus Only) */
+    .sidebar {
+      width: 212px;
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px 12px 14px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 8px 18px;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 13.5px;
+      font-weight: 500;
+      padding: 9px 11px;
+      border-radius: 9px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .nav-item:hover {
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+    .nav-item.active {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: var(--shadow-card);
+    }
+    .nav-item svg {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      opacity: 0.85;
+    }
+    .nav-item.active svg {
+      color: var(--accent);
+      opacity: 1;
+    }
 
-  /* Segmented Control */
-  .segmented {
-    display: inline-flex;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 2px;
-  }
-  .seg-btn {
-    padding: 4px 12px;
-    border-radius: 4px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12px;
-    cursor: pointer;
-  }
-  .seg-btn.active { background: var(--bg-surface-hover); color: var(--text-primary); font-weight: 500; }
+    .sidebar-footer {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .host-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .host-name-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .dot-online {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      flex-shrink: 0;
+    }
+    .dot-offline {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .host-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .id-chip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-subtle);
+      border-radius: 7px;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .id-chip:hover {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+    .host-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
 
-  /* Tables & Rows */
-  .list-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--border);
-    gap: 12px;
-  }
-  .list-row:last-child { border-bottom: none; padding-bottom: 0; }
-  .list-row:first-child { padding-top: 0; }
+    /* Switch */
+    .switch {
+      position: relative;
+      width: 34px;
+      height: 19px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      border: none;
+      cursor: pointer;
+      transition: background 0.16s ease;
+      flex-shrink: 0;
+    }
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+      transition: transform 0.16s ease;
+    }
+    .switch.on { background: var(--accent); }
+    .switch.on::after { transform: translateX(15px); }
 
-  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--font-mono); }
-  th {
-    text-align: left;
-    color: var(--text-muted);
-    font-weight: 500;
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--border);
-    font-family: var(--font-sans);
-  }
-  td { padding: 8px; border-bottom: 1px solid rgba(39, 45, 56, 0.55); color: var(--text-secondary); }
-  tr:last-child td { border-bottom: none; }
+    /* Main Workspace */
+    .main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .page {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 28px 28px;
+      display: none;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .page.active { display: flex; }
 
-  /* Switch */
-  .switch {
-    width: 34px;
-    height: 19px;
-    background: #2c3340;
-    border-radius: 99px;
-    position: relative;
-    cursor: pointer;
-    border: none;
-    transition: background 0.15s;
-  }
-  .switch.on { background: var(--accent); }
-  .switch::after {
-    content: "";
-    position: absolute;
-    width: 15px;
-    height: 15px;
-    border-radius: 50%;
-    background: #fff;
-    top: 2px;
-    left: 2px;
-    transition: transform 0.15s;
-  }
-  .switch.on::after { transform: translateX(15px); }
+    .page-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .page-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
 
-  /* Progress bar */
-  .progress {
-    height: 5px;
-    background: var(--bg-input);
-    border-radius: 99px;
-    overflow: hidden;
-    width: 140px;
-  }
-  .progress-fill { height: 100%; background: var(--accent); width: 72%; }
+    /* Contextual Alert Banner (only shown when action is needed) */
+    .alert-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--amber-soft);
+      border: 1px solid rgba(217, 119, 6, 0.28);
+      border-radius: 10px;
+      font-size: 13px;
+      color: var(--text-primary);
+    }
+    .alert-banner.hidden { display: none; }
+    .alert-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .alert-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
 
-  /* Modal Overlay */
-  .modal-backdrop {
-    position: absolute;
-    inset: 0;
-    background: rgba(7, 9, 13, 0.72);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    z-index: 50;
-  }
-  .modal-backdrop.open { display: flex; }
-  .modal {
-    width: 400px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-    padding: 18px 20px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
-  }
-  .modal-title { font-size: 14.5px; font-weight: 600; margin-bottom: 8px; }
-  .modal-body { font-size: 12.5px; color: var(--text-secondary); margin-bottom: 16px; }
-  .pin-display {
-    font-family: var(--font-mono);
-    font-size: 28px;
-    letter-spacing: 10px;
-    text-align: center;
-    padding: 12px;
-    margin: 12px 0;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    color: var(--text-primary);
-  }
-  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
-</style>
+    /* Controls & Buttons */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .search-box {
+      flex: 1;
+      max-width: 340px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 0 11px;
+      height: 36px;
+    }
+    .search-box:focus-within {
+      border-color: var(--accent);
+    }
+    .search-box input {
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 13px;
+      width: 100%;
+    }
+    .toolbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      cursor: pointer;
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    .btn:hover {
+      background: var(--bg-subtle);
+      border-color: var(--border-strong);
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+    .btn.primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .btn.ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-secondary);
+    }
+    .btn.ghost:hover {
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+    .btn.danger {
+      background: var(--red-soft);
+      border-color: transparent;
+      color: var(--red);
+    }
+    .btn.sm {
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12.5px;
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
+    .badge.green { background: var(--green-soft); color: var(--green); }
+    .badge.neutral { background: var(--bg-subtle); color: var(--text-secondary); }
+    .badge.accent { background: var(--accent-soft); color: var(--accent); }
+
+    /* Device Grid */
+    .device-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .device-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: var(--shadow-card);
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .device-card:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-card-hover);
+    }
+    .device-card.offline {
+      opacity: 0.68;
+    }
+    .device-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .device-ident {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+    }
+    .os-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .device-name {
+      font-size: 15px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .device-sub {
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+    .device-specs {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .device-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-top: 2px;
+    }
+    .device-actions .connect-btn {
+      flex: 1;
+    }
+
+    /* Card & Form Containers */
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field label {
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+    .field input, .field select {
+      height: 36px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+    }
+    .field input:focus, .field select:focus {
+      border-color: var(--accent);
+    }
+
+    /* Peer Table */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th {
+      text-align: left;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    td {
+      padding: 11px 10px;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+    tr:last-child td { border-bottom: none; }
+
+    /* Settings List */
+    .setting-list {
+      display: flex;
+      flex-direction: column;
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .setting-row:first-child { padding-top: 2px; }
+    .setting-row:last-child { border-bottom: none; padding-bottom: 2px; }
+    .setting-label {
+      font-size: 13.5px;
+      font-weight: 500;
+    }
+    .setting-control {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .setting-control input {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      font-size: 13px;
+      width: 160px;
+    }
+
+    /* Stream Viewport */
+    .stream-view {
+      display: none;
+      width: 100%;
+      height: 100%;
+      position: relative;
+      background: #141923;
+      overflow: hidden;
+      user-select: none;
+    }
+    .stream-view.active { display: block; }
+
+    .remote-canvas {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      background:
+        radial-gradient(circle at 18% 22%, rgba(59, 130, 246, 0.25), transparent 44%),
+        radial-gradient(circle at 82% 76%, rgba(16, 185, 129, 0.16), transparent 46%),
+        linear-gradient(135deg, #1b2230 0%, #10151d 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 46px 40px 28px;
+    }
+    .mock-remote-win {
+      width: 78%;
+      height: 76%;
+      background: rgba(255, 255, 255, 0.96);
+      color: #111827;
+      border-radius: 12px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .mock-remote-title {
+      height: 36px;
+      background: #f1f4f8;
+      border-bottom: 1px solid #e2e6ed;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      font-size: 12px;
+      color: #4b5563;
+    }
+    .mock-remote-body {
+      flex: 1;
+      padding: 20px 24px;
+      display: grid;
+      grid-template-columns: 180px 1fr;
+      gap: 18px;
+    }
+    .mock-col {
+      background: #f6f8fb;
+      border: 1px solid #e6eaf1;
+      border-radius: 8px;
+      padding: 14px;
+      font-size: 12px;
+      color: #374151;
+      line-height: 1.7;
+    }
+
+    /* Fullscreen Top Trigger Zone */
+    .top-hover-zone {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 22px;
+      z-index: 25;
+      display: none;
+    }
+    .stream-view.fullscreen .top-hover-zone { display: block; }
+
+    /* Redesigned 6-Group Floating Bar */
+    .floating-bar-wrap {
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 30;
+      transition: transform 0.22s ease, opacity 0.22s ease;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .stream-view.fullscreen .floating-bar-wrap {
+      transform: translateX(-50%) translateY(-64px);
+      opacity: 0;
+      pointer-events: none;
+    }
+    .stream-view.fullscreen .floating-bar-wrap.revealed,
+    .stream-view.fullscreen .top-hover-zone:hover + .floating-bar-wrap,
+    .stream-view.fullscreen .floating-bar-wrap:hover {
+      transform: translateX(-50%) translateY(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .floating-bar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 8px;
+      background: var(--bg-pill);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      box-shadow: var(--shadow-popover);
+      color: var(--text-primary);
+      font-size: 12.5px;
+    }
+    .bar-grip {
+      padding: 0 4px 0 6px;
+      color: var(--text-muted);
+      cursor: grab;
+      display: inline-flex;
+      align-items: center;
+    }
+    .bar-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 8px 0 2px;
+      font-size: 12px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .bar-divider {
+      width: 1px;
+      height: 16px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+    .bar-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .bar-btn:hover { background: var(--bg-subtle); }
+    .bar-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .bar-btn.disconnect {
+      color: var(--red);
+    }
+    .bar-btn.disconnect:hover {
+      background: var(--red-soft);
+    }
+
+    .collapsed-pill {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      background: var(--bg-pill);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      box-shadow: var(--shadow-popover);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      cursor: pointer;
+    }
+    .floating-bar-wrap.collapsed .floating-bar { display: none; }
+    .floating-bar-wrap.collapsed .collapsed-pill { display: inline-flex; }
+
+    /* Popover Panels inside Stream */
+    .stream-popover {
+      position: absolute;
+      top: 46px;
+      width: 312px;
+      background: var(--bg-popover);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow-popover);
+      padding: 14px;
+      display: none;
+      flex-direction: column;
+      gap: 12px;
+      color: var(--text-primary);
+    }
+    .stream-popover.open { display: flex; }
+    .pop-section {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .pop-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-secondary);
+      font-size: 12px;
+      padding: 4px 9px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--border-strong); color: var(--text-primary); }
+    .chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .pop-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+
+    /* Stream Diagnostics HUD */
+    .hud-card {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      width: 220px;
+      background: var(--bg-popover);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+      box-shadow: var(--shadow-popover);
+      font-size: 12px;
+      color: var(--text-primary);
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      font-variant-numeric: tabular-nums;
+      z-index: 20;
+    }
+    .hud-card.open { display: flex; }
+    .hud-line {
+      display: flex;
+      justify-content: space-between;
+      color: var(--text-secondary);
+    }
+    .hud-line strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    /* Slide-over / Modal Dialogs */
+    .backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.36);
+      backdrop-filter: blur(2px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 20px;
+    }
+    .backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 440px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-popover);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      color: var(--text-primary);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .modal-title {
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .modal-foot {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding-top: 4px;
+    }
+
+    /* Transfer Drawer inside Device Page / Modal */
+    .drop-zone {
+      border: 1.5px dashed var(--border-strong);
+      border-radius: 10px;
+      padding: 18px 14px;
+      text-align: center;
+      background: var(--bg-subtle);
+      font-size: 13px;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .drop-zone:hover { border-color: var(--accent); color: var(--accent); }
+    .transfer-item {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-app);
+      font-size: 12.5px;
+    }
+    .transfer-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .progress-track {
+      height: 5px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+    }
+
+    .pin-code {
+      font-family: var(--font-mono);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.25em;
+      text-align: center;
+      padding: 14px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+
+    @media (max-width: 860px) {
+      .device-grid, .form-grid { grid-template-columns: 1fr; }
+      .sidebar { width: 180px; }
+    }
+  </style>
 </head>
 <body>
 
-<div class="proto-toolbar">
-  <span>FluxDesk 1:1 GPUI 交互原型 (1040 x 660)</span>
-  <div class="proto-toolbar-actions">
-    <button class="proto-btn" onclick="toggleUnconfiguredState()">切换: 未配置网络态</button>
-    <button class="proto-btn" onclick="openModal('pair-approval-modal')">预览: 被控端配对授权弹窗</button>
-    <button class="proto-btn" onclick="openModal('preset-modal')">预览: 画质预设弹窗</button>
+  <!-- Prototype Preview Switcher -->
+  <div class="proto-bar">
+    <div class="proto-group">
+      <span class="proto-label">预览模式</span>
+      <div class="seg">
+        <button id="mode-main-btn" class="active" onclick="setMode('main')">主界面</button>
+        <button id="mode-stream-btn" onclick="setMode('stream')">串流悬浮栏</button>
+      </div>
+      <span class="proto-label" style="margin-left:8px;">主题</span>
+      <div class="seg">
+        <button id="theme-light-btn" class="active" onclick="setTheme('light')">浅色</button>
+        <button id="theme-dark-btn" onclick="setTheme('dark')">深色</button>
+      </div>
+    </div>
+    <div class="proto-group">
+      <span class="proto-label">状态演示</span>
+      <button id="demo-alert-btn" class="proto-chip" onclick="toggleAlertBanner()">异常提醒横幅</button>
+      <button class="proto-chip" onclick="openModal('pair-modal')">配对弹窗</button>
+      <button id="demo-fs-btn" class="proto-chip" style="display:none;" onclick="toggleFullscreen()">全屏模式</button>
+    </div>
   </div>
-</div>
 
-<div class="window">
-  <!-- Left Sidebar -->
-  <aside class="sidebar">
-    <div class="titlebar-drag">
-      <div class="traffic-lights">
-        <span class="tl"></span><span class="tl"></span><span class="tl"></span>
-      </div>
-      <span class="brand-name">FluxDesk</span>
-      <span class="brand-ver">v0.1</span>
+  <!-- Desktop App Frame -->
+  <div class="window-frame">
+
+    <!-- MAIN APP VIEW -->
+    <div id="main-app-shell" style="display:flex; width:100%; height:100%;">
+      <!-- Left Sidebar: 3 Core Menus Only -->
+      <aside class="sidebar">
+        <div>
+          <div class="brand">
+            <div class="brand-mark">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                <path d="M8 21h8M12 17v4"></path>
+              </svg>
+            </div>
+            <span class="brand-name">FluxDesk</span>
+          </div>
+
+          <nav class="nav-list">
+            <button class="nav-item active" data-tab="devices" onclick="switchTab('devices')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="13" rx="2"></rect>
+                <path d="M7 21h10M12 17v4"></path>
+              </svg>
+              设备
+            </button>
+            <button class="nav-item" data-tab="network" onclick="switchTab('network')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="5" r="3"></circle>
+                <circle cx="5" cy="19" r="3"></circle>
+                <circle cx="19" cy="19" r="3"></circle>
+                <path d="M10.4 7.5 6.6 16.5M13.6 7.5l3.8 9M8 19h8"></path>
+              </svg>
+              网络
+            </button>
+            <button class="nav-item" data-tab="settings" onclick="switchTab('settings')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path>
+              </svg>
+              设置
+            </button>
+          </nav>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="host-row">
+            <div class="host-name-wrap">
+              <span class="dot-online"></span>
+              <span class="host-name">PCGR1052</span>
+            </div>
+            <button class="switch on" title="允许被控" onclick="this.classList.toggle('on')"></button>
+          </div>
+          <button class="id-chip" onclick="copyHostId(this)">
+            <span>ID: 3029 0648</span>
+            <span>复制</span>
+          </button>
+          <div class="host-meta-row">
+            <span>被控服务已开启</span>
+            <span>17900</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Pages -->
+      <main class="main">
+        <!-- TAB 1: DEVICES (Includes File Transfer & Contextual Alert) -->
+        <section id="tab-devices" class="page active">
+          <div class="page-header">
+            <h1 class="page-title">设备</h1>
+            <button class="btn sm" onclick="openTransferModal('近期传输')">
+              传输记录
+              <span class="badge accent">1</span>
+            </button>
+          </div>
+
+          <!-- Shown only when a permission / firewall action is genuinely missing -->
+          <div id="context-alert" class="alert-banner hidden">
+            <div class="alert-left">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="2.2">
+                <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"></path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+              <span>Windows 防火墙尚未放行连接端口，可能导致直连失败。</span>
+            </div>
+            <div class="alert-actions">
+              <button class="btn sm primary" onclick="toggleAlertBanner()">立即放行</button>
+              <button class="btn sm ghost" onclick="toggleAlertBanner()">忽略</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="search-box">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.35-4.35"></path>
+              </svg>
+              <input id="device-search" type="text" placeholder="搜索设备名称或 IP..." oninput="filterDevices()" />
+            </div>
+            <div class="toolbar-right">
+              <div class="seg">
+                <button class="active" onclick="setFilter(this, 'all')">全部</button>
+                <button onclick="setFilter(this, 'online')">在线</button>
+              </div>
+              <button class="btn sm" onclick="this.textContent='已刷新'; setTimeout(()=>this.textContent='刷新', 900)">刷新</button>
+            </div>
+          </div>
+
+          <div class="device-grid" id="device-grid">
+            <div class="device-card" data-status="online" data-name="desktop-n9568o6 10.126.126.12">
+              <div class="device-top">
+                <div class="device-ident">
+                  <div class="os-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <rect x="3" y="4" width="18" height="12" rx="2"></rect>
+                      <path d="M8 20h8M12 16v4"></path>
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="device-name">DESKTOP-N9568O6</div>
+                    <div class="device-sub">10.126.126.12</div>
+                  </div>
+                </div>
+                <span class="badge green"><span class="dot-online"></span>直连 14 ms</span>
+              </div>
+              <div class="device-specs">
+                <span>Windows</span>
+                <span>2560 x 1440</span>
+                <span>双屏可用</span>
+              </div>
+              <div class="device-actions">
+                <button class="btn primary connect-btn" onclick="setMode('stream')">连接</button>
+                <button class="btn" onclick="openTransferModal('DESKTOP-N9568O6')">传文件</button>
+                <button class="btn" onclick="openPresetModal('DESKTOP-N9568O6')">预设</button>
+              </div>
+            </div>
+
+            <div class="device-card" data-status="online" data-name="macbook-pro 192.168.1.48">
+              <div class="device-top">
+                <div class="device-ident">
+                  <div class="os-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9H4V6Z"></path>
+                      <path d="M2 17h20"></path>
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="device-name">MacBook-Pro</div>
+                    <div class="device-sub">192.168.1.48</div>
+                  </div>
+                </div>
+                <span class="badge green"><span class="dot-online"></span>局域网 2 ms</span>
+              </div>
+              <div class="device-specs">
+                <span>macOS</span>
+                <span>3024 x 1964</span>
+                <span>原生屏幕</span>
+              </div>
+              <div class="device-actions">
+                <button class="btn primary connect-btn" onclick="setMode('stream')">连接</button>
+                <button class="btn" onclick="openTransferModal('MacBook-Pro')">传文件</button>
+                <button class="btn" onclick="openPresetModal('MacBook-Pro')">预设</button>
+              </div>
+            </div>
+
+            <div class="device-card" data-status="online" data-name="surface-laptop 10.126.126.21">
+              <div class="device-top">
+                <div class="device-ident">
+                  <div class="os-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <rect x="3" y="4" width="18" height="12" rx="2"></rect>
+                      <path d="M8 20h8M12 16v4"></path>
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="device-name">Surface-Laptop</div>
+                    <div class="device-sub">10.126.126.21</div>
+                  </div>
+                </div>
+                <span class="badge green"><span class="dot-online"></span>直连 21 ms</span>
+              </div>
+              <div class="device-specs">
+                <span>Windows</span>
+                <span>3000 x 2000</span>
+                <span>3:2 原生</span>
+              </div>
+              <div class="device-actions">
+                <button class="btn primary connect-btn" onclick="setMode('stream')">连接</button>
+                <button class="btn" onclick="openTransferModal('Surface-Laptop')">传文件</button>
+                <button class="btn" onclick="openPresetModal('Surface-Laptop')">预设</button>
+              </div>
+            </div>
+
+            <div class="device-card offline" data-status="offline" data-name="workstation-3090 10.126.126.8">
+              <div class="device-top">
+                <div class="device-ident">
+                  <div class="os-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <rect x="3" y="4" width="18" height="12" rx="2"></rect>
+                      <path d="M8 20h8M12 16v4"></path>
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="device-name">Workstation-3090</div>
+                    <div class="device-sub">10.126.126.8</div>
+                  </div>
+                </div>
+                <span class="badge neutral"><span class="dot-offline"></span>离线</span>
+              </div>
+              <div class="device-specs">
+                <span>Windows</span>
+                <span>3840 x 2160</span>
+                <span>上次在线: 昨天</span>
+              </div>
+              <div class="device-actions">
+                <button class="btn connect-btn" disabled>设备离线</button>
+                <button class="btn" onclick="openPresetModal('Workstation-3090')">预设</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: NETWORK -->
+        <section id="tab-network" class="page">
+          <div class="page-header">
+            <h1 class="page-title">网络</h1>
+            <span class="badge green"><span class="dot-online"></span>已组网 · 10.126.126.15</span>
+          </div>
+
+          <div class="card">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+              <span class="card-title">组网配置</span>
+              <div class="seg">
+                <button class="active" onclick="selectSeg(this)">公共节点</button>
+                <button onclick="selectSeg(this)">自建节点</button>
+              </div>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label>网络名称</label>
+                <input type="text" value="fluxdesk-office" />
+              </div>
+              <div class="field">
+                <label>网络密码</label>
+                <input type="password" value="••••••••" />
+              </div>
+              <div class="field">
+                <label>节点地址（可选）</label>
+                <input type="text" value="tcp://public.easytier.top:11010" />
+              </div>
+            </div>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+              <button class="btn">断开网络</button>
+              <button class="btn primary">保存并连接</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">在线节点</div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设备名</th>
+                    <th>虚拟 IP</th>
+                    <th>传输方式</th>
+                    <th>延迟</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>DESKTOP-N9568O6</td>
+                    <td style="font-family:var(--font-mono);">10.126.126.12</td>
+                    <td>P2P 直连</td>
+                    <td>14 ms</td>
+                    <td><span class="badge green">正常</span></td>
+                  </tr>
+                  <tr>
+                    <td>Surface-Laptop</td>
+                    <td style="font-family:var(--font-mono);">10.126.126.21</td>
+                    <td>P2P 直连</td>
+                    <td>21 ms</td>
+                    <td><span class="badge green">正常</span></td>
+                  </tr>
+                  <tr>
+                    <td>Server-SH</td>
+                    <td style="font-family:var(--font-mono);">10.126.126.30</td>
+                    <td>中继转发</td>
+                    <td>46 ms</td>
+                    <td><span class="badge neutral">中继</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: SETTINGS (Clean, User-Facing Only) -->
+        <section id="tab-settings" class="page">
+          <div class="page-header">
+            <h1 class="page-title">设置</h1>
+          </div>
+
+          <div class="card">
+            <div class="card-title">外观</div>
+            <div class="setting-list">
+              <div class="setting-row">
+                <span class="setting-label">界面主题</span>
+                <div class="seg">
+                  <button id="set-theme-light" class="active" onclick="setTheme('light')">浅色</button>
+                  <button id="set-theme-dark" onclick="setTheme('dark')">深色</button>
+                  <button onclick="setTheme('light')">跟随系统</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">被控与桌面</div>
+            <div class="setting-list">
+              <div class="setting-row">
+                <span class="setting-label">本机名称</span>
+                <div class="setting-control">
+                  <input type="text" value="PCGR1052" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">允许其他设备控制</span>
+                <button class="switch on" onclick="this.classList.toggle('on')"></button>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">连接端口</span>
+                <div class="setting-control">
+                  <input type="text" value="17900" style="width:96px; font-family:var(--font-mono);" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">无显示器时自动启用虚拟屏</span>
+                <button class="switch on" onclick="this.classList.toggle('on')"></button>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">被控时默认开启隐私屏</span>
+                <button class="switch" onclick="this.classList.toggle('on')"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">默认画质与体验</div>
+            <div class="setting-list">
+              <div class="setting-row">
+                <span class="setting-label">优先编码</span>
+                <div class="seg">
+                  <button class="active" onclick="selectSeg(this)">自动</button>
+                  <button onclick="selectSeg(this)">HEVC</button>
+                  <button onclick="selectSeg(this)">H.264</button>
+                  <button onclick="selectSeg(this)">VP9</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">默认分辨率</span>
+                <div class="seg">
+                  <button class="active" onclick="selectSeg(this)">跟随屏幕</button>
+                  <button onclick="selectSeg(this)">4K</button>
+                  <button onclick="selectSeg(this)">2K</button>
+                  <button onclick="selectSeg(this)">1080p</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">文字锐利增强</span>
+                <button class="switch on" onclick="this.classList.toggle('on')"></button>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">同步剪切板</span>
+                <button class="switch on" onclick="this.classList.toggle('on')"></button>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">传输系统声音</span>
+                <button class="switch on" onclick="this.classList.toggle('on')"></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">系统连接检查</div>
+            <div class="setting-list">
+              <div class="setting-row">
+                <span class="setting-label">防火墙放行状态</span>
+                <div class="setting-control">
+                  <span class="badge green">已放行</span>
+                  <button class="btn sm" onclick="this.textContent='检查正常'">重新检查</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">系统权限状态</span>
+                <div class="setting-control">
+                  <span class="badge green">已就绪</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
     </div>
 
-    <nav class="nav">
-      <button class="nav-item active" data-view="devices" onclick="switchView('devices', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-        <span>设备</span>
-        <span class="nav-badge" id="nav-device-count">3</span>
-      </button>
-      <button class="nav-item" data-view="transfers" onclick="switchView('transfers', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-        <span>剪贴板与传输</span>
-      </button>
-      <button class="nav-item" data-view="network" onclick="switchView('network', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M10.5 7.5 6.5 16.5M13.5 7.5l4 9"/></svg>
-        <span>EasyTier 网络</span>
-      </button>
-      <button class="nav-item" data-view="runtime" onclick="switchView('runtime', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-        <span>运行时与权限</span>
-      </button>
-      <button class="nav-item" data-view="settings" onclick="switchView('settings', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span>设置</span>
-      </button>
-    </nav>
+    <!-- STREAM VIEWPORT & REDESIGNED 6-GROUP FLOATING BAR -->
+    <div id="stream-view" class="stream-view">
+      <div class="top-hover-zone" title="移动至此展开控制栏"></div>
 
-    <div class="host-footer">
-      <div class="host-row">
-        <span class="host-name">MacBook-Pro (本机)</span>
-        <button class="switch on" id="host-switch" onclick="this.classList.toggle('on')" title="被控服务开关"></button>
-      </div>
-      <div class="host-meta">
-        <span><span class="dot green"></span>被控 :47989</span>
-        <span>no-tun</span>
-      </div>
-    </div>
-  </aside>
+      <div id="floating-bar-wrap" class="floating-bar-wrap">
+        <div class="floating-bar">
+          <span class="bar-grip" title="拖动位置">
+            <svg width="12" height="14" viewBox="0 0 12 16" fill="currentColor">
+              <circle cx="3" cy="4" r="1.2"></circle><circle cx="8" cy="4" r="1.2"></circle>
+              <circle cx="3" cy="8" r="1.2"></circle><circle cx="8" cy="8" r="1.2"></circle>
+              <circle cx="3" cy="12" r="1.2"></circle><circle cx="8" cy="12" r="1.2"></circle>
+            </svg>
+          </span>
 
-  <!-- Main Workspace -->
-  <main class="main">
-    <header class="topbar">
-      <span class="topbar-title" id="topbar-title">设备</span>
-      <div class="topbar-controls" id="devices-topbar-controls">
-        <input class="input" style="width: 180px;" placeholder="搜索设备名或 IP">
-        <button class="btn sm" onclick="alert('已触发局域网 mDNS + EasyTier RPC 刷新')">刷新</button>
-      </div>
-    </header>
-
-    <div class="content">
-      <!-- VIEW 1: DEVICES -->
-      <section class="view active" id="view-devices">
-        <div class="banner hidden" id="unconfigured-banner">
-          <span>EasyTier 网络尚未配置，当前仅发现局域网设备。</span>
-          <button class="btn sm primary" onclick="switchView('network', document.querySelector('[data-view=network]'))">配置节点</button>
-        </div>
-
-        <div class="device-grid" id="device-grid">
-          <div class="device-card">
-            <div class="device-top">
-              <div class="device-id-block">
-                <div class="os-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5L10.5 4.4V11.5H3V5.5ZM11.5 4.3L21 3V11.5H11.5V4.3ZM3 12.5H10.5V19.6L3 18.5V12.5ZM11.5 12.5H21V21L11.5 19.7V12.5Z"/></svg>
-                </div>
-                <div>
-                  <div class="device-name">Workstation-Win11</div>
-                  <div class="device-sub">Windows 11 · Slot 1 (:48089)</div>
-                </div>
-              </div>
-              <span class="badge lan">LAN</span>
-            </div>
-            <div class="device-metrics">
-              <span>192.168.1.42</span>
-              <span class="metric-sep">|</span>
-              <span>0.7 ms</span>
-              <span class="metric-sep">|</span>
-              <span>0.0% 丢包</span>
-            </div>
-            <div class="device-actions">
-              <button class="btn primary" onclick="alert('正在拉起 Moonlight 直连 Workstation-Win11 (192.168.1.42:48089)...')">连接桌面</button>
-              <button class="btn icon-only" title="画质预设" onclick="openModal('preset-modal')">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
-              </button>
-            </div>
+          <div class="bar-status">
+            <span class="dot-online"></span>
+            <span>DESKTOP-N9568O6</span>
+            <span style="color:var(--text-muted); font-weight:500;">14 ms · 60 fps</span>
           </div>
 
-          <div class="device-card">
-            <div class="device-top">
-              <div class="device-id-block">
-                <div class="os-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5L10.5 4.4V11.5H3V5.5ZM11.5 4.3L21 3V11.5H11.5V4.3ZM3 12.5H10.5V19.6L3 18.5V12.5ZM11.5 12.5H21V21L11.5 19.7V12.5Z"/></svg>
-                </div>
-                <div>
-                  <div class="device-name">Home-RTX4080</div>
-                  <div class="device-sub">Windows 11 · Slot 2 (:48189)</div>
-                </div>
-              </div>
-              <span class="badge p2p">P2P</span>
-            </div>
-            <div class="device-metrics">
-              <span>10.144.144.3</span>
-              <span class="metric-sep">|</span>
-              <span>16.4 ms</span>
-              <span class="metric-sep">|</span>
-              <span>0.0% 丢包</span>
-            </div>
-            <div class="device-actions">
-              <button class="btn primary" onclick="alert('正在通过 EasyTier RPC 动态映射并拉起 Moonlight...')">连接桌面</button>
-              <button class="btn icon-only" title="画质预设" onclick="openModal('preset-modal')">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
-              </button>
-            </div>
-          </div>
+          <div class="bar-divider"></div>
 
-          <div class="device-card">
-            <div class="device-top">
-              <div class="device-id-block">
-                <div class="os-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3"/></svg>
-                </div>
-                <div>
-                  <div class="device-name">Studio-M4-Max</div>
-                  <div class="device-sub">macOS arm64 · 未配对</div>
-                </div>
-              </div>
-              <span class="badge relay">Relay</span>
-            </div>
-            <div class="device-metrics">
-              <span>10.144.144.8</span>
-              <span class="metric-sep">|</span>
-              <span>41.2 ms</span>
-              <span class="metric-sep">|</span>
-              <span>虚拟屏支持</span>
-            </div>
-            <div class="device-actions">
-              <button class="btn" style="flex:1" onclick="openModal('pair-approval-modal')">一键配对</button>
-              <button class="btn icon-only" title="画质预设" onclick="openModal('preset-modal')">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
-              </button>
-            </div>
-          </div>
+          <button class="bar-btn" data-pop="pop-display" onclick="togglePopover('pop-display', this)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <path d="M8 21h8M12 17v4"></path>
+            </svg>
+            显示与画质
+          </button>
+
+          <button class="bar-btn" data-pop="pop-input" onclick="togglePopover('pop-input', this)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="6" width="20" height="12" rx="2"></rect>
+              <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"></path>
+            </svg>
+            键鼠
+          </button>
+
+          <button id="mute-btn" class="bar-btn" onclick="toggleMute(this)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            </svg>
+            声音
+          </button>
+
+          <button class="bar-btn" data-pop="pop-more" onclick="togglePopover('pop-more', this)">
+            更多
+          </button>
+
+          <div class="bar-divider"></div>
+
+          <button id="fs-btn" class="bar-btn" onclick="toggleFullscreen()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
+            </svg>
+            全屏
+          </button>
+
+          <button class="bar-btn" onclick="collapseBar(true)">收起</button>
+          <button class="bar-btn disconnect" onclick="setMode('main')">断开</button>
         </div>
 
-        <div class="empty-state hidden" id="empty-devices">
-          <div class="empty-title">暂无在线设备</div>
-          <div class="empty-desc">配置 EasyTier 节点加入同一网络，或在局域网内启动另一台 FluxDesk。</div>
-          <button class="btn primary" onclick="switchView('network', document.querySelector('[data-view=network]'))">配置 EasyTier 网络</button>
-        </div>
-      </section>
+        <button class="collapsed-pill" onclick="collapseBar(false)">
+          <span class="dot-online"></span>
+          <span>14 ms</span>
+          <span style="color:var(--text-muted);">展开</span>
+        </button>
 
-      <!-- VIEW 2: TRANSFERS & CLIPBOARD -->
-      <section class="view" id="view-transfers">
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">双向剪贴板同步</span>
+        <!-- Display & Quality Popover -->
+        <div id="pop-display" class="stream-popover" style="left: 90px;">
+          <div class="pop-section">
+            <div class="pop-label">显示器</div>
+            <div class="chip-group">
+              <button class="chip active" onclick="selectChip(this)">主屏 (3000x2000)</button>
+              <button class="chip" onclick="selectChip(this)">扩展屏 2</button>
+              <button class="chip" onclick="selectChip(this)">虚拟屏</button>
+            </div>
+          </div>
+          <div class="pop-section">
+            <div class="pop-label">分辨率</div>
+            <div class="chip-group">
+              <button class="chip active" onclick="selectChip(this)">原生 (3000x2000)</button>
+              <button class="chip" onclick="selectChip(this)">4K</button>
+              <button class="chip" onclick="selectChip(this)">2K</button>
+              <button class="chip" onclick="selectChip(this)">1080p</button>
+            </div>
+          </div>
+          <div class="pop-section">
+            <div class="pop-label">帧率与码率</div>
+            <div class="chip-group">
+              <button class="chip" onclick="selectChip(this)">30 fps</button>
+              <button class="chip active" onclick="selectChip(this)">60 fps</button>
+              <button class="chip" onclick="selectChip(this)">120 fps</button>
+            </div>
+            <div class="chip-group">
+              <button class="chip" onclick="selectChip(this)">15 Mbps</button>
+              <button class="chip active" onclick="selectChip(this)">25 Mbps</button>
+              <button class="chip" onclick="selectChip(this)">45 Mbps</button>
+              <button class="chip" onclick="selectChip(this)">60 Mbps</button>
+            </div>
+          </div>
+          <div class="pop-section">
+            <div class="pop-label">缩放比例</div>
+            <div class="chip-group">
+              <button class="chip active" onclick="selectChip(this)">适应窗口</button>
+              <button class="chip" onclick="selectChip(this)">1:1 原始像素</button>
+              <button class="chip" onclick="selectChip(this)">铺满画面</button>
+            </div>
+          </div>
+          <div class="pop-row">
+            <span>文字锐利增强</span>
             <button class="switch on" onclick="this.classList.toggle('on')"></button>
           </div>
-          <div class="list-row">
-            <span style="color: var(--text-secondary)">同步范围</span>
-            <span style="font-family: var(--font-mono); color: var(--text-muted)">仅活动串流会话期间</span>
-          </div>
-          <div class="list-row">
-            <span style="color: var(--text-secondary)">最近同步</span>
-            <span style="font-family: var(--font-mono); color: var(--text-muted)">暂无活动会话</span>
+          <div class="pop-row">
+            <span>兼容模式</span>
+            <button class="switch" onclick="this.classList.toggle('on')"></button>
           </div>
         </div>
 
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">文件传输</span>
-            <button class="btn sm primary">发送文件</button>
-          </div>
-          <div class="list-row">
-            <div>
-              <div>release-notes.pdf</div>
-              <div style="font-size:11.5px; color:var(--text-muted); font-family:var(--font-mono)">24.8 MB -> Workstation-Win11</div>
-            </div>
-            <div style="display:flex; align-items:center; gap:10px;">
-              <div class="progress"><div class="progress-fill"></div></div>
-              <span class="badge p2p">72%</span>
-            </div>
-          </div>
-          <div class="list-row">
-            <div>
-              <div>config-backup.toml</div>
-              <div style="font-size:11.5px; color:var(--text-muted); font-family:var(--font-mono)">4.2 KB &lt;- Home-RTX4080</div>
-            </div>
-            <span class="badge lan">SHA256 已校验</span>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 3: NETWORK -->
-      <section class="view" id="view-network">
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">EasyTier 组网配置 (--no-tun)</span>
-            <div class="segmented" id="node-mode-seg">
-              <button class="seg-btn active" onclick="selectSeg(this)">公共节点</button>
-              <button class="seg-btn" onclick="selectSeg(this)">自建节点</button>
-              <button class="seg-btn" onclick="selectSeg(this)">混合</button>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div class="field">
-              <label>网络名称</label>
-              <input class="input mono" value="fluxdesk-home" placeholder="network_name">
-            </div>
-            <div class="field">
-              <label>网络密钥</label>
-              <input class="input mono" type="password" value="••••••••••••" placeholder="network_secret">
-            </div>
-            <div class="field full">
-              <label>节点地址 (每行一条)</label>
-              <input class="input mono" value="tcp://public.easytier.top:11010, udp://public.easytier.top:11010">
-            </div>
-          </div>
-          <div style="margin-top:12px; display:flex; justify-content:flex-end; gap:8px;">
-            <button class="btn">断开</button>
-            <button class="btn primary">保存并连接</button>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">EasyTier 节点遥测 (RPC 实时数据)</span>
-            <span class="badge lan">RPC :15888</span>
-          </div>
-          <table>
-            <thead>
-              <tr><th>主机名</th><th>虚拟 IP</th><th>路径</th><th>延迟</th><th>丢包</th><th>收 / 发</th></tr>
-            </thead>
-            <tbody>
-              <tr><td>Home-RTX4080</td><td>10.144.144.3</td><td>p2p</td><td>16.4 ms</td><td>0.0%</td><td>128 MB / 4.2 MB</td></tr>
-              <tr><td>Studio-M4-Max</td><td>10.144.144.8</td><td>relay</td><td>41.2 ms</td><td>0.0%</td><td>1.8 MB / 640 KB</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- VIEW 4: RUNTIME & PERMISSIONS -->
-      <section class="view" id="view-runtime">
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">托管运行时</span>
-            <button class="btn sm">立即检查更新</button>
-          </div>
-          <div class="list-row">
-            <div>
-              <div>EasyTier</div>
-              <div style="font-size:11.5px; color:var(--text-muted); font-family:var(--font-mono)">v2.6.4 · 内置</div>
-            </div>
-            <span class="badge lan">已就绪</span>
-          </div>
-          <div class="list-row">
-            <div>
-              <div>Sunshine</div>
-              <div style="font-size:11.5px; color:var(--text-muted); font-family:var(--font-mono)">v2026.914.233613 · 托管目录</div>
-            </div>
-            <div style="display:flex; gap:6px; align-items:center;">
-              <span class="badge lan">已就绪</span>
-              <button class="btn sm">回滚</button>
-            </div>
-          </div>
-          <div class="list-row">
-            <div>
-              <div>Moonlight</div>
-              <div style="font-size:11.5px; color:var(--text-muted); font-family:var(--font-mono)">v6.2.0 · 托管目录</div>
-            </div>
-            <span class="badge lan">已就绪</span>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">下载源与每周更新</span>
+        <!-- Input Popover -->
+        <div id="pop-input" class="stream-popover" style="left: 200px; width: 270px;">
+          <div class="pop-row">
+            <span>拦截本地系统快捷键</span>
             <button class="switch on" onclick="this.classList.toggle('on')"></button>
           </div>
-          <div class="form-grid">
-            <div class="field">
-              <label>主下载源</label>
-              <input class="input mono" value="https://api.github.com" readonly>
-            </div>
-            <div class="field">
-              <label>第二镜像代理源 (GitHub 失败自动切换)</label>
-              <input class="input mono" value="https://gh-proxy.com/">
-            </div>
+          <div class="pop-row">
+            <span>同步剪切板</span>
+            <button class="switch on" onclick="this.classList.toggle('on')"></button>
           </div>
+          <div class="pop-row">
+            <span>指针锁定（相对鼠标）</span>
+            <button class="switch" onclick="this.classList.toggle('on')"></button>
+          </div>
+          <div class="pop-row">
+            <span>Mac Cmd 映射为 Win Ctrl</span>
+            <button class="switch on" onclick="this.classList.toggle('on')"></button>
+          </div>
+          <button class="btn sm" style="width:100%;" onclick="this.textContent='已发送 Ctrl+Alt+Del'">发送 Ctrl + Alt + Del</button>
         </div>
 
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">系统权限检测 (macOS)</span>
+        <!-- More Popover -->
+        <div id="pop-more" class="stream-popover" style="left: 280px; width: 250px;">
+          <button class="btn sm" style="width:100%; justify-content:flex-start;" onclick="closeAllPopovers(); openTransferModal('DESKTOP-N9568O6')">发送文件到远端</button>
+          <div class="pop-row">
+            <span>被控端隐私屏</span>
+            <button class="switch" onclick="this.classList.toggle('on')"></button>
           </div>
-          <div class="list-row">
-            <span>屏幕录制与系统音频</span>
-            <span class="badge lan">已授权</span>
-          </div>
-          <div class="list-row">
-            <span>辅助功能 (键鼠控制)</span>
-            <div style="display:flex; gap:8px; align-items:center;">
-              <span class="badge missing">未授权</span>
-              <button class="btn sm">打开系统设置</button>
-            </div>
+          <div class="pop-row">
+            <span>显示连接信息</span>
+            <button id="hud-toggle-btn" class="switch" onclick="toggleHud(this)"></button>
           </div>
         </div>
-      </section>
-
-      <!-- VIEW 5: SETTINGS -->
-      <section class="view" id="view-settings">
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">本机被控配置</span>
-          </div>
-          <div class="form-grid">
-            <div class="field">
-              <label>设备名称</label>
-              <input class="input" value="MacBook-Pro">
-            </div>
-            <div class="field">
-              <label>控制端口</label>
-              <input class="input mono" value="39800">
-            </div>
-            <div class="field">
-              <label>端口槽位</label>
-              <input class="input mono" value="自动 (Slot 0 -> 47989)">
-            </div>
-            <div class="field">
-              <label>连接时自动创建虚拟屏 (macOS)</label>
-              <div style="padding-top:4px;"><button class="switch on" onclick="this.classList.toggle('on')"></button></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-header">
-            <span class="panel-title">默认串流参数 (Moonlight CLI)</span>
-          </div>
-          <div class="form-grid">
-            <div class="field">
-              <label>帧率 (FPS)</label>
-              <select class="select"><option>60</option><option>120</option><option>144</option></select>
-            </div>
-            <div class="field">
-              <label>码率 (Kbps)</label>
-              <input class="input mono" value="25000">
-            </div>
-            <div class="field">
-              <label>编码器</label>
-              <select class="select"><option>auto</option><option>HEVC</option><option>AV1</option><option>H.264</option></select>
-            </div>
-            <div class="field">
-              <label>公网隧道包大小 (防 MTU 分片)</label>
-              <input class="input mono" value="1200">
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
-  </main>
-
-  <!-- Modal: Pair Approval (Host Side) -->
-  <div class="modal-backdrop" id="pair-approval-modal">
-    <div class="modal">
-      <div class="modal-title">配对授权请求</div>
-      <div class="modal-body">
-        设备 <strong>Workstation-Win11</strong> 请求与本机配对。允许后 FluxDesk 将自动提交配对 PIN。
-        <div class="pin-display">4829</div>
       </div>
-      <div class="modal-actions">
-        <button class="btn" onclick="closeModal('pair-approval-modal')">拒绝</button>
-        <button class="btn primary" onclick="closeModal('pair-approval-modal')">允许配对</button>
+
+      <!-- Diagnostics HUD -->
+      <div id="hud-card" class="hud-card">
+        <div class="hud-line"><span>链路</span><strong>P2P 直连</strong></div>
+        <div class="hud-line"><span>延迟</span><strong>14 ms</strong></div>
+        <div class="hud-line"><span>画面</span><strong>3000x2000 @ 60</strong></div>
+        <div class="hud-line"><span>码率</span><strong>24.6 Mbps</strong></div>
+        <div class="hud-line"><span>解码</span><strong>硬件加速</strong></div>
+      </div>
+
+      <!-- Simulated Remote Screen -->
+      <div class="remote-canvas" onclick="closeAllPopovers()">
+        <div class="mock-remote-win">
+          <div class="mock-remote-title">
+            <span>DESKTOP-N9568O6 — 远程桌面画面预览</span>
+            <span>3000 x 2000</span>
+          </div>
+          <div class="mock-remote-body">
+            <div class="mock-col">
+              <strong>文件列表</strong><br />
+              项目需求.docx<br />
+              架构图_V2.png<br />
+              发布包_x64.exe
+            </div>
+            <div class="mock-col">
+              <strong>文字清晰度参考区</strong><br />
+              12px 小字边缘锐利测试：FluxDesk 远程控制界面原型，支持浅色与深色模式，支持全屏自动隐藏悬浮栏。<br />
+              支持直接拖拽本地文件到此窗口发送给被控端。
+            </div>
+          </div>
+        </div>
       </div>
     </div>
+
+    <!-- MODAL: Integrated File Transfer (Launched from Device Card or Stream) -->
+    <div id="transfer-modal" class="backdrop" onclick="if(event.target===this) closeModal('transfer-modal')">
+      <div class="modal">
+        <div class="modal-head">
+          <div class="modal-title" id="transfer-title">文件传输</div>
+          <button class="btn sm ghost" onclick="closeModal('transfer-modal')">关闭</button>
+        </div>
+        <div class="drop-zone" onclick="simulateTransfer()">
+          点击选择文件，或拖拽到此处立即发送
+        </div>
+        <div class="pop-row">
+          <span>同时开启会话剪切板同步</span>
+          <button class="switch on" onclick="this.classList.toggle('on')"></button>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px;" id="transfer-list">
+          <div class="transfer-item">
+            <div class="transfer-top">
+              <strong>设计稿_V3.zip</strong>
+              <span style="color:var(--text-muted);">62% · 18.4 MB/s</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:62%;"></div></div>
+          </div>
+          <div class="transfer-item">
+            <div class="transfer-top">
+              <span>安装包_x64.exe (84.2 MB)</span>
+              <span class="badge green">已完成</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: Per-Device Preset -->
+    <div id="preset-modal" class="backdrop" onclick="if(event.target===this) closeModal('preset-modal')">
+      <div class="modal">
+        <div class="modal-head">
+          <div class="modal-title" id="preset-title">连接预设</div>
+          <button class="btn sm ghost" onclick="closeModal('preset-modal')">关闭</button>
+        </div>
+        <div class="pop-section">
+          <div class="pop-label">分辨率</div>
+          <div class="chip-group">
+            <button class="chip active" onclick="selectChip(this)">跟随屏幕</button>
+            <button class="chip" onclick="selectChip(this)">4K</button>
+            <button class="chip" onclick="selectChip(this)">2K</button>
+            <button class="chip" onclick="selectChip(this)">1080p</button>
+          </div>
+        </div>
+        <div class="pop-section">
+          <div class="pop-label">帧率与码率</div>
+          <div class="chip-group">
+            <button class="chip" onclick="selectChip(this)">30 fps</button>
+            <button class="chip active" onclick="selectChip(this)">60 fps</button>
+            <button class="chip" onclick="selectChip(this)">120 fps</button>
+            <button class="chip" onclick="selectChip(this)">15 Mbps</button>
+            <button class="chip active" onclick="selectChip(this)">25 Mbps</button>
+            <button class="chip" onclick="selectChip(this)">45 Mbps</button>
+          </div>
+        </div>
+        <div class="pop-row">
+          <span>文字锐利增强</span>
+          <button class="switch on" onclick="this.classList.toggle('on')"></button>
+        </div>
+        <div class="pop-row">
+          <span>同步剪切板</span>
+          <button class="switch on" onclick="this.classList.toggle('on')"></button>
+        </div>
+        <div class="pop-row">
+          <span>传输系统声音</span>
+          <button class="switch on" onclick="this.classList.toggle('on')"></button>
+        </div>
+        <div class="pop-row">
+          <span>优先使用虚拟屏</span>
+          <button class="switch" onclick="this.classList.toggle('on')"></button>
+        </div>
+        <div class="modal-foot">
+          <button class="btn" onclick="closeModal('preset-modal')">取消</button>
+          <button class="btn primary" onclick="closeModal('preset-modal')">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: Pair Request -->
+    <div id="pair-modal" class="backdrop" onclick="if(event.target===this) closeModal('pair-modal')">
+      <div class="modal" style="max-width:380px;">
+        <div class="modal-head">
+          <div class="modal-title">设备配对请求</div>
+          <button class="btn sm ghost" onclick="closeModal('pair-modal')">关闭</button>
+        </div>
+        <div style="font-size:13px; color:var(--text-secondary);">
+          MacBook-Pro (192.168.1.48) 请求连接本机，请核对配对码：
+        </div>
+        <div class="pin-code">4829</div>
+        <div class="modal-foot">
+          <button class="btn danger" onclick="closeModal('pair-modal')">拒绝</button>
+          <button class="btn primary" onclick="closeModal('pair-modal')">信任并允许</button>
+        </div>
+      </div>
+    </div>
+
   </div>
 
-  <!-- Modal: Stream Preset -->
-  <div class="modal-backdrop" id="preset-modal">
-    <div class="modal">
-      <div class="modal-title">连接画质预设</div>
-      <div class="modal-body">
-        <div class="form-grid">
-          <div class="field">
-            <label>分辨率</label>
-            <select class="select"><option>跟随窗口</option><option>1920x1080</option><option>2560x1440</option><option>3840x2160</option></select>
-          </div>
-          <div class="field">
-            <label>帧率</label>
-            <select class="select"><option>60 FPS</option><option>120 FPS</option></select>
-          </div>
-          <div class="field">
-            <label>色度采样</label>
-            <select class="select"><option>YUV 4:2:0</option><option>YUV 4:4:4 (文字锐利)</option></select>
-          </div>
-          <div class="field">
-            <label>鼠标模式</label>
-            <select class="select"><option>远程桌面绝对鼠标</option><option>游戏相对鼠标</option></select>
-          </div>
-        </div>
-      </div>
-      <div class="modal-actions">
-        <button class="btn" onclick="closeModal('preset-modal')">取消</button>
-        <button class="btn primary" onclick="closeModal('preset-modal')">保存</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<script>
-  const titles = {
-    devices: "设备",
-    transfers: "剪贴板与传输",
-    network: "EasyTier 网络",
-    runtime: "运行时与权限",
-    settings: "设置",
-  };
-
-  function switchView(id, el) {
-    document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
-    document.getElementById("view-" + id).classList.add("active");
-    document.querySelectorAll(".nav-item").forEach(n => n.classList.remove("active"));
-    if (el) el.classList.add("active");
-    document.getElementById("topbar-title").textContent = titles[id] || id;
-    document.getElementById("devices-topbar-controls").style.display = id === "devices" ? "flex" : "none";
-  }
-
-  function selectSeg(btn) {
-    btn.parentElement.querySelectorAll(".seg-btn").forEach(b => b.classList.remove("active"));
-    btn.classList.add("active");
-  }
-
-  function openModal(id) {
-    document.getElementById(id).classList.add("open");
-  }
-  function closeModal(id) {
-    document.getElementById(id).classList.remove("open");
-  }
-
-  let unconfigured = false;
-  function toggleUnconfiguredState() {
-    unconfigured = !unconfigured;
-    document.getElementById("unconfigured-banner").classList.toggle("hidden", !unconfigured);
-    document.getElementById("device-grid").style.display = unconfigured ? "none" : "grid";
-    document.getElementById("empty-devices").classList.toggle("hidden", !unconfigured);
-    document.getElementById("nav-device-count").textContent = unconfigured ? "0" : "3";
-  }
-
-  (function applyUrlParams() {
-    const params = new URLSearchParams(window.location.search);
-    const v = params.get("view");
-    if (v && titles[v]) {
-      const btn = document.querySelector(`[data-view="${v}"]`);
-      switchView(v, btn);
+  <script>
+    function setTheme(theme) {
+      document.documentElement.setAttribute('data-theme', theme);
+      document.getElementById('theme-light-btn').classList.toggle('active', theme === 'light');
+      document.getElementById('theme-dark-btn').classList.toggle('active', theme === 'dark');
+      document.getElementById('set-theme-light').classList.toggle('active', theme === 'light');
+      document.getElementById('set-theme-dark').classList.toggle('active', theme === 'dark');
     }
-    const m = params.get("modal");
-    if (m && document.getElementById(m)) {
-      openModal(m);
+
+    function setMode(mode) {
+      const isStream = mode === 'stream';
+      document.getElementById('main-app-shell').style.display = isStream ? 'none' : 'flex';
+      document.getElementById('stream-view').classList.toggle('active', isStream);
+      document.getElementById('mode-main-btn').classList.toggle('active', !isStream);
+      document.getElementById('mode-stream-btn').classList.toggle('active', isStream);
+      document.getElementById('demo-fs-btn').style.display = isStream ? 'inline-flex' : 'none';
+      if (!isStream) closeAllPopovers();
     }
-    if (params.get("unconfigured") === "1") {
-      toggleUnconfiguredState();
+
+    function switchTab(tab) {
+      document.querySelectorAll('.nav-item').forEach(el => {
+        el.classList.toggle('active', el.dataset.tab === tab);
+      });
+      document.querySelectorAll('.page').forEach(el => el.classList.remove('active'));
+      document.getElementById('tab-' + tab).classList.add('active');
     }
-  })();
-</script>
+
+    function toggleAlertBanner() {
+      const el = document.getElementById('context-alert');
+      el.classList.toggle('hidden');
+      document.getElementById('demo-alert-btn').classList.toggle('active', !el.classList.contains('hidden'));
+    }
+
+    function copyHostId(btn) {
+      const label = btn.querySelectorAll('span')[1];
+      label.textContent = '已复制';
+      setTimeout(() => { label.textContent = '复制'; }, 1000);
+    }
+
+    let currentFilter = 'all';
+    function setFilter(btn, mode) {
+      selectSeg(btn);
+      currentFilter = mode;
+      filterDevices();
+    }
+
+    function filterDevices() {
+      const q = document.getElementById('device-search').value.trim().toLowerCase();
+      document.querySelectorAll('.device-card').forEach(card => {
+        const matchText = card.dataset.name.includes(q);
+        const matchStatus = currentFilter === 'all' || card.dataset.status === currentFilter;
+        card.style.display = (matchText && matchStatus) ? 'flex' : 'none';
+      });
+    }
+
+    function selectSeg(btn) {
+      btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    function selectChip(btn) {
+      btn.parentElement.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    function openModal(id) {
+      document.getElementById(id).classList.add('open');
+    }
+    function closeModal(id) {
+      document.getElementById(id).classList.remove('open');
+    }
+
+    function openTransferModal(target) {
+      document.getElementById('transfer-title').textContent = '文件传输 · ' + target;
+      openModal('transfer-modal');
+    }
+
+    function openPresetModal(target) {
+      document.getElementById('preset-title').textContent = '连接预设 · ' + target;
+      openModal('preset-modal');
+    }
+
+    function simulateTransfer() {
+      const list = document.getElementById('transfer-list');
+      const item = document.createElement('div');
+      item.className = 'transfer-item';
+      item.innerHTML = '<div class="transfer-top"><strong>需求文档.pdf (12.6 MB)</strong><span class="badge green">已加入队列</span></div>';
+      list.prepend(item);
+    }
+
+    function togglePopover(id, btn) {
+      const pop = document.getElementById(id);
+      const wasOpen = pop.classList.contains('open');
+      closeAllPopovers();
+      if (!wasOpen) {
+        pop.classList.add('open');
+        btn.classList.add('active');
+      }
+    }
+
+    function closeAllPopovers() {
+      document.querySelectorAll('.stream-popover').forEach(p => p.classList.remove('open'));
+      document.querySelectorAll('.floating-bar .bar-btn[data-pop]').forEach(b => b.classList.remove('active'));
+    }
+
+    function collapseBar(collapsed) {
+      closeAllPopovers();
+      document.getElementById('floating-bar-wrap').classList.toggle('collapsed', collapsed);
+    }
+
+    function toggleMute(btn) {
+      const muted = btn.classList.toggle('active');
+      btn.lastChild.textContent = muted ? ' 已静音' : ' 声音';
+    }
+
+    function toggleFullscreen() {
+      const view = document.getElementById('stream-view');
+      const active = view.classList.toggle('fullscreen');
+      document.getElementById('demo-fs-btn').classList.toggle('active', active);
+      document.getElementById('fs-btn').classList.toggle('active', active);
+      if (active) closeAllPopovers();
+    }
+
+    function toggleHud(btn) {
+      const on = btn.classList.toggle('on');
+      document.getElementById('hud-card').classList.toggle('open', on);
+    }
+  </script>
 </body>
 </html>

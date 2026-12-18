@@ -128,6 +128,15 @@ impl Default for HostConfig {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VideoScaleMode {
     /// Preserve aspect ratio inside the window (letterbox/pillarbox if needed).
     #[default]
@@ -136,6 +145,8 @@ pub enum VideoScaleMode {
     Cover,
     /// Stretch video to fill the window completely.
     Stretch,
+    /// 1:1 original pixel size (falls back to contain only when larger than viewport).
+    Original,
 }
 
 impl VideoScaleMode {
@@ -144,6 +155,7 @@ impl VideoScaleMode {
             Self::Contain => 0,
             Self::Cover => 1,
             Self::Stretch => 2,
+            Self::Original => 3,
         }
     }
 
@@ -151,6 +163,7 @@ impl VideoScaleMode {
         match val {
             1 => Self::Cover,
             2 => Self::Stretch,
+            3 => Self::Original,
             _ => Self::Contain,
         }
     }
@@ -160,6 +173,8 @@ impl VideoScaleMode {
 pub struct StreamPreset {
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(default)]
+    pub display_id: Option<String>,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub packet_size_wan: u32,
@@ -173,6 +188,10 @@ pub struct StreamPreset {
     pub enable_audio: bool,
     #[serde(default)]
     pub scale_mode: VideoScaleMode,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub sharpen: bool,
 }
 
 impl Default for StreamPreset {
@@ -180,6 +199,7 @@ impl Default for StreamPreset {
         Self {
             width: None,
             height: None,
+            display_id: None,
             fps: 60,
             bitrate_kbps: 25000,
             packet_size_wan: 1200,
@@ -190,6 +210,8 @@ impl Default for StreamPreset {
             clipboard_sync: true,
             enable_audio: true,
             scale_mode: VideoScaleMode::Contain,
+            fullscreen: false,
+            sharpen: true,
         }
     }
 }
@@ -203,6 +225,8 @@ pub struct BinaryOverrides {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub device_name: Option<String>,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
     pub easytier: EasyTierConfig,
     pub host: HostConfig,
     pub stream_defaults: StreamPreset,

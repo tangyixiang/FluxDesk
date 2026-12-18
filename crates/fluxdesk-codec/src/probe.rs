@@ -16,7 +16,7 @@ use crate::bitstream::{
 };
 use crate::{DecoderConfig, EncoderConfig, create_decoder, create_encoder};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_SCHEMA_VERSION: u32 = 5;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(8);
 const SMOKE_ENCODE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -43,6 +43,7 @@ struct EnvFingerprint {
 }
 
 static MEM_CACHE: OnceLock<Mutex<Option<CodecCapabilityCache>>> = OnceLock::new();
+static PROBE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
 pub fn default_cache_path() -> Option<PathBuf> {
     FluxDeskPaths::discover()
@@ -77,9 +78,11 @@ pub fn backend_cli_name(backend: MediaBackend) -> &'static str {
     }
 }
 
-/// Load capability matrix from disk cache when fingerprint matches, otherwise run
-/// real 1-frame smoke probes inside an isolated child process (`--probe-codecs`).
-pub fn load_or_probe_capabilities(cache_path_override: Option<&Path>) -> CodecCapabilityCache {
+/// Fast non-blocking lookup of memory/disk codec capability cache.
+/// Returns `None` on cold cache without spawning the `--probe-codecs` subprocess.
+pub fn load_cached_capabilities_only(
+    cache_path_override: Option<&Path>,
+) -> Option<CodecCapabilityCache> {
     let resolved_path = cache_path_override
         .map(Path::to_path_buf)
         .or_else(default_cache_path);
@@ -88,8 +91,10 @@ pub fn load_or_probe_capabilities(cache_path_override: Option<&Path>) -> CodecCa
     let mem_lock = MEM_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = mem_lock.lock() {
         if let Some(cached) = guard.as_ref() {
-            if is_cache_usable(cached, &env_fp.fingerprint) {
-                return cached.clone();
+            if cached.schema_version == CACHE_SCHEMA_VERSION
+                && cached.fingerprint == env_fp.fingerprint
+            {
+                return Some(cached.clone());
             }
         }
     }
@@ -100,17 +105,47 @@ pub fn load_or_probe_capabilities(cache_path_override: Option<&Path>) -> CodecCa
                 if let Ok(mut guard) = mem_lock.lock() {
                     *guard = Some(disk.clone());
                 }
-                return disk;
+                return Some(disk);
             }
         }
     }
+    None
+}
+
+/// Load capability matrix from disk cache when fingerprint matches, otherwise run
+/// real 1-frame smoke probes inside an isolated child process (`--probe-codecs`).
+pub fn load_or_probe_capabilities(cache_path_override: Option<&Path>) -> CodecCapabilityCache {
+    if let Some(cached) = load_cached_capabilities_only(cache_path_override) {
+        return cached;
+    }
+
+    let probe_lock = PROBE_MUTEX.get_or_init(|| Mutex::new(()));
+    let _probe_guard = probe_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Re-check after acquiring the single-flight probe lock in case a concurrent caller just finished.
+    if let Some(cached) = load_cached_capabilities_only(cache_path_override) {
+        return cached;
+    }
+
+    let resolved_path = cache_path_override
+        .map(Path::to_path_buf)
+        .or_else(default_cache_path);
+    let env_fp = gather_env_fingerprint();
+    let mem_lock = MEM_CACHE.get_or_init(|| Mutex::new(None));
 
     let fresh = probe_with_isolation(&env_fp);
     if let Some(path) = resolved_path.as_ref() {
-        if let Err(err) = write_cache_atomic(path, &fresh) {
+        if should_persist_cache(&fresh) {
+            if let Err(err) = write_cache_atomic(path, &fresh) {
+                warn!(
+                    "failed to persist codec capability cache to {}: {err:#}",
+                    path.display()
+                );
+            }
+        } else {
             warn!(
-                "failed to persist codec capability cache to {}: {err:#}",
-                path.display()
+                "skipping disk cache write for hardware-less probe on GPU {} ({})",
+                fresh.gpu_description, fresh.gpu_vendor_id
             );
         }
     }
@@ -143,11 +178,32 @@ pub fn run_probe_cli(out_path: &Path, backend_filter: Option<MediaBackend>) -> R
     write_cache_atomic(out_path, &result)
 }
 
+fn expects_windows_hardware_codec(gpu_vendor_id: &str) -> bool {
+    cfg!(target_os = "windows")
+        && !gpu_vendor_id.eq_ignore_ascii_case("0x0000")
+        && !gpu_vendor_id.eq_ignore_ascii_case("0x1414")
+}
+
+fn has_hardware_encoder_and_decoder(cache: &CodecCapabilityCache) -> bool {
+    cache.encoders.iter().any(|c| c.is_hardware) && cache.decoders.iter().any(|c| c.is_hardware)
+}
+
+fn should_persist_cache(cache: &CodecCapabilityCache) -> bool {
+    if cache.encoders.is_empty() || cache.decoders.is_empty() {
+        return false;
+    }
+    if expects_windows_hardware_codec(&cache.gpu_vendor_id)
+        && !has_hardware_encoder_and_decoder(cache)
+    {
+        return false;
+    }
+    true
+}
+
 fn is_cache_usable(cache: &CodecCapabilityCache, current_fp: &str) -> bool {
     cache.schema_version == CACHE_SCHEMA_VERSION
         && cache.fingerprint == current_fp
-        && !cache.encoders.is_empty()
-        && !cache.decoders.is_empty()
+        && should_persist_cache(cache)
 }
 
 fn read_cache_file(path: &Path) -> Option<CodecCapabilityCache> {
@@ -237,10 +293,14 @@ fn invoke_probe_child(
     out_file: &Path,
     backend: Option<MediaBackend>,
 ) -> Result<CodecCapabilityCache> {
+    let stderr_file = out_file.with_extension("stderr.log");
     let mut cmd = Command::new(exe);
     cmd.arg("--probe-codecs").arg("--out").arg(out_file);
     if let Some(b) = backend {
         cmd.arg("--backend").arg(backend_cli_name(b));
+    }
+    if let Ok(file) = std::fs::File::create(&stderr_file) {
+        cmd.stderr(std::process::Stdio::from(file));
     }
     #[cfg(target_os = "windows")]
     {
@@ -253,22 +313,45 @@ fn invoke_probe_child(
         .spawn()
         .with_context(|| format!("spawn probe subprocess {}", exe.display()))?;
     let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
+    let mut child_failed: Option<String> = None;
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
-                bail!("probe subprocess exited with {status}");
+                child_failed = Some(format!("probe subprocess exited with {status}"));
             }
             break;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("probe subprocess timed out after {:?}", SUBPROCESS_TIMEOUT);
+            child_failed = Some(format!(
+                "probe subprocess timed out after {:?}",
+                SUBPROCESS_TIMEOUT
+            ));
+            break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    read_cache_file(out_file).context("probe subprocess produced no readable output JSON")
+    let stderr_log = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&stderr_file);
+    if let Some(err_msg) = child_failed {
+        let trimmed = stderr_log.trim();
+        if !trimmed.is_empty() {
+            warn!("codec probe subprocess stderr:\n{trimmed}");
+        }
+        bail!("{err_msg}");
+    }
+
+    let cache =
+        read_cache_file(out_file).context("probe subprocess produced no readable output JSON")?;
+    if !should_persist_cache(&cache) {
+        let trimmed = stderr_log.trim();
+        if !trimmed.is_empty() {
+            warn!("codec probe subprocess diagnostics:\n{trimmed}");
+        }
+    }
+    Ok(cache)
 }
 
 fn all_platform_backends() -> &'static [MediaBackend] {
@@ -538,7 +621,7 @@ fn probe_decoders_live(backend_filter: Option<MediaBackend>) -> Vec<CodecCapabil
 }
 
 fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, height: u32) -> bool {
-    let Ok(mut enc) = create_encoder(EncoderConfig {
+    let mut enc = match create_encoder(EncoderConfig {
         codec,
         backend,
         width,
@@ -546,16 +629,38 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
         fps: 60,
         bitrate_kbps: 8_000,
         hdr: false,
-    }) else {
-        return false;
+    }) {
+        Ok(enc) => enc,
+        Err(err) => {
+            warn!(
+                "probe encoder create failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
+            eprintln!(
+                "probe encoder create failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
+            return false;
+        }
     };
 
     let frame = make_solid_bgra_frame(width, height, 0);
     let start = Instant::now();
     let mut packet = match enc.encode(&frame, true) {
         Ok(p) => p,
-        Err(_) => return false,
+        Err(err) => {
+            warn!(
+                "probe encoder encode failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
+            eprintln!(
+                "probe encoder encode failed: {:?} ({:?}) {}x{}: {}",
+                codec, backend, width, height, err
+            );
+            return false;
+        }
     };
+    let mut pumped_second = false;
     while packet.is_none() && start.elapsed() < SMOKE_ENCODE_TIMEOUT {
         std::thread::sleep(Duration::from_millis(5));
         match enc.drain_pending() {
@@ -563,14 +668,65 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
                 packet = Some(p);
                 break;
             }
-            Ok(None) => {}
-            Err(_) => return false,
+            Ok(None) => {
+                // Some hardware encoders (e.g. AMD AMF UVE) hold 1 frame in their pipeline
+                // until the next frame arrives.
+                if !pumped_second && start.elapsed() >= Duration::from_millis(30) {
+                    pumped_second = true;
+                    let frame2 = make_solid_bgra_frame(width, height, 16_667);
+                    match enc.encode(&frame2, false) {
+                        Ok(Some(p)) => {
+                            packet = Some(p);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let msg = format!(
+                                "probe encoder second-frame pump failed: {:?} ({:?}) {}x{}: {}",
+                                codec, backend, width, height, err
+                            );
+                            warn!("{msg}");
+                            eprintln!("{msg}");
+                            return false;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = format!(
+                    "probe encoder drain failed: {:?} ({:?}) {}x{}: {}",
+                    codec, backend, width, height, err
+                );
+                warn!("{msg}");
+                eprintln!("{msg}");
+                return false;
+            }
         }
     }
     let Some(pkt) = packet else {
+        let msg = format!(
+            "probe encoder timed out without packet: {:?} ({:?}) {}x{}",
+            codec, backend, width, height
+        );
+        warn!("{msg}");
+        eprintln!("{msg}");
         return false;
     };
-    pkt.is_keyframe && validate_keyframe_bitstream(codec, &pkt.data)
+    let valid = pkt.is_keyframe && validate_keyframe_bitstream(codec, &pkt.data);
+    if !valid {
+        let msg = format!(
+            "probe encoder produced invalid/non-keyframe packet: {:?} ({:?}) {}x{} is_keyframe={} bytes={}",
+            codec,
+            backend,
+            width,
+            height,
+            pkt.is_keyframe,
+            pkt.data.len()
+        );
+        warn!("{msg}");
+        eprintln!("{msg}");
+    }
+    valid
 }
 
 fn smoke_test_decoder_clip(
@@ -589,7 +745,11 @@ fn smoke_test_decoder_clip(
     }) else {
         return false;
     };
-    matches!(dec.decode(clip, 1_000), Ok(Some(_)))
+    match dec.decode(clip, 1_000) {
+        Ok(Some(_)) => true,
+        Ok(None) => matches!(dec.decode(clip, 2_000), Ok(Some(_))),
+        Err(_) => false,
+    }
 }
 
 fn smoke_test_vp9_decoder(backend: MediaBackend) -> bool {
@@ -628,5 +788,89 @@ pub fn make_solid_bgra_frame(width: u32, height: u32, pts_us: u64) -> CapturedFr
         rotation: CaptureRotation::Identity,
         pts_us,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_sw_cap(codec: VideoCodec, backend: MediaBackend) -> CodecCapability {
+        CodecCapability {
+            codec,
+            backend,
+            is_hardware: false,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 30,
+            priority: 90,
+        }
+    }
+
+    #[test]
+    fn cache_validation_rejects_old_schema_and_hw_empty_windows_gpu_cache() {
+        let mut cache = CodecCapabilityCache {
+            schema_version: CACHE_SCHEMA_VERSION - 1,
+            fingerprint: "fp1".to_string(),
+            gpu_description: "NVIDIA Quadro P1000".to_string(),
+            gpu_vendor_id: "0x10DE".to_string(),
+            gpu_device_id: "0x1CB1".to_string(),
+            driver_version: "31.0".to_string(),
+            encoders: vec![dummy_sw_cap(VideoCodec::H264, MediaBackend::FfmpegOpenH264)],
+            decoders: vec![dummy_sw_cap(VideoCodec::H264, MediaBackend::FfmpegSw)],
+        };
+        assert!(!is_cache_usable(&cache, "fp1"));
+
+        cache.schema_version = CACHE_SCHEMA_VERSION;
+        if cfg!(target_os = "windows") {
+            assert!(!is_cache_usable(&cache, "fp1"));
+            assert!(!should_persist_cache(&cache));
+        }
+
+        cache.decoders.push(CodecCapability {
+            codec: VideoCodec::H264,
+            backend: MediaBackend::FfmpegD3d11va,
+            is_hardware: true,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            priority: 20,
+        });
+        if cfg!(target_os = "windows") {
+            assert!(!is_cache_usable(&cache, "fp1"));
+            assert!(!should_persist_cache(&cache));
+        }
+
+        cache.encoders.push(CodecCapability {
+            codec: VideoCodec::Hevc,
+            backend: MediaBackend::FfmpegNvenc,
+            is_hardware: true,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            priority: 10,
+        });
+        assert!(is_cache_usable(&cache, "fp1"));
+        assert!(should_persist_cache(&cache));
+    }
+
+    #[test]
+    fn load_cached_only_returns_none_for_missing_file_without_blocking() {
+        let missing = std::env::temp_dir().join(format!(
+            "fluxdesk-missing-cache-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let t0 = Instant::now();
+        let res = load_cached_capabilities_only(Some(&missing));
+        // If MEM_CACHE is empty in a fresh test process, missing disk file returns None immediately.
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "load_cached_capabilities_only took unexpectedly long: {elapsed:?}"
+        );
+        if let Some(c) = res {
+            assert_eq!(c.schema_version, CACHE_SCHEMA_VERSION);
+        }
     }
 }

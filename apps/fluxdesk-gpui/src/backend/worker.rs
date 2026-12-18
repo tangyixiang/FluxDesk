@@ -1,12 +1,14 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdesk_core::{
-    ActiveStreamSession, EngineEvent, FluxDeskEngine, RouteKind, TransferRecord, TransportMode,
+    ActiveStreamSession, EasyTierSlot, EngineEvent, FluxDeskEngine, RouteKind, TransferRecord,
+    TransportMode, stop_easytier_slot,
 };
-use fluxdesk_platform::{FluxDeskPaths, open_permission_pane};
+use fluxdesk_platform::{FluxDeskPaths, open_permission_pane, refresh_permissions_cache};
 use tokio::sync::{RwLock, mpsc};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::backend::types::{BackendCommand, UiSnapshot};
 use crate::stream::{ActiveStreamMeta, StreamBridge};
@@ -16,6 +18,7 @@ pub struct BackendHandle {
     pub snapshot: Arc<Mutex<UiSnapshot>>,
     pub tx: mpsc::UnboundedSender<BackendCommand>,
     pub stream_bridge: Arc<StreamBridge>,
+    easytier_slot: EasyTierSlot,
 }
 
 impl BackendHandle {
@@ -27,6 +30,8 @@ impl BackendHandle {
         let snapshot_holder: Arc<Mutex<Option<Arc<Mutex<UiSnapshot>>>>> =
             Arc::new(Mutex::new(None));
         let snapshot_holder_bg = Arc::clone(&snapshot_holder);
+        let easytier_holder: Arc<Mutex<Option<EasyTierSlot>>> = Arc::new(Mutex::new(None));
+        let easytier_holder_bg = Arc::clone(&easytier_holder);
 
         std::thread::Builder::new()
             .name("fluxdesk-backend".to_string())
@@ -36,10 +41,13 @@ impl BackendHandle {
                 let init_res = (|| -> anyhow::Result<(FluxDeskEngine, Arc<Mutex<UiSnapshot>>)> {
                     let paths = FluxDeskPaths::discover()?;
                     let engine = FluxDeskEngine::init(paths)?;
+                    if let Ok(mut slot) = easytier_holder_bg.lock() {
+                        *slot = Some(engine.easytier_slot());
+                    }
                     let initial = UiSnapshot {
                         revision: 1,
-                        capabilities: engine.build_local_capabilities(),
-                        permissions: engine.permissions(),
+                        capabilities: engine.build_local_capabilities_fast(),
+                        permissions: engine.permissions_cached(),
                         config: engine.config.read().unwrap().clone(),
                         devices: Vec::new(),
                         easytier_peers: Vec::new(),
@@ -50,6 +58,7 @@ impl BackendHandle {
                         last_error: None,
                         active_stream_device: None,
                         active_stream_session_id: None,
+                        connecting_device_id: None,
                     };
                     let snap = Arc::new(Mutex::new(initial));
                     if let Ok(mut g) = snapshot_holder_bg.lock() {
@@ -97,26 +106,94 @@ impl BackendHandle {
 
                     refresh_snapshot(&engine, &snapshot_bg).await;
 
+                    // Probe live OS permissions (e.g. Windows firewall via netsh) once in a blocking
+                    // worker thread so startup and the Tokio select loop never stall.
+                    spawn_permission_refresh(Arc::clone(&snapshot_bg), Duration::ZERO);
+
+                    // Warm codec capability cache off the UI & Tokio threads so cold-start
+                    // window creation is immediate while hardware codecs are probed in background.
+                    {
+                        let eng_warm = Arc::clone(&engine);
+                        let snap_warm = Arc::clone(&snapshot_bg);
+                        tokio::spawn(async move {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                fluxdesk_core::load_or_probe_capabilities(None);
+                            })
+                            .await;
+                            refresh_snapshot(&eng_warm, &snap_warm).await;
+                        });
+                    }
+
                     let active_stream: Arc<Mutex<Option<ActiveStreamSession>>> =
                         Arc::new(Mutex::new(None));
-                    let promoting_lan = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let promoting_lan = Arc::new(AtomicBool::new(false));
+                    let refreshing = Arc::new(AtomicBool::new(false));
+                    let connecting_flag = Arc::new(AtomicBool::new(false));
+                    let connect_lock = Arc::new(tokio::sync::Mutex::new(()));
                     let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
+                    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                     loop {
                         tokio::select! {
                             _ = poll_tick.tick() => {
                                 poll_active_stream(&active_stream, &snapshot_bg, &stream_bridge_bg);
-                                refresh_snapshot(&engine, &snapshot_bg).await;
-                                reconcile_active_stream_route(
-                                    &engine,
-                                    &active_stream,
-                                    &snapshot_bg,
-                                    &stream_bridge_bg,
-                                    &promoting_lan,
-                                );
+                                if !refreshing.swap(true, Ordering::AcqRel) {
+                                    let eng_poll = Arc::clone(&engine);
+                                    let snap_poll = Arc::clone(&snapshot_bg);
+                                    let active_poll = Arc::clone(&active_stream);
+                                    let bridge_poll = Arc::clone(&stream_bridge_bg);
+                                    let promo_poll = Arc::clone(&promoting_lan);
+                                    let flag_poll = Arc::clone(&refreshing);
+                                    tokio::spawn(async move {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            let needs_perm_probe = snap_poll
+                                                .lock()
+                                                .map(|s| s.permissions.any_missing())
+                                                .unwrap_or(false);
+                                            if needs_perm_probe {
+                                                let _ = tokio::task::spawn_blocking(
+                                                    refresh_permissions_cache,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        refresh_snapshot(&eng_poll, &snap_poll).await;
+                                        reconcile_active_stream_route(
+                                            &eng_poll,
+                                            &active_poll,
+                                            &snap_poll,
+                                            &bridge_poll,
+                                            &promo_poll,
+                                        );
+                                        flag_poll.store(false, Ordering::Release);
+                                    });
+                                }
                             }
                             Some(cmd) = rx.recv() => {
-                                dispatch_command(cmd, &engine, &snapshot_bg, &active_stream, &stream_bridge_bg).await;
+                                if let BackendCommand::Shutdown(done_tx) = cmd {
+                                    stream_bridge_bg.set_active_meta(None);
+                                    if let Some(mut session) = active_stream.lock().ok().and_then(|mut g| g.take()) {
+                                        session.close().await;
+                                    }
+                                    if let Ok(mut eng) = engine.try_write() {
+                                        eng.shutdown().await;
+                                    } else {
+                                        let slot = engine.read().await.easytier_slot();
+                                        stop_easytier_slot(&slot);
+                                    }
+                                    let _ = done_tx.send(());
+                                    break;
+                                }
+                                dispatch_command(
+                                    cmd,
+                                    &engine,
+                                    &snapshot_bg,
+                                    &active_stream,
+                                    &stream_bridge_bg,
+                                    &connecting_flag,
+                                    &connect_lock,
+                                ).await;
                             }
                         }
                     }
@@ -133,12 +210,37 @@ impl BackendHandle {
             .unwrap()
             .take()
             .ok_or_else(|| anyhow::anyhow!("missing backend initial snapshot"))?;
+        let easytier_slot = easytier_holder
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing backend easytier slot"))?;
 
         Ok(Self {
             snapshot,
             tx,
             stream_bridge,
+            easytier_slot,
         })
+    }
+
+    pub async fn shutdown(&self) {
+        let (cmd_tx, cmd_rx) = tokio::sync::oneshot::channel();
+        let _ = self.tx.send(BackendCommand::Shutdown(cmd_tx));
+
+        let slot = Arc::clone(&self.easytier_slot);
+        let (et_tx, et_rx) = tokio::sync::oneshot::channel();
+        if std::thread::Builder::new()
+            .name("fluxdesk-shutdown".to_string())
+            .spawn(move || {
+                stop_easytier_slot(&slot);
+                let _ = et_tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = et_rx.await;
+        }
+        let _ = cmd_rx.await;
     }
 
     pub fn send(&self, cmd: BackendCommand) {
@@ -160,9 +262,14 @@ async fn dispatch_command(
     snapshot: &Arc<Mutex<UiSnapshot>>,
     active_stream: &Arc<Mutex<Option<ActiveStreamSession>>>,
     stream_bridge: &Arc<StreamBridge>,
+    connecting_flag: &Arc<AtomicBool>,
+    connect_lock: &Arc<tokio::sync::Mutex<()>>,
 ) {
     match cmd {
-        BackendCommand::Refresh => refresh_snapshot(engine, snapshot).await,
+        BackendCommand::Refresh => {
+            spawn_permission_refresh(Arc::clone(snapshot), Duration::ZERO);
+            refresh_snapshot(engine, snapshot).await;
+        }
         BackendCommand::DismissError => {
             if let Ok(mut s) = snapshot.lock() {
                 if s.last_error.take().is_some() {
@@ -200,7 +307,7 @@ async fn dispatch_command(
             refresh_snapshot(engine, snapshot).await;
         }
         BackendCommand::DisconnectEasyTier => {
-            let mut eng = engine.write().await;
+            let eng = engine.read().await;
             eng.disconnect_easytier();
             drop(eng);
             set_status(snapshot, "已断开 EasyTier 隧道");
@@ -228,17 +335,50 @@ async fn dispatch_command(
             refresh_snapshot(engine, snapshot).await;
         }
         BackendCommand::ConnectDevice { device, preset } => {
+            if connecting_flag.swap(true, Ordering::AcqRel) {
+                debug!(
+                    "ignoring duplicate ConnectDevice for {} while another connection is in flight",
+                    device.hostname
+                );
+                return;
+            }
+            if let Ok(mut s) = snapshot.lock() {
+                s.connecting_device_id = Some(device.device_id.clone());
+                s.last_error = None;
+                s.status_message = Some(format!("正在协商并连接 {}...", device.hostname));
+                s.revision = s.revision.wrapping_add(1);
+            }
             let eng_arc = Arc::clone(engine);
             let snap = Arc::clone(snapshot);
             let stream_slot = Arc::clone(active_stream);
             let bridge = Arc::clone(stream_bridge);
+            let in_flight = Arc::clone(connecting_flag);
+            let lock_arc = Arc::clone(connect_lock);
             tokio::spawn(async move {
+                struct ConnectingReset {
+                    flag: Arc<AtomicBool>,
+                    snap: Arc<Mutex<UiSnapshot>>,
+                }
+                impl Drop for ConnectingReset {
+                    fn drop(&mut self) {
+                        self.flag.store(false, Ordering::Release);
+                        if let Ok(mut s) = self.snap.lock() {
+                            if s.connecting_device_id.take().is_some() {
+                                s.revision = s.revision.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+                let _reset_guard = ConnectingReset {
+                    flag: in_flight,
+                    snap: Arc::clone(&snap),
+                };
+                let _conn_guard = lock_arc.lock().await;
                 if let Some(mut prev) = stream_slot.lock().ok().and_then(|mut g| g.take()) {
                     bridge.set_active_meta(None);
                     prev.close().await;
                 }
                 let name = device.hostname.clone();
-                set_status(&snap, format!("正在协商并连接 {name}..."));
                 let bridge_frame = Arc::clone(&bridge);
                 let frame_sink: fluxdesk_core::DecodedFrameSink =
                     Arc::new(move |frame| bridge_frame.emit_frame(&frame));
@@ -257,6 +397,7 @@ async fn dispatch_command(
                     });
                     let game_mode = effective_preset.game_mode;
                     let scale_mode = effective_preset.scale_mode;
+                    let sharpen = effective_preset.sharpen;
                     let r = match preset {
                         Some(ref p) => {
                             eng.connect_device_with_preset(&device, p, frame_sink, cursor_sink)
@@ -264,10 +405,10 @@ async fn dispatch_command(
                         }
                         None => eng.connect_device(&device, frame_sink, cursor_sink).await,
                     };
-                    r.map(|s| (s, game_mode, scale_mode))
+                    r.map(|s| (s, game_mode, scale_mode, sharpen))
                 };
                 match res {
-                    Ok((session, game_mode, scale_mode)) => {
+                    Ok((session, game_mode, scale_mode, sharpen)) => {
                         let codec = session.negotiated.codec;
                         let w = session.negotiated.encode_width;
                         let h = session.negotiated.encode_height;
@@ -278,8 +419,12 @@ async fn dispatch_command(
                             session_id: session_id.clone(),
                             device: device.clone(),
                             negotiated: session.negotiated.clone(),
+                            remote_displays: session.remote_displays.clone(),
+                            remote_virtual_display_supported: session
+                                .remote_virtual_display_supported,
                             game_mode,
                             scale_mode,
+                            sharpen,
                             route_label,
                             input_tx: session.input_tx.clone(),
                             ctrl_cmd_tx: session.ctrl_cmd_tx.clone(),
@@ -385,10 +530,24 @@ async fn dispatch_command(
             });
         }
         BackendCommand::OpenPermission(kind) => {
-            if let Err(e) = open_permission_pane(&kind) {
-                set_error(snapshot, format!("打开系统设置失败: {e}"));
+            let snap_err = Arc::clone(snapshot);
+            let kind_bg = kind.clone();
+            let res = tokio::task::spawn_blocking(move || open_permission_pane(&kind_bg)).await;
+            match res {
+                Ok(Ok(())) => {
+                    set_status(snapshot, "已发起系统设置检查");
+                    let delay = if kind == "firewall" {
+                        Duration::from_millis(2500)
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    spawn_permission_refresh(Arc::clone(snapshot), delay);
+                }
+                Ok(Err(e)) => set_error(&snap_err, format!("打开系统设置失败: {e}")),
+                Err(e) => set_error(&snap_err, format!("打开系统设置失败: {e}")),
             }
         }
+        BackendCommand::Shutdown(_) => {}
     }
 }
 
@@ -508,8 +667,11 @@ fn reconcile_active_stream_route(
                 session_id: new_session.session_id.clone(),
                 device: dev.clone(),
                 negotiated: new_session.negotiated.clone(),
+                remote_displays: new_session.remote_displays.clone(),
+                remote_virtual_display_supported: new_session.remote_virtual_display_supported,
                 game_mode: prev_game_mode,
                 scale_mode: bridge.scale_mode(),
+                sharpen: bridge.sharpen(),
                 route_label: route_kind_label(new_session.endpoint.route),
                 input_tx: new_session.input_tx.clone(),
                 ctrl_cmd_tx: new_session.ctrl_cmd_tx.clone(),
@@ -561,22 +723,39 @@ fn poll_active_stream(
     }
 }
 
+fn spawn_permission_refresh(snapshot: Arc<Mutex<UiSnapshot>>, delay: Duration) {
+    tokio::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let Ok(perms) = tokio::task::spawn_blocking(refresh_permissions_cache).await else {
+            return;
+        };
+        if let Ok(mut s) = snapshot.lock() {
+            if s.permissions != perms {
+                s.permissions = perms;
+                s.revision = s.revision.wrapping_add(1);
+            }
+        }
+    });
+}
+
 async fn refresh_snapshot(
     engine: &Arc<RwLock<FluxDeskEngine>>,
     snapshot: &Arc<Mutex<UiSnapshot>>,
 ) {
-    let (caps, perms, cfg, et_peers, et_running, devices) = {
+    let (caps, perms, cfg, poller) = {
         let eng = engine.read().await;
-        let (et_peers, devices) = eng.snapshot_discovery();
         (
-            eng.build_local_capabilities(),
-            eng.permissions(),
+            eng.build_local_capabilities_fast(),
+            eng.permissions_cached(),
             eng.config.read().unwrap().clone(),
-            et_peers,
-            eng.easytier_running(),
-            devices,
+            eng.build_discovery_poller(),
         )
     };
+    let (et_peers, et_running, devices) = tokio::task::spawn_blocking(poller)
+        .await
+        .unwrap_or_default();
 
     if let Ok(mut s) = snapshot.lock() {
         let changed = s.capabilities != caps

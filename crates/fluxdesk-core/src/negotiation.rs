@@ -6,12 +6,8 @@ use fluxdesk_proto::{
 
 use crate::transport::RouteKind;
 
-const H264_SAFE_MAX_WIDTH: u32 = 2560;
-const H264_SAFE_MAX_HEIGHT: u32 = 1600;
-const TIER3_HEVC_MAX_WIDTH: u32 = 2560;
-const TIER3_HEVC_MAX_HEIGHT: u32 = 1440;
-const TIER3_H264_MAX_WIDTH: u32 = 1920;
-const TIER3_H264_MAX_HEIGHT: u32 = 1200;
+const TIER3_SW_DECODE_MAX_WIDTH: u32 = 3840;
+const TIER3_SW_DECODE_MAX_HEIGHT: u32 = 2160;
 const TIER4_MAX_WIDTH: u32 = 1920;
 const TIER4_MAX_HEIGHT: u32 = 1080;
 const TIER4_MAX_FPS: u16 = 30;
@@ -51,17 +47,18 @@ pub fn build_profile_ladder(
         client_decoders
     };
 
-    let primary = host_caps
-        .displays
-        .iter()
-        .find(|d| d.is_primary)
+    let target_display = spec
+        .display_id
+        .as_deref()
+        .and_then(|id| host_caps.displays.iter().find(|d| d.id.eq_ignore_ascii_case(id)))
+        .or_else(|| host_caps.displays.iter().find(|d| d.is_primary))
         .or_else(|| host_caps.displays.first());
     let raw_cap_w = spec
         .width
-        .unwrap_or_else(|| primary.map(|d| d.width).unwrap_or(1920));
+        .unwrap_or_else(|| target_display.map(|d| d.width).unwrap_or(1920));
     let raw_cap_h = spec
         .height
-        .unwrap_or_else(|| primary.map(|d| d.height).unwrap_or(1080));
+        .unwrap_or_else(|| target_display.map(|d| d.height).unwrap_or(1080));
     let capture_width = (raw_cap_w.max(320) + 1) & !1;
     let capture_height = (raw_cap_h.max(180) + 1) & !1;
 
@@ -118,15 +115,12 @@ pub fn build_profile_ladder(
                     .copied()
                     .filter(|d| d.codec == codec && d.is_hardware)
                 {
-                    let (bound_w, bound_h) = match codec {
-                        VideoCodec::H264 => (
-                            enc.max_width.min(dec.max_width).min(H264_SAFE_MAX_WIDTH),
-                            enc.max_height.min(dec.max_height).min(H264_SAFE_MAX_HEIGHT),
-                        ),
-                        VideoCodec::Hevc | VideoCodec::Vp9 => {
-                            (enc.max_width.min(dec.max_width), enc.max_height.min(dec.max_height))
-                        }
-                    };
+                    // Negotiate up to the actual intersection of encoder and decoder hardware limits
+                    // without artificially truncating H.264/HEVC to a hardcoded 2K ceiling.
+                    let (bound_w, bound_h) = (
+                        enc.max_width.min(dec.max_width),
+                        enc.max_height.min(dec.max_height),
+                    );
                     let (encode_width, encode_height) =
                         fit_within_bounds(capture_width, capture_height, bound_w, bound_h);
                     let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
@@ -157,17 +151,11 @@ pub fn build_profile_ladder(
             for dec in decs_sorted.iter().copied().filter(|d| {
                 d.codec == codec && (!d.is_hardware || d.backend == MediaBackend::MacosVt)
             }) {
-                let (tier3_cap_w, tier3_cap_h) = match codec {
-                    VideoCodec::H264 => (TIER3_H264_MAX_WIDTH, TIER3_H264_MAX_HEIGHT),
-                    VideoCodec::Hevc | VideoCodec::Vp9 => {
-                        (TIER3_HEVC_MAX_WIDTH, TIER3_HEVC_MAX_HEIGHT)
-                    }
-                };
                 let (encode_width, encode_height) = fit_within_bounds(
                     capture_width,
                     capture_height,
-                    enc.max_width.min(dec.max_width).min(tier3_cap_w),
-                    enc.max_height.min(dec.max_height).min(tier3_cap_h),
+                    enc.max_width.min(dec.max_width).min(TIER3_SW_DECODE_MAX_WIDTH),
+                    enc.max_height.min(dec.max_height).min(TIER3_SW_DECODE_MAX_HEIGHT),
                 );
                 let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
                 tiers.push(StreamProfile {
@@ -366,11 +354,11 @@ mod tests {
         assert_eq!((ladder[0].capture_width, ladder[0].capture_height), (3200, 2000));
         assert_eq!((ladder[0].encode_width, ladder[0].encode_height), (3200, 2000));
 
-        // Tier 2: H.264 HW scaled to <= 2560x1600 while preserving capture_width/height
+        // Tier 2: H.264 HW negotiates full native intersection (3200x2000) when both ends support it
         assert_eq!(ladder[1].codec, VideoCodec::H264);
         assert_eq!(ladder[1].client_backend, MediaBackend::FfmpegD3d11va);
         assert_eq!((ladder[1].capture_width, ladder[1].capture_height), (3200, 2000));
-        assert_eq!((ladder[1].encode_width, ladder[1].encode_height), (2560, 1600));
+        assert_eq!((ladder[1].encode_width, ladder[1].encode_height), (3200, 2000));
 
         // Tier 3: HW encode -> FfmpegSw decode
         assert!(ladder[2].client_backend == MediaBackend::FfmpegSw);
@@ -446,5 +434,41 @@ mod tests {
             false,
         );
         assert_eq!(ladder[0].codec, VideoCodec::H264);
+    }
+
+    #[test]
+    fn targets_requested_display_id_dimensions() {
+        let mut host = node(
+            vec![cap(VideoCodec::Hevc, MediaBackend::FfmpegNvenc, true, 3840, 2160, 60, 10)],
+            Vec::new(),
+            Some((1920, 1080)),
+        );
+        host.displays.push(DisplayInfo {
+            id: "\\\\.\\DISPLAY2".to_string(),
+            name: "Secondary 4K".to_string(),
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+            scale_factor: 1.0,
+            is_primary: false,
+            is_virtual: false,
+        });
+        let client = node(
+            Vec::new(),
+            vec![cap(VideoCodec::Hevc, MediaBackend::FfmpegD3d11va, true, 3840, 2160, 60, 10)],
+            None,
+        );
+        let mut spec = default_spec();
+        spec.display_id = Some("\\\\.\\DISPLAY2".to_string());
+        let ladder = build_profile_ladder(
+            &host,
+            &client,
+            &client.media.decoders,
+            &spec,
+            RouteKind::LanDirect,
+            false,
+        );
+        assert_eq!((ladder[0].capture_width, ladder[0].capture_height), (3840, 2160));
+        assert_eq!((ladder[0].encode_width, ladder[0].encode_height), (3840, 2160));
     }
 }

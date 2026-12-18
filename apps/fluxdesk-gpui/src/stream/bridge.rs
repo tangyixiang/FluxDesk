@@ -6,7 +6,7 @@ use fluxdesk_core::{
     DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, StreamUiState,
     VideoScaleMode,
 };
-use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, InputEvent, StreamProfile};
+use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, StreamProfile};
 use tokio::sync::{mpsc, watch};
 
 use super::video_renderer::NativeVideoRenderer;
@@ -17,8 +17,11 @@ pub struct ActiveStreamMeta {
     pub session_id: String,
     pub device: DeviceSnapshot,
     pub negotiated: StreamProfile,
+    pub remote_displays: Vec<DisplayInfo>,
+    pub remote_virtual_display_supported: bool,
     pub game_mode: bool,
     pub scale_mode: VideoScaleMode,
+    pub sharpen: bool,
     pub route_label: String,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -49,6 +52,7 @@ pub struct StreamBridge {
     cached_client_w: AtomicU32,
     cached_client_h: AtomicU32,
     scale_mode: AtomicU8,
+    sharpen: AtomicBool,
 }
 
 impl Default for StreamBridge {
@@ -80,6 +84,7 @@ impl StreamBridge {
             cached_client_w: AtomicU32::new(0),
             cached_client_h: AtomicU32::new(0),
             scale_mode: AtomicU8::new(VideoScaleMode::Contain.to_u8()),
+            sharpen: AtomicBool::new(true),
         }
     }
 
@@ -88,6 +93,7 @@ impl StreamBridge {
         if let Some(ref m) = meta {
             self.game_mode.store(m.game_mode, Ordering::Relaxed);
             self.scale_mode.store(m.scale_mode.to_u8(), Ordering::Relaxed);
+            self.sharpen.store(m.sharpen, Ordering::Relaxed);
             self.remote_cursor_hidden.store(false, Ordering::Relaxed);
             self.pointer_lock_manual.store(false, Ordering::Relaxed);
             self.native_host_w.store(m.negotiated.capture_width, Ordering::Relaxed);
@@ -129,11 +135,25 @@ impl StreamBridge {
 
     pub fn attach_renderer(&self, mut renderer: NativeVideoRenderer) {
         renderer.set_scale_mode(self.scale_mode());
+        renderer.set_sharpen(self.sharpen());
         if let Ok(mut g) = self.renderer_init_error.lock() {
             *g = None;
         }
         if let Ok(mut g) = self.video_renderer.lock() {
             *g = Some(renderer);
+        }
+    }
+
+    pub fn sharpen(&self) -> bool {
+        self.sharpen.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sharpen(&self, enabled: bool) {
+        self.sharpen.store(enabled, Ordering::Relaxed);
+        if let Ok(mut g) = self.video_renderer.lock() {
+            if let Some(r) = g.as_mut() {
+                r.set_sharpen(enabled);
+            }
         }
     }
 

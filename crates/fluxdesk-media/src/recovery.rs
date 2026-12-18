@@ -13,6 +13,13 @@ pub enum RecoveryAction {
         frame_id: u32,
         missing_bitmap: u64,
     },
+    /// Request single retransmission of missing shards starting at `base_shard_idx` (> 0).
+    SendNackRange {
+        session_epoch: u32,
+        frame_id: u32,
+        base_shard_idx: u16,
+        missing_bitmap: u64,
+    },
     /// Anchor prediction to the latest intact decoded reference frame without emitting an IDR spike.
     SendRpsi {
         session_epoch: u32,
@@ -31,7 +38,7 @@ pub struct RecoveryScheduler {
     encoder_supports_ltr: bool,
     last_rpsi: Option<Instant>,
     last_pli: Option<Instant>,
-    last_nacked_frame: Option<u32>,
+    last_nacked: Option<(u32, u16)>,
 }
 
 impl Default for RecoveryScheduler {
@@ -46,7 +53,7 @@ impl RecoveryScheduler {
             encoder_supports_ltr: false,
             last_rpsi: None,
             last_pli: None,
-            last_nacked_frame: None,
+            last_nacked: None,
         }
     }
 
@@ -68,15 +75,45 @@ impl RecoveryScheduler {
         rtt: Duration,
         now: Instant,
     ) -> Option<RecoveryAction> {
-        // Tier 2: Single-shot NACK only when RTT < 35 ms and shard bitmap is known.
+        self.on_incomplete_frame_range(
+            session_epoch,
+            frame_id,
+            0,
+            missing_bitmap,
+            last_good_frame_id,
+            rtt,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_incomplete_frame_range(
+        &mut self,
+        session_epoch: u32,
+        frame_id: u32,
+        base_shard_idx: u16,
+        missing_bitmap: u64,
+        last_good_frame_id: Option<u32>,
+        rtt: Duration,
+        now: Instant,
+    ) -> Option<RecoveryAction> {
+        // Tier 2: Single-shot NACK per 64-shard window when RTT < 35 ms and bitmap is known.
         if rtt < Duration::from_millis(35)
             && missing_bitmap != 0
-            && self.last_nacked_frame != Some(frame_id)
+            && self.last_nacked != Some((frame_id, base_shard_idx))
         {
-            self.last_nacked_frame = Some(frame_id);
-            return Some(RecoveryAction::SendNack {
+            self.last_nacked = Some((frame_id, base_shard_idx));
+            if base_shard_idx == 0 {
+                return Some(RecoveryAction::SendNack {
+                    session_epoch,
+                    frame_id,
+                    missing_bitmap,
+                });
+            }
+            return Some(RecoveryAction::SendNackRange {
                 session_epoch,
                 frame_id,
+                base_shard_idx,
                 missing_bitmap,
             });
         }
@@ -178,6 +215,25 @@ mod tests {
                 t0 + Duration::from_millis(200),
             ),
             None
+        );
+
+        // NACK range above shard 64 emits SendNackRange
+        assert_eq!(
+            sched.on_incomplete_frame_range(
+                1,
+                20,
+                64,
+                0b100,
+                Some(19),
+                Duration::from_millis(3),
+                t0 + Duration::from_millis(250),
+            ),
+            Some(RecoveryAction::SendNackRange {
+                session_epoch: 1,
+                frame_id: 20,
+                base_shard_idx: 64,
+                missing_bitmap: 0b100,
+            })
         );
     }
 }

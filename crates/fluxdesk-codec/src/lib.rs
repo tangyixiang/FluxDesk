@@ -14,8 +14,8 @@ use fluxdesk_capture::CapturedFrame;
 use fluxdesk_proto::{CodecCapability, MediaBackend, VideoCodec};
 
 pub use probe::{
-    CodecCapabilityCache, backend_cli_name, default_cache_path, load_or_probe_capabilities,
-    parse_backend_name, run_probe_cli, run_probe_in_process_no_cache,
+    CodecCapabilityCache, backend_cli_name, default_cache_path, load_cached_capabilities_only,
+    load_or_probe_capabilities, parse_backend_name, run_probe_cli, run_probe_in_process_no_cache,
 };
 
 #[derive(Debug, thiserror::Error)]

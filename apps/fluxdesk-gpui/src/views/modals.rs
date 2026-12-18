@@ -1,9 +1,10 @@
-use fluxdesk_core::PendingPairRequest;
+use fluxdesk_core::{PendingPairRequest, RouteKind, TransferDirection, TransferStatus};
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::app::FluxDeskApp;
-use crate::backend::BackendCommand;
-use crate::components::{editable_field, toggle_pill};
+use crate::backend::{BackendCommand, UiSnapshot};
+use crate::components::{badge, editable_field, toggle_pill};
 use crate::state::{EditField, StreamPresetModalState};
 use crate::theme;
 
@@ -17,48 +18,46 @@ pub fn render_pair_modal(
     div()
         .absolute()
         .inset_0()
-        .bg(rgba(0x07090db8))
+        .bg(theme::modal_backdrop())
         .flex()
         .items_center()
         .justify_center()
         .child(
             div()
-                .w(px(400.0))
+                .w(px(390.0))
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_strong())
-                .rounded(px(10.0))
+                .rounded(px(14.0))
                 .p(px(20.0))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(14.0))
                 .child(
                     div()
-                        .text_size(px(14.5))
+                        .text_size(px(15.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child("配对授权请求"),
+                        .child("设备配对请求"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .text_color(theme::text_secondary())
                         .child(format!(
-                            "设备 {} 请求与本机建立信任配对，请核对设备标识并确认是否允许。",
+                            "{} 请求连接本机，请核对配对码：",
                             req.controller_name
                         )),
                 )
                 .child(
                     div()
-                        .py(px(12.0))
-                        .rounded(px(8.0))
-                        .bg(theme::bg_input())
-                        .border_1()
-                        .border_color(theme::border())
+                        .py(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(theme::bg_subtle())
                         .flex()
                         .justify_center()
-                        .text_size(px(26.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(28.0))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme::text_primary())
                         .child(req.pin.clone()),
                 )
@@ -73,12 +72,10 @@ pub fn render_pair_modal(
                                 .cursor_pointer()
                                 .px(px(12.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(theme::bg_app())
-                                .border_1()
-                                .border_color(theme::border())
-                                .text_size(px(12.5))
-                                .text_color(theme::text_secondary())
+                                .rounded(px(8.0))
+                                .bg(theme::red_soft())
+                                .text_size(px(13.0))
+                                .text_color(theme::red_text())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.backend.send(BackendCommand::RespondPair {
                                         request_id: req_id_deny.clone(),
@@ -92,12 +89,14 @@ pub fn render_pair_modal(
                             div()
                                 .id("approve-pair")
                                 .cursor_pointer()
-                                .px(px(12.0))
+                                .px(px(14.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(8.0))
                                 .bg(theme::accent())
-                                .text_size(px(12.5))
-                                .text_color(theme::text_primary())
+                                .hover(|s| s.bg(theme::accent_hover()))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_on_accent())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.backend.send(BackendCommand::RespondPair {
                                         request_id: req_id_approve.clone(),
@@ -105,9 +104,239 @@ pub fn render_pair_modal(
                                     });
                                     cx.notify();
                                 }))
-                                .child("允许配对"),
+                                .child("信任并允许"),
                         ),
                 ),
+        )
+}
+
+pub fn render_transfer_modal(
+    app: &FluxDeskApp,
+    snap: &UiSnapshot,
+    cx: &mut Context<FluxDeskApp>,
+) -> impl IntoElement {
+    let target_device = app.drafts.transfer_modal_device.clone().or_else(|| {
+        snap.devices
+            .iter()
+            .find(|d| d.route != RouteKind::Offline)
+            .cloned()
+    });
+    let title = match &app.drafts.transfer_modal_device {
+        Some(dev) => format!("文件传输 · {}", dev.hostname),
+        None => "传输记录".to_string(),
+    };
+    let clip_enabled = snap.config.stream_defaults.clipboard_sync;
+
+    let mut list_box = div()
+        .id("transfer-list-scroll")
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .max_h(px(240.0))
+        .overflow_y_scroll();
+    let visible_records: Vec<_> = snap
+        .transfers
+        .iter()
+        .filter(|rec| match &app.drafts.transfer_modal_device {
+            Some(dev) => rec.peer_name == dev.hostname,
+            None => true,
+        })
+        .take(12)
+        .collect();
+
+    if visible_records.is_empty() {
+        list_box = list_box.child(
+            div()
+                .py(px(20.0))
+                .text_size(px(12.5))
+                .text_color(theme::text_muted())
+                .flex()
+                .justify_center()
+                .child("暂无传输记录"),
+        );
+    } else {
+        for rec in visible_records {
+            let pct = if rec.total_bytes > 0 {
+                ((rec.transferred_bytes as f32 / rec.total_bytes as f32) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let dir = match rec.direction {
+                TransferDirection::Send => "发送",
+                TransferDirection::Receive => "接收",
+            };
+            let (st_label, st_bg, st_fg) = match rec.status {
+                TransferStatus::Verified => ("已完成", theme::green_soft(), theme::green_text()),
+                TransferStatus::Failed(_) => ("失败", theme::red_soft(), theme::red_text()),
+                TransferStatus::InProgress => ("传输中", theme::accent_soft(), theme::accent()),
+            };
+            let size_str = format_bytes(rec.total_bytes);
+
+            let mut row = div()
+                .p(px(10.0))
+                .rounded(px(9.0))
+                .bg(theme::bg_app())
+                .border_1()
+                .border_color(theme::border())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(format!("{dir} · {} ({size_str})", rec.file_name)),
+                        )
+                        .child(badge(st_label, st_bg, st_fg)),
+                );
+
+            if matches!(rec.status, TransferStatus::InProgress) {
+                row = row.child(
+                    div()
+                        .h(px(5.0))
+                        .w_full()
+                        .rounded(px(99.0))
+                        .bg(theme::bg_subtle())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(pct / 100.0))
+                                .bg(theme::accent()),
+                        ),
+                );
+            }
+            list_box = list_box.child(row);
+        }
+    }
+
+    div()
+        .id("transfer-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(theme::modal_backdrop())
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.drafts.transfer_history_open = false;
+                this.drafts.transfer_modal_device = None;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .w(px(450.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_strong())
+                .rounded(px(14.0))
+                .p(px(20.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .id("transfer-close-btn")
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(theme::text_secondary())
+                                .hover(|s| s.bg(theme::bg_subtle()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.drafts.transfer_history_open = false;
+                                    this.drafts.transfer_modal_device = None;
+                                    cx.notify();
+                                }))
+                                .child("关闭"),
+                        ),
+                )
+                .when_some(target_device, |el, dev| {
+                    let dev_name = dev.hostname.clone();
+                    el.child(
+                        div()
+                            .id("transfer-pick-file")
+                            .cursor_pointer()
+                            .py(px(18.0))
+                            .px(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(theme::bg_subtle())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .hover(|s| s.border_color(theme::accent()))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                let dev_send = dev.clone();
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: true,
+                                    prompt: Some("选择要发送的文件".into()),
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(Ok(Some(paths))) = rx.await {
+                                        let _ = this.update(cx, |app, cx| {
+                                            for path in paths {
+                                                app.backend.send(BackendCommand::SendFile {
+                                                    device: dev_send.clone(),
+                                                    path,
+                                                });
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }))
+                            .child(format!("点击选择文件，立即发送至 {dev_name}")),
+                    )
+                })
+                .child(modal_toggle_row(
+                    "同步剪切板",
+                    "transfer-clip-sync",
+                    clip_enabled,
+                    move |this, _, _, cx| {
+                        let mut cfg = this.backend.read_snapshot().config;
+                        cfg.stream_defaults.clipboard_sync = !clip_enabled;
+                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(list_box),
         )
 }
 
@@ -116,49 +345,58 @@ pub fn render_preset_modal(
     modal: &StreamPresetModalState,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
-    let yuv444 = modal.yuv444;
-    let hdr = modal.hdr;
-    let game_mode = modal.game_mode;
+    let sharpen = modal.sharpen;
     let clip_sync = modal.clipboard_sync;
+    let enable_audio = modal.enable_audio;
+    let use_virtual = modal.use_virtual_display;
+    let fullscreen = modal.fullscreen;
 
     div()
+        .id("preset-modal-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x07090db8))
+        .bg(theme::modal_backdrop())
         .flex()
         .items_center()
         .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.drafts.preset_modal = None;
+                this.drafts.blur();
+                cx.notify();
+            }),
+        )
         .child(
             div()
-                .w(px(470.0))
+                .w(px(460.0))
                 .bg(theme::bg_surface())
                 .border_1()
                 .border_color(theme::border_strong())
-                .rounded(px(10.0))
+                .rounded(px(14.0))
                 .p(px(20.0))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(13.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(
                     div()
-                        .text_size(px(14.5))
+                        .text_size(px(15.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child(format!("串流预设 · {}", modal.device.hostname)),
+                        .child(format!("连接预设 · {}", modal.device.hostname)),
                 )
-                // Quick resolution presets
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(res_quick_btn("res-native", "跟随远程", None, None, cx))
-                        .child(res_quick_btn("res-1080p", "1080p", Some(1920), Some(1080), cx))
-                        .child(res_quick_btn("res-1440p", "1440p", Some(2560), Some(1440), cx))
-                        .child(res_quick_btn("res-4k", "4K", Some(3840), Some(2160), cx)),
+                        .child(res_quick_btn("res-native", "跟随屏幕", None, None, cx))
+                        .child(res_quick_btn("res-4k", "4K", Some(3840), Some(2160), cx))
+                        .child(res_quick_btn("res-2k", "2K", Some(2560), Some(1440), cx))
+                        .child(res_quick_btn("res-1080p", "1080p", Some(1920), Some(1080), cx)),
                 )
                 .child(
                     div()
@@ -183,22 +421,22 @@ pub fn render_preset_modal(
                             EditField::PresetHeight,
                             app,
                             cx,
-                        ))
-                        .child(editable_field(
-                            "preset-fps",
-                            "帧率 (FPS)",
-                            "60",
-                            &modal.fps,
-                            false,
-                            EditField::PresetFps,
-                            app,
-                            cx,
                         )),
                 )
                 .child(
                     div()
                         .flex()
                         .gap(px(10.0))
+                        .child(editable_field(
+                            "preset-fps",
+                            "帧率 (fps)",
+                            "60",
+                            &modal.fps,
+                            false,
+                            EditField::PresetFps,
+                            app,
+                            cx,
+                        ))
                         .child(editable_field(
                             "preset-bitrate",
                             "码率 (Kbps)",
@@ -208,70 +446,71 @@ pub fn render_preset_modal(
                             EditField::PresetBitrate,
                             app,
                             cx,
-                        ))
-                        .child(editable_field(
-                            "preset-pkt",
-                            "公网包大小",
-                            "1200",
-                            &modal.packet_size,
-                            false,
-                            EditField::PresetPacketSize,
-                            app,
-                            cx,
                         )),
                 )
-                // Toggles
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .pt(px(4.0))
+                        .pt(px(6.0))
                         .border_t_1()
                         .border_color(theme::border())
                         .child(modal_toggle_row(
-                            "YUV 4:4:4 文字锐利模式",
-                            "preset-yuv444",
-                            yuv444,
+                            "文字锐利增强",
+                            "preset-sharpen",
+                            sharpen,
                             |this, _, _, cx| {
                                 if let Some(m) = &mut this.drafts.preset_modal {
-                                    m.yuv444 = !m.yuv444;
+                                    m.sharpen = !m.sharpen;
                                 }
                                 cx.notify();
                             },
                             cx,
                         ))
                         .child(modal_toggle_row(
-                            "游戏键鼠直通 (HID 1:1)",
-                            "preset-gamemode",
-                            game_mode,
-                            |this, _, _, cx| {
-                                if let Some(m) = &mut this.drafts.preset_modal {
-                                    m.game_mode = !m.game_mode;
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        ))
-                        .child(modal_toggle_row(
-                            "HDR 输出",
-                            "preset-hdr",
-                            hdr,
-                            |this, _, _, cx| {
-                                if let Some(m) = &mut this.drafts.preset_modal {
-                                    m.hdr = !m.hdr;
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        ))
-                        .child(modal_toggle_row(
-                            "双向剪贴板同步",
+                            "同步剪切板",
                             "preset-clip",
                             clip_sync,
                             |this, _, _, cx| {
                                 if let Some(m) = &mut this.drafts.preset_modal {
                                     m.clipboard_sync = !m.clipboard_sync;
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(modal_toggle_row(
+                            "传输系统声音",
+                            "preset-audio",
+                            enable_audio,
+                            |this, _, _, cx| {
+                                if let Some(m) = &mut this.drafts.preset_modal {
+                                    m.enable_audio = !m.enable_audio;
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(modal_toggle_row(
+                            "优先使用虚拟屏",
+                            "preset-virtual-disp",
+                            use_virtual,
+                            |this, _, _, cx| {
+                                if let Some(m) = &mut this.drafts.preset_modal {
+                                    m.use_virtual_display = !m.use_virtual_display;
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(modal_toggle_row(
+                            "连接后直接全屏",
+                            "preset-fullscreen",
+                            fullscreen,
+                            |this, _, _, cx| {
+                                if let Some(m) = &mut this.drafts.preset_modal {
+                                    m.fullscreen = !m.fullscreen;
                                 }
                                 cx.notify();
                             },
@@ -283,15 +522,15 @@ pub fn render_preset_modal(
                         .flex()
                         .justify_end()
                         .gap(px(8.0))
-                        .pt(px(6.0))
+                        .pt(px(4.0))
                         .child(
                             div()
                                 .id("preset-cancel")
                                 .cursor_pointer()
                                 .px(px(12.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(theme::bg_app())
+                                .rounded(px(8.0))
+                                .bg(theme::bg_surface())
                                 .border_1()
                                 .border_color(theme::border())
                                 .text_size(px(12.5))
@@ -309,8 +548,8 @@ pub fn render_preset_modal(
                                 .cursor_pointer()
                                 .px(px(12.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(theme::bg_app())
+                                .rounded(px(8.0))
+                                .bg(theme::bg_surface())
                                 .border_1()
                                 .border_color(theme::border_strong())
                                 .text_size(px(12.5))
@@ -326,19 +565,20 @@ pub fn render_preset_modal(
                                     }
                                     cx.notify();
                                 }))
-                                .child("仅保存"),
+                                .child("保存"),
                         )
                         .child(
                             div()
                                 .id("preset-save-connect")
                                 .cursor_pointer()
-                                .px(px(12.0))
+                                .px(px(14.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(8.0))
                                 .bg(theme::accent())
                                 .hover(|s| s.bg(theme::accent_hover()))
                                 .text_size(px(12.5))
-                                .text_color(theme::text_primary())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_on_accent())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(m) = this.drafts.preset_modal.take() {
                                         let mut cfg = this.backend.read_snapshot().config;
@@ -370,14 +610,14 @@ fn res_quick_btn(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(9.0))
+        .px(px(10.0))
         .py(px(4.0))
-        .rounded(px(5.0))
-        .bg(theme::bg_input())
+        .rounded(px(7.0))
+        .bg(theme::bg_subtle())
         .border_1()
         .border_color(theme::border())
         .hover(|s| s.bg(theme::bg_surface_hover()))
-        .text_size(px(11.5))
+        .text_size(px(12.0))
         .text_color(theme::text_secondary())
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(m) = &mut this.drafts.preset_modal {
@@ -402,9 +642,21 @@ fn modal_toggle_row(
         .justify_between()
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(12.5))
                 .text_color(theme::text_secondary())
                 .child(label),
         )
         .child(toggle_pill(id, enabled, "开启", "关闭", on_toggle, cx))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }

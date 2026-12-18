@@ -10,7 +10,8 @@ use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, EnumDisplayMonitors, GetDC, HDC, HMONITOR, ReleaseDC,
+    DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, ReleaseDC,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -32,7 +33,9 @@ pub struct WindowsInputInjector {
     source_os: OsKind,
     mode: KeyMappingMode,
     pressed_scancodes: HashSet<(u16, bool)>,
-    cached_monitors: Vec<RECT>,
+    pressed_buttons: HashSet<u8>,
+    cached_monitors: Vec<(String, RECT)>,
+    active_display_id: Option<String>,
     monitors_refreshed_at: Instant,
 }
 
@@ -42,12 +45,14 @@ impl WindowsInputInjector {
             source_os,
             mode,
             pressed_scancodes: HashSet::new(),
+            pressed_buttons: HashSet::new(),
             cached_monitors: enumerate_monitor_rects(),
+            active_display_id: None,
             monitors_refreshed_at: Instant::now(),
         }
     }
 
-    fn monitors(&mut self) -> &[RECT] {
+    fn monitors(&mut self) -> &[(String, RECT)] {
         if self.monitors_refreshed_at.elapsed() >= Duration::from_secs(2)
             || self.cached_monitors.is_empty()
         {
@@ -88,14 +93,64 @@ impl WindowsInputInjector {
     }
 
     fn send_mouse(&self, mi: MOUSEINPUT) {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 { mi },
-        };
-        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        self.send_mouse_batch(&[mi]);
+    }
+
+    fn send_mouse_batch(&self, mis: &[MOUSEINPUT]) {
+        let inputs: Vec<INPUT> = mis
+            .iter()
+            .copied()
+            .map(|mi| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 { mi },
+            })
+            .collect();
+        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
         if sent == 0 {
             log_send_input_uipi_warning();
         }
+    }
+
+    fn track_mouse_button(&mut self, button: u8, pressed: bool) {
+        if pressed {
+            self.pressed_buttons.insert(button);
+        } else {
+            self.pressed_buttons.remove(&button);
+        }
+    }
+
+    fn abs_mouse_input(&mut self, display_id: u32, x: u16, y: u16) -> MOUSEINPUT {
+        let active_name = self.active_display_id.clone();
+        let monitors = self.monitors().to_vec();
+        let (vx, vy) =
+            map_normalized_to_virtual_desktop(&monitors, active_name.as_deref(), display_id, x, y);
+        MOUSEINPUT {
+            dx: vx,
+            dy: vy,
+            mouseData: 0,
+            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            time: 0,
+            dwExtraInfo: 0,
+        }
+    }
+}
+
+fn mouse_button_flags(
+    button: u8,
+    pressed: bool,
+) -> Option<(windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS, u32)> {
+    match (button, pressed) {
+        (0, true) => Some((MOUSEEVENTF_LEFTDOWN, 0)),
+        (0, false) => Some((MOUSEEVENTF_LEFTUP, 0)),
+        (1, true) => Some((MOUSEEVENTF_RIGHTDOWN, 0)),
+        (1, false) => Some((MOUSEEVENTF_RIGHTUP, 0)),
+        (2, true) => Some((MOUSEEVENTF_MIDDLEDOWN, 0)),
+        (2, false) => Some((MOUSEEVENTF_MIDDLEUP, 0)),
+        (3, true) => Some((MOUSEEVENTF_XDOWN, 1)),
+        (3, false) => Some((MOUSEEVENTF_XUP, 1)),
+        (4, true) => Some((MOUSEEVENTF_XDOWN, 2)),
+        (4, false) => Some((MOUSEEVENTF_XUP, 2)),
+        _ => None,
     }
 }
 
@@ -112,16 +167,8 @@ impl InputInjector for WindowsInputInjector {
                 }
             }
             InputEvent::MouseMoveAbs { display_id, x, y } => {
-                let monitors = self.monitors().to_vec();
-                let (vx, vy) = map_normalized_to_virtual_desktop(&monitors, display_id, x, y);
-                self.send_mouse(MOUSEINPUT {
-                    dx: vx,
-                    dy: vy,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    time: 0,
-                    dwExtraInfo: 0,
-                });
+                let mi = self.abs_mouse_input(display_id, x, y);
+                self.send_mouse(mi);
             }
             InputEvent::MouseMoveRel { dx, dy } => {
                 self.send_mouse(MOUSEINPUT {
@@ -134,19 +181,10 @@ impl InputInjector for WindowsInputInjector {
                 });
             }
             InputEvent::MouseButton { button, pressed } => {
-                let (flags, data) = match (button, pressed) {
-                    (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-                    (0, false) => (MOUSEEVENTF_LEFTUP, 0),
-                    (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-                    (1, false) => (MOUSEEVENTF_RIGHTUP, 0),
-                    (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-                    (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-                    (3, true) => (MOUSEEVENTF_XDOWN, 1),
-                    (3, false) => (MOUSEEVENTF_XUP, 1),
-                    (4, true) => (MOUSEEVENTF_XDOWN, 2),
-                    (4, false) => (MOUSEEVENTF_XUP, 2),
-                    _ => return Ok(()),
+                let Some((flags, data)) = mouse_button_flags(button, pressed) else {
+                    return Ok(());
                 };
+                self.track_mouse_button(button, pressed);
                 self.send_mouse(MOUSEINPUT {
                     dx: 0,
                     dy: 0,
@@ -155,6 +193,28 @@ impl InputInjector for WindowsInputInjector {
                     time: 0,
                     dwExtraInfo: 0,
                 });
+            }
+            InputEvent::MouseButtonAbs {
+                display_id,
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                let Some((flags, data)) = mouse_button_flags(button, pressed) else {
+                    return Ok(());
+                };
+                self.track_mouse_button(button, pressed);
+                let move_mi = self.abs_mouse_input(display_id, x, y);
+                let btn_mi = MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                };
+                self.send_mouse_batch(&[move_mi, btn_mi]);
             }
             InputEvent::MouseWheel { dx, dy } => {
                 if dy != 0 {
@@ -198,11 +258,30 @@ impl InputInjector for WindowsInputInjector {
         for (code, extended) in held {
             self.send_key(WinScancode { code, extended }, false);
         }
+        let held_btns: Vec<u8> = self.pressed_buttons.drain().collect();
+        for btn in held_btns {
+            if let Some((flags, data)) = mouse_button_flags(btn, false) {
+                self.send_mouse(MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                });
+            }
+        }
         Ok(())
     }
 
     fn set_mode(&mut self, mode: KeyMappingMode) {
         self.mode = mode;
+    }
+
+    fn set_active_display(&mut self, display_id: Option<&str>) {
+        self.active_display_id = display_id.map(|s| s.to_string());
+        self.cached_monitors = enumerate_monitor_rects();
+        self.monitors_refreshed_at = Instant::now();
     }
 }
 
@@ -213,15 +292,21 @@ impl Drop for WindowsInputInjector {
 }
 
 fn map_normalized_to_virtual_desktop(
-    monitors: &[RECT],
+    monitors: &[(String, RECT)],
+    active_display_id: Option<&str>,
     display_id: u32,
     norm_x: u16,
     norm_y: u16,
 ) -> (i32, i32) {
-    let target_rect = monitors
-        .get(display_id as usize)
-        .or_else(|| monitors.first())
-        .copied();
+    let target_rect = active_display_id
+        .and_then(|name| {
+            monitors
+                .iter()
+                .find(|(dev, _)| dev.eq_ignore_ascii_case(name))
+                .map(|(_, r)| *r)
+        })
+        .or_else(|| monitors.get(display_id as usize).map(|(_, r)| *r))
+        .or_else(|| monitors.first().map(|(_, r)| *r));
 
     let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
@@ -241,17 +326,33 @@ fn map_normalized_to_virtual_desktop(
     }
 }
 
-fn enumerate_monitor_rects() -> Vec<RECT> {
-    let mut rects: Vec<RECT> = Vec::new();
+fn enumerate_monitor_rects() -> Vec<(String, RECT)> {
+    let mut rects: Vec<(String, RECT)> = Vec::new();
     unsafe extern "system" fn cb(
-        _hmon: HMONITOR,
+        hmon: HMONITOR,
         _hdc: HDC,
         lprect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
         if !lprect.is_null() {
-            let list = unsafe { &mut *(lparam.0 as *mut Vec<RECT>) };
-            list.push(unsafe { *lprect });
+            let list = unsafe { &mut *(lparam.0 as *mut Vec<(String, RECT)>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            let dev_name = if unsafe {
+                GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO)
+            }
+            .as_bool()
+            {
+                let len = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                String::from_utf16_lossy(&info.szDevice[..len])
+            } else {
+                String::new()
+            };
+            list.push((dev_name, unsafe { *lprect }));
         }
         BOOL(1)
     }
@@ -260,12 +361,12 @@ fn enumerate_monitor_rects() -> Vec<RECT> {
             None,
             None,
             Some(cb),
-            LPARAM(&mut rects as *mut Vec<RECT> as isize),
+            LPARAM(&mut rects as *mut Vec<(String, RECT)> as isize),
         );
     }
     // Always place the primary display (origin 0,0) at index 0 to match DXGI target output 0,
     // and order secondary displays deterministically left-to-right, top-to-bottom.
-    rects.sort_by_key(|r| {
+    rects.sort_by_key(|(_, r)| {
         let is_secondary = if r.left == 0 && r.top == 0 { 0u8 } else { 1u8 };
         (is_secondary, r.left, r.top)
     });

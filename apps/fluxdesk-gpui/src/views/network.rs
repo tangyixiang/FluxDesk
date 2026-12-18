@@ -31,17 +31,17 @@ pub fn render_network(
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(panel_title("EasyTier 组网配置 (--no-tun)"))
+                                .child(panel_title("组网配置"))
                                 .child(badge(
                                     if snap.easytier_running {
-                                        "运行中"
+                                        "已组网"
                                     } else {
                                         "未连接"
                                     },
                                     if snap.easytier_running {
                                         theme::green_soft()
                                     } else {
-                                        theme::bg_input()
+                                        theme::bg_subtle()
                                     },
                                     if snap.easytier_running {
                                         theme::green_text()
@@ -55,8 +55,8 @@ pub fn render_network(
                                 .flex()
                                 .gap(px(4.0))
                                 .p(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(theme::bg_input())
+                                .rounded(px(7.0))
+                                .bg(theme::bg_subtle())
                                 .border_1()
                                 .border_color(theme::border())
                                 .child(mode_btn(
@@ -98,8 +98,8 @@ pub fn render_network(
                         ))
                         .child(editable_field(
                             "field-net-secret",
-                            "网络密钥",
-                            "输入共享网络密钥",
+                            "网络密码",
+                            "输入网络密码",
                             &app.drafts.network_secret,
                             true,
                             EditField::NetworkSecret,
@@ -109,7 +109,7 @@ pub fn render_network(
                 )
                 .child(editable_field(
                     "field-peers",
-                    "节点地址 (多个以逗号分隔)",
+                    "节点地址（可选，多个以逗号分隔）",
                     "例如 tcp://public.easytier.top:11010",
                     &app.drafts.peers,
                     false,
@@ -128,8 +128,8 @@ pub fn render_network(
                                 .cursor_pointer()
                                 .px(px(12.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(theme::bg_app())
+                                .rounded(px(7.0))
+                                .bg(theme::bg_surface())
                                 .border_1()
                                 .border_color(theme::border())
                                 .hover(|s| s.bg(theme::bg_surface_hover()))
@@ -139,19 +139,20 @@ pub fn render_network(
                                     this.backend.send(BackendCommand::DisconnectEasyTier);
                                     cx.notify();
                                 }))
-                                .child("断开"),
+                                .child("断开网络"),
                         )
                         .child(
                             div()
                                 .id("save-network-btn")
                                 .cursor_pointer()
-                                .px(px(12.0))
+                                .px(px(14.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(7.0))
                                 .bg(theme::accent())
                                 .hover(|s| s.bg(theme::accent_hover()))
                                 .text_size(px(12.5))
-                                .text_color(theme::text_primary())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_on_accent())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let mut cfg = this.backend.read_snapshot().config;
                                     this.drafts.apply_network_to_config(&mut cfg);
@@ -164,18 +165,7 @@ pub fn render_network(
         )
         .child(
             panel()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(panel_title("EasyTier 节点遥测 (RPC 实时数据)"))
-                        .child(badge(
-                            format!("RPC :{}", snap.config.easytier.rpc_portal_port),
-                            theme::bg_input(),
-                            theme::text_secondary(),
-                        )),
-                )
+                .child(panel_title("在线节点"))
                 .child(render_peer_table(snap)),
         )
 }
@@ -184,77 +174,73 @@ fn render_peer_table(snap: &UiSnapshot) -> impl IntoElement {
     if snap.easytier_peers.is_empty() {
         return div()
             .py(px(16.0))
-            .text_size(px(12.0))
+            .text_size(px(12.5))
             .text_color(theme::text_muted())
-            .child("暂无 EasyTier 节点遥测。保存配置连接网络后将实时显示路径、延迟、丢包与收发流量。");
+            .child("暂无在线节点，加入网络后将显示可连接设备。");
     }
 
     let mut table = div().flex().flex_col().gap(px(4.0)).child(
         div()
             .px(px(10.0))
-            .py(px(5.0))
+            .py(px(6.0))
             .flex()
             .items_center()
-            .text_size(px(11.0))
+            .text_size(px(11.5))
             .text_color(theme::text_muted())
-            .child(div().w(px(170.0)).child("主机名"))
-            .child(div().w(px(120.0)).child("虚拟 IP"))
-            .child(div().w(px(90.0)).child("路径"))
+            .child(div().flex_1().child("设备名"))
+            .child(div().w(px(130.0)).child("虚拟 IP"))
+            .child(div().w(px(95.0)).child("传输方式"))
             .child(div().w(px(85.0)).child("延迟"))
-            .child(div().w(px(75.0)).child("丢包"))
-            .child(div().flex_1().child("收 / 发")),
+            .child(div().w(px(75.0)).child("丢包")),
     );
 
     for peer in &snap.easytier_peers {
-        let (path_bg, path_fg) = if peer.cost.eq_ignore_ascii_case("local") {
-            (theme::bg_surface_hover(), theme::text_secondary())
+        let (path_label, path_bg, path_fg) = if peer.cost.eq_ignore_ascii_case("local") {
+            ("本机", theme::bg_subtle(), theme::text_secondary())
         } else if peer.cost.eq_ignore_ascii_case("p2p") {
-            (theme::accent_soft(), theme::accent())
+            ("直连", theme::green_soft(), theme::green_text())
         } else {
-            (theme::amber_soft(), theme::amber_text())
+            ("中继", theme::amber_soft(), theme::amber_text())
         };
         let lat = peer
             .lat_ms
-            .map(|ms| format!("{ms:.1} ms"))
+            .map(|ms| format!("{ms:.0} ms"))
             .unwrap_or_else(|| "-".to_string());
-        let traffic = format!("{} / {}", peer.rx_bytes, peer.tx_bytes);
 
         table = table.child(
             div()
                 .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(6.0))
-                .bg(theme::bg_input())
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(theme::bg_app())
+                .border_1()
+                .border_color(theme::border())
                 .flex()
                 .items_center()
-                .text_size(px(12.0))
+                .text_size(px(12.5))
                 .text_color(theme::text_secondary())
                 .child(
                     div()
-                        .w(px(170.0))
+                        .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
                         .child(peer.hostname.clone()),
                 )
-                .child(div().w(px(120.0)).child(peer.ipv4.clone()))
+                .child(div().w(px(130.0)).child(peer.ipv4.clone()))
                 .child(
                     div()
-                        .w(px(90.0))
+                        .w(px(95.0))
                         .flex()
-                        .child(badge(peer.cost.clone(), path_bg, path_fg)),
+                        .child(badge(path_label, path_bg, path_fg)),
                 )
                 .child(div().w(px(85.0)).child(lat))
-                .child(div().w(px(75.0)).child(peer.loss_rate.clone()))
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(traffic),
-                ),
+                .child(div().w(px(75.0)).child(peer.loss_rate.clone())),
         );
     }
+
     table
 }
 
@@ -270,21 +256,26 @@ fn mode_btn(
         .cursor_pointer()
         .px(px(10.0))
         .py(px(4.0))
-        .rounded(px(4.0))
+        .rounded(px(5.0))
         .bg(if active {
-            theme::bg_surface_hover()
+            theme::bg_surface()
         } else {
             gpui::transparent_black()
         })
-        .text_size(px(12.0))
+        .text_size(px(11.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(if active {
             theme::text_primary()
         } else {
             theme::text_secondary()
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            let saved_et = this.backend.read_snapshot().config.easytier;
-            this.drafts.select_node_mode(target, &saved_et);
+            let cfg = this.backend.read_snapshot().config;
+            this.drafts.select_node_mode(target, &cfg.easytier);
             cx.notify();
         }))
         .child(label)

@@ -199,6 +199,13 @@ pub enum InputEvent {
         game_mode: bool,
     },
     ReleaseAllKeys,
+    MouseButtonAbs {
+        display_id: u32,
+        x: u16,
+        y: u16,
+        button: u8,
+        pressed: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +320,9 @@ pub enum ControlMessage {
         fps: u16,
         bitrate_kbps: u32,
     },
+    SwitchDisplay {
+        display_id: String,
+    },
     ResumeSession {
         session_id: String,
         last_frame_id: u32,
@@ -374,5 +384,14 @@ pub enum ControlMessage {
         transfer_id: String,
         verified: bool,
         error: Option<String>,
+    },
+    NackFrameRange {
+        session_epoch: u32,
+        frame_id: u32,
+        base_shard_idx: u16,
+        missing_bitmap: u64,
+    },
+    InputBlockedByUipi {
+        active: bool,
     },
 }

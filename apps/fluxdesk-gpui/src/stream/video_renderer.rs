@@ -20,6 +20,7 @@ pub fn compute_video_rect(
         VideoScaleMode::Contain => (vw / fw).min(vh / fh),
         VideoScaleMode::Cover => (vw / fw).max(vh / fh),
         VideoScaleMode::Stretch => return (0.0, 0.0, vw, vh),
+        VideoScaleMode::Original => (vw / fw).min(vh / fh).min(1.0),
     };
     let draw_w = (fw * scale).max(1.0);
     let draw_h = (fh * scale).max(1.0);
@@ -89,7 +90,8 @@ cbuffer VideoParams : register(b0) {
     float2 uv_scale;
     float2 uv_max;
     uint is_full_range;
-    float3 _pad;
+    uint sharpen;
+    float2 _pad;
 };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -109,7 +111,8 @@ cbuffer VideoParams : register(b0) {
     float2 uv_scale;
     float2 uv_max;
     uint is_full_range;
-    float3 _pad;
+    uint sharpen;
+    float2 _pad;
 };
 Texture2D<float> YTex : register(t0);
 Texture2D<float2> UVTex : register(t1);
@@ -123,6 +126,21 @@ struct VSOut {
 float4 main(VSOut input) : SV_TARGET {
     float2 uv_clamped = clamp(input.uv, float2(0.0, 0.0), uv_max);
     float y_raw = YTex.Sample(LinearClamp, uv_clamped);
+    if (sharpen != 0) {
+        uint tw = 1;
+        uint th = 1;
+        YTex.GetDimensions(tw, th);
+        float2 step_uv = float2(1.0 / max((float)tw, 1.0), 1.0 / max((float)th, 1.0));
+        float yn = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(0.0, -step_uv.y), float2(0.0, 0.0), uv_max));
+        float ys = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(0.0, step_uv.y), float2(0.0, 0.0), uv_max));
+        float yw = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(-step_uv.x, 0.0), float2(0.0, 0.0), uv_max));
+        float ye = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(step_uv.x, 0.0), float2(0.0, 0.0), uv_max));
+        float ymin = min(y_raw, min(min(yn, ys), min(yw, ye)));
+        float ymax = max(y_raw, max(max(yn, ys), max(yw, ye)));
+        float contrast = saturate(min(ymin, 1.0 - ymax) / max(ymax, 1e-3));
+        float lap = y_raw - 0.25 * (yn + ys + yw + ye);
+        y_raw = saturate(y_raw + lap * (0.45 * contrast));
+    }
     float2 uv_raw = UVTex.Sample(LinearClamp, uv_clamped);
     float y = (is_full_range != 0)
         ? y_raw
@@ -143,7 +161,8 @@ float4 main(VSOut input) : SV_TARGET {
         uv_scale: [f32; 2],
         uv_max: [f32; 2],
         is_full_range: u32,
-        _pad: [f32; 3],
+        sharpen: u32,
+        _pad: [f32; 2],
     }
 
     pub(crate) fn compile_video_shaders() -> Result<(ID3DBlob, ID3DBlob)> {
@@ -199,6 +218,7 @@ float4 main(VSOut input) : SV_TARGET {
         video_w: u32,
         video_h: u32,
         scale_mode: VideoScaleMode,
+        sharpen: bool,
         last_uv_scale: (f32, f32),
         last_uv_max: (f32, f32),
         last_is_full_range: bool,
@@ -225,6 +245,7 @@ float4 main(VSOut input) : SV_TARGET {
                 video_w: 0,
                 video_h: 0,
                 scale_mode: VideoScaleMode::Contain,
+                sharpen: true,
                 last_uv_scale: (1.0, 1.0),
                 last_uv_max: (1.0, 1.0),
                 last_is_full_range: true,
@@ -301,6 +322,18 @@ float4 main(VSOut input) : SV_TARGET {
                 return;
             }
             self.scale_mode = mode;
+            if self.video_w > 0 && self.video_h > 0 {
+                let (ux, uy) = self.last_uv_scale;
+                let (mx, my) = self.last_uv_max;
+                let _ = self.draw_current_nv12(ux, uy, mx, my, self.last_is_full_range);
+            }
+        }
+
+        pub fn set_sharpen(&mut self, enabled: bool) {
+            if self.sharpen == enabled {
+                return;
+            }
+            self.sharpen = enabled;
             if self.video_w > 0 && self.video_h > 0 {
                 let (ux, uy) = self.last_uv_scale;
                 let (mx, my) = self.last_uv_max;
@@ -560,7 +593,8 @@ float4 main(VSOut input) : SV_TARGET {
                         uv_scale: [uv_x, uv_y],
                         uv_max: [uv_max_x, uv_max_y],
                         is_full_range: u32::from(is_full_range),
-                        _pad: [0.0; 3],
+                        sharpen: u32::from(self.sharpen),
+                        _pad: [0.0; 2],
                     };
                     std::ptr::copy_nonoverlapping(
                         &params as *const VideoParamsCbuf as *const u8,
@@ -1035,19 +1069,40 @@ vertex VSOut video_vs(uint vid [[vertex_id]]) {
     return out;
 }
 
+struct MetalVideoParams {
+    uint is_full_range;
+    uint sharpen;
+};
+
+static inline float cas_luma(texture2d<float> y_tex, sampler s, float2 uv, float y_raw, uint sharpen) {
+    if (sharpen == 0u) {
+        return y_raw;
+    }
+    float2 step_uv = float2(1.0 / max((float)y_tex.get_width(), 1.0), 1.0 / max((float)y_tex.get_height(), 1.0));
+    float yn = y_tex.sample(s, saturate(uv + float2(0.0, -step_uv.y))).r;
+    float ys = y_tex.sample(s, saturate(uv + float2(0.0, step_uv.y))).r;
+    float yw = y_tex.sample(s, saturate(uv + float2(-step_uv.x, 0.0))).r;
+    float ye = y_tex.sample(s, saturate(uv + float2(step_uv.x, 0.0))).r;
+    float ymin = min(y_raw, min(min(yn, ys), min(yw, ye)));
+    float ymax = max(y_raw, max(max(yn, ys), max(yw, ye)));
+    float contrast = saturate(min(ymin, 1.0 - ymax) / max(ymax, 1e-3));
+    float lap = y_raw - 0.25 * (yn + ys + yw + ye);
+    return saturate(y_raw + lap * (0.45 * contrast));
+}
+
 fragment float4 nv12_fs(
     VSOut in [[stage_in]],
     texture2d<float> y_tex [[texture(0)]],
     texture2d<float> uv_tex [[texture(1)]],
-    constant uint &is_full_range [[buffer(0)]]
+    constant MetalVideoParams &params [[buffer(0)]]
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y_raw = y_tex.sample(s, in.uv).r;
+    float y_raw = cas_luma(y_tex, s, in.uv, y_tex.sample(s, in.uv).r, params.sharpen);
     float2 uv_raw = uv_tex.sample(s, in.uv).rg;
-    float y = (is_full_range != 0u)
+    float y = (params.is_full_range != 0u)
         ? y_raw
         : saturate((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
-    float2 uv = (is_full_range != 0u)
+    float2 uv = (params.is_full_range != 0u)
         ? (uv_raw - float2(0.5, 0.5))
         : ((uv_raw - float2(128.0 / 255.0, 128.0 / 255.0)) * (255.0 / 224.0));
     // BT.709 -> RGB
@@ -1073,15 +1128,15 @@ fragment float4 p010_fs(
     VSOut in [[stage_in]],
     texture2d<float> y_tex [[texture(0)]],
     texture2d<float> uv_tex [[texture(1)]],
-    constant uint &is_full_range [[buffer(0)]]
+    constant MetalVideoParams &params [[buffer(0)]]
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y_raw = y_tex.sample(s, in.uv).r;
+    float y_raw = cas_luma(y_tex, s, in.uv, y_tex.sample(s, in.uv).r, params.sharpen);
     float2 uv_raw = uv_tex.sample(s, in.uv).rg;
-    float y = (is_full_range != 0u)
+    float y = (params.is_full_range != 0u)
         ? y_raw
         : saturate((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0));
-    float2 uv = (is_full_range != 0u)
+    float2 uv = (params.is_full_range != 0u)
         ? (uv_raw - float2(0.5, 0.5))
         : ((uv_raw - float2(0.5, 0.5)) * (1023.0 / 896.0));
     // BT.2020 YCbCr -> PQ RGB -> lightweight Reinhard tone-map to SDR sRGB
@@ -1354,6 +1409,7 @@ fragment float4 p010_fs(
         client_size: (u32, u32),
         video_size: (u32, u32),
         scale_mode: VideoScaleMode,
+        sharpen: bool,
         render_us_ema: AtomicU32,
     }
 
@@ -1481,6 +1537,7 @@ fragment float4 p010_fs(
                     client_size: (w, h),
                     video_size: (0, 0),
                     scale_mode: VideoScaleMode::Contain,
+                    sharpen: true,
                     render_us_ema: AtomicU32::new(0),
                 })
             })
@@ -1521,6 +1578,10 @@ fragment float4 p010_fs(
 
         pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
             self.scale_mode = mode;
+        }
+
+        pub fn set_sharpen(&mut self, enabled: bool) {
+            self.sharpen = enabled;
         }
 
         pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
@@ -1783,7 +1844,15 @@ fragment float4 p010_fs(
                 height,
                 self.scale_mode,
             );
-            let full_range_flag: u32 = u32::from(is_full_range);
+            #[repr(C)]
+            struct MetalParams {
+                is_full_range: u32,
+                sharpen: u32,
+            }
+            let params = MetalParams {
+                is_full_range: u32::from(is_full_range),
+                sharpen: u32::from(self.sharpen),
+            };
             unsafe {
                 let _: () = msg_send![
                     encoder,
@@ -1801,8 +1870,8 @@ fragment float4 p010_fs(
                 let _: () = msg_send![encoder, setFragmentTexture: uv_mtl, atIndex: 1usize];
                 let _: () = msg_send![
                     encoder,
-                    setFragmentBytes: (&full_range_flag as *const u32 as *const c_void),
-                    length: std::mem::size_of::<u32>(),
+                    setFragmentBytes: (&params as *const MetalParams as *const c_void),
+                    length: std::mem::size_of::<MetalParams>(),
                     atIndex: 0usize
                 ];
                 let _: () = msg_send![
@@ -2046,6 +2115,13 @@ impl NativeVideoRenderer {
         let _ = mode;
     }
 
+    pub fn set_sharpen(&mut self, enabled: bool) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.inner.set_sharpen(enabled);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = enabled;
+    }
+
     pub fn video_size(&self) -> (u32, u32) {
         self.last_video_size
     }
@@ -2085,6 +2161,21 @@ mod tests {
         assert!((h - 562.5).abs() < 0.01);
         assert!((x - 0.0).abs() < 0.01);
         assert!((y - 118.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn original_scale_preserves_native_pixels_when_viewport_fits() {
+        let (x, y, w, h) = compute_video_rect(2560, 1440, 1920, 1080, VideoScaleMode::Original);
+        assert!((x - 320.0).abs() < 0.01);
+        assert!((y - 180.0).abs() < 0.01);
+        assert!((w - 1920.0).abs() < 0.01);
+        assert!((h - 1080.0).abs() < 0.01);
+
+        // When viewport is smaller than video, shrink uniformly rather than cropping
+        let (_sx, _sy, sw, sh) =
+            compute_video_rect(1280, 720, 2560, 1440, VideoScaleMode::Original);
+        assert!((sw - 1280.0).abs() < 0.01);
+        assert!((sh - 720.0).abs() < 0.01);
     }
 
     #[cfg(target_os = "windows")]

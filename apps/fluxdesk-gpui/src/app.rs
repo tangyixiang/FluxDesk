@@ -8,7 +8,7 @@ use crate::components::icon;
 use crate::state::{ActiveView, FormDrafts};
 use crate::stream::viewport::StreamViewport;
 use crate::theme;
-use crate::views::{devices, modals, network, runtime, settings, sidebar, transfers};
+use crate::views::{devices, modals, network, settings, sidebar};
 
 pub struct FluxDeskApp {
     pub backend: BackendHandle,
@@ -55,6 +55,21 @@ impl FluxDeskApp {
         }
     }
 
+    pub fn relaunch(&self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |_, cx| {
+            backend.shutdown().await;
+            if let Err(err) = fluxdesk_platform::relaunch_current_app() {
+                backend.send(BackendCommand::ReportError(format!(
+                    "重启应用失败: {err}"
+                )));
+                return;
+            }
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
     fn maybe_open_stream_window(&mut self, cx: &mut Context<Self>) {
         let meta = self.backend.stream_bridge.active_meta();
         let current_id = meta.as_ref().map(|m| m.session_id.clone());
@@ -68,12 +83,29 @@ impl FluxDeskApp {
         let Some(meta) = meta else { return };
         self.opened_stream_session_id = Some(meta.session_id.clone());
 
+        let snap = self.backend.read_snapshot();
+        let prefer_fullscreen = snap
+            .config
+            .device_presets
+            .get(&meta.device.device_id)
+            .map(|p| p.fullscreen)
+            .unwrap_or(snap.config.stream_defaults.fullscreen);
+
         let backend = self.backend.clone();
-        let win_w = meta.negotiated.capture_width.clamp(960, 1440) as f32;
-        let win_h = meta.negotiated.capture_height.clamp(600, 900) as f32;
+        let cap_w = meta.negotiated.capture_width.max(640) as f32;
+        let cap_h = meta.negotiated.capture_height.max(360) as f32;
+        let aspect = cap_w / cap_h;
+        let win_w = cap_w.min(1360.0).max(960.0);
+        let win_h = (win_w / aspect).clamp(580.0, 920.0);
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let window_bounds = if prefer_fullscreen {
+            WindowBounds::Fullscreen(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
+
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
             window_background: WindowBackgroundAppearance::Opaque,
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("FluxDesk - {}", meta.device.hostname).into()),
@@ -100,9 +132,15 @@ impl FluxDeskApp {
         cx: &mut Context<Self>,
     ) {
         if self.drafts.focused.is_none() {
-            if event.keystroke.key.as_str() == "escape" && self.drafts.preset_modal.is_some() {
-                self.drafts.preset_modal = None;
-                cx.notify();
+            if event.keystroke.key.as_str() == "escape" {
+                if self.drafts.preset_modal.is_some() {
+                    self.drafts.preset_modal = None;
+                    cx.notify();
+                } else if self.drafts.transfer_history_open {
+                    self.drafts.transfer_history_open = false;
+                    self.drafts.transfer_modal_device = None;
+                    cx.notify();
+                }
             }
             return;
         }
@@ -164,15 +202,14 @@ impl FluxDeskApp {
 }
 
 impl Render for FluxDeskApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.backend.read_snapshot();
         self.last_rendered_revision = snap.revision;
+        theme::sync_theme(snap.config.theme_mode, window.appearance());
 
         let body: AnyElement = match self.active_view {
             ActiveView::Devices => devices::render_devices(self, &snap, cx).into_any_element(),
-            ActiveView::Transfers => transfers::render_transfers(self, &snap, cx).into_any_element(),
             ActiveView::Network => network::render_network(self, &snap, cx).into_any_element(),
-            ActiveView::Runtime => runtime::render_runtime(self, &snap, cx).into_any_element(),
             ActiveView::Settings => settings::render_settings(self, &snap, cx).into_any_element(),
         };
 
@@ -203,9 +240,9 @@ impl Render for FluxDeskApp {
                     .flex_col()
                     .child(
                         div()
-                            .min_h(px(44.0))
-                            .px(px(20.0))
-                            .py(px(6.0))
+                            .min_h(px(48.0))
+                            .px(px(24.0))
+                            .py(px(8.0))
                             .border_b_1()
                             .border_color(theme::border())
                             .flex()
@@ -214,8 +251,8 @@ impl Render for FluxDeskApp {
                             .gap(px(12.0))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(17.0))
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text_primary())
                                     .flex_shrink_0()
                                     .child(self.active_view.title()),
@@ -229,10 +266,10 @@ impl Render for FluxDeskApp {
                                     .when_some(snap.last_error.clone(), |el, err| {
                                         el.child(
                                             div()
-                                                .max_w(px(520.0))
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(4.0))
+                                                .max_w(px(460.0))
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
                                                 .bg(theme::red_soft())
                                                 .flex()
                                                 .items_center()
@@ -241,7 +278,7 @@ impl Render for FluxDeskApp {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(12.0))
                                                         .text_color(theme::red_text())
                                                         .child(err),
                                                 )
@@ -269,7 +306,7 @@ impl Render for FluxDeskApp {
                                                 .max_w(px(260.0))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
-                                                .text_size(px(11.5))
+                                                .text_size(px(12.0))
                                                 .text_color(theme::text_muted())
                                                 .child(msg),
                                         )
@@ -279,14 +316,15 @@ impl Render for FluxDeskApp {
                                             .id("topbar-refresh")
                                             .cursor_pointer()
                                             .flex_shrink_0()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
+                                            .px(px(11.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
                                             .bg(theme::bg_surface())
                                             .border_1()
                                             .border_color(theme::border())
                                             .hover(|s| s.bg(theme::bg_surface_hover()))
                                             .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::text_primary())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.backend.send(BackendCommand::Refresh);
@@ -300,11 +338,15 @@ impl Render for FluxDeskApp {
                         div()
                             .id("main-content-scroll")
                             .flex_1()
-                            .p(px(18.0))
+                            .p(px(24.0))
                             .overflow_y_scroll()
                             .child(body),
                     ),
             );
+
+        if self.drafts.transfer_history_open {
+            root = root.child(modals::render_transfer_modal(self, &snap, cx));
+        }
 
         if let Some(modal) = &self.drafts.preset_modal {
             root = root.child(modals::render_preset_modal(self, modal, cx));

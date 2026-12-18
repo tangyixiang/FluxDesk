@@ -57,6 +57,11 @@ Section "FluxDesk Core" SecCore
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoRepair" 1
+
+  ; Best-effort Windows Firewall allow rules for FluxDesk QUIC/UDP if installer runs elevated
+  ExecWait 'netsh advfirewall firewall delete rule name="FluxDesk"'
+  ExecWait 'netsh advfirewall firewall add rule name="FluxDesk" dir=in action=allow program="$INSTDIR\${APP_EXE}" enable=yes profile=any'
+  ExecWait 'netsh advfirewall firewall add rule name="FluxDesk EasyTier" dir=in action=allow program="$INSTDIR\runtime\easytier\easytier-core.exe" enable=yes profile=any'
 SectionEnd
 
 Section "Uninstall"

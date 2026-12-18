@@ -1,9 +1,11 @@
-use fluxdesk_core::TransportMode;
+use fluxdesk_core::{ThemeMode, TransportMode};
+use fluxdesk_platform::PermissionState;
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::app::FluxDeskApp;
 use crate::backend::{BackendCommand, UiSnapshot};
-use crate::components::{editable_field, info_row, panel, panel_title, toggle_pill};
+use crate::components::{badge, editable_field, panel, panel_title, toggle_pill};
 use crate::state::EditField;
 use crate::theme;
 
@@ -12,10 +14,14 @@ pub fn render_settings(
     snap: &UiSnapshot,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
+    let theme_mode = snap.config.theme_mode;
+    let host_enabled = snap.config.host.enabled;
     let auto_vdisp = snap.config.host.auto_virtual_display;
     let enable_privacy = snap.config.host.enable_privacy_screen;
-    let use_sys_svc = snap.config.host.use_system_service;
     let compat_mode = snap.config.host.compat_mode;
+    let sharpen = snap.config.stream_defaults.sharpen;
+    let clip_sync = snap.config.stream_defaults.clipboard_sync;
+    let enable_audio = snap.config.stream_defaults.enable_audio;
     let active_codec = app.drafts.video_codec.as_str();
     let active_transport = app.drafts.transport_mode;
 
@@ -23,17 +29,67 @@ pub fn render_settings(
         .flex()
         .flex_col()
         .gap(px(14.0))
+        // Appearance
+        .child(
+            panel()
+                .gap(px(10.0))
+                .child(panel_title("外观"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme::text_secondary())
+                                .child("界面主题"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.0))
+                                .p(px(2.0))
+                                .rounded(px(8.0))
+                                .bg(theme::bg_subtle())
+                                .border_1()
+                                .border_color(theme::border())
+                                .child(theme_btn(
+                                    "theme-light",
+                                    "浅色",
+                                    theme_mode == ThemeMode::Light,
+                                    ThemeMode::Light,
+                                    cx,
+                                ))
+                                .child(theme_btn(
+                                    "theme-dark",
+                                    "深色",
+                                    theme_mode == ThemeMode::Dark,
+                                    ThemeMode::Dark,
+                                    cx,
+                                ))
+                                .child(theme_btn(
+                                    "theme-sys",
+                                    "跟随系统",
+                                    theme_mode == ThemeMode::System,
+                                    ThemeMode::System,
+                                    cx,
+                                )),
+                        ),
+                ),
+        )
+        // Host & Desktop
         .child(
             panel()
                 .gap(px(12.0))
-                .child(panel_title("本机被控与传输配置"))
+                .child(panel_title("被控与桌面"))
                 .child(
                     div()
                         .flex()
                         .gap(px(12.0))
                         .child(editable_field(
                             "field-device-name",
-                            "设备名称 (留空使用系统主机名)",
+                            "本机名称",
                             &snap.capabilities.hostname,
                             &app.drafts.device_name,
                             false,
@@ -43,7 +99,7 @@ pub fn render_settings(
                         ))
                         .child(editable_field(
                             "field-quic-port",
-                            "统一 QUIC 端口 (UDP)",
+                            "连接端口",
                             "17900",
                             &app.drafts.quic_port,
                             false,
@@ -52,53 +108,19 @@ pub fn render_settings(
                             cx,
                         )),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .py(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(theme::text_secondary())
-                                .child("串流传输模式"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(4.0))
-                                .p(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(theme::bg_input())
-                                .border_1()
-                                .border_color(theme::border())
-                                .child(transport_btn(
-                                    "tr-auto",
-                                    "自动",
-                                    active_transport == TransportMode::Auto,
-                                    TransportMode::Auto,
-                                    cx,
-                                ))
-                                .child(transport_btn(
-                                    "tr-lan",
-                                    "局域网直连",
-                                    active_transport == TransportMode::LanDirect,
-                                    TransportMode::LanDirect,
-                                    cx,
-                                ))
-                                .child(transport_btn(
-                                    "tr-et-udp",
-                                    "EasyTier UDP",
-                                    active_transport == TransportMode::EasyTierUdp,
-                                    TransportMode::EasyTierUdp,
-                                    cx,
-                                )),
-                        ),
-                )
+                .child(host_toggle_row(
+                    "toggle-host-allow",
+                    "允许其他设备控制本机",
+                    host_enabled,
+                    move |this, _, _, cx| {
+                        this.backend.send(BackendCommand::ToggleHost(!host_enabled));
+                        cx.notify();
+                    },
+                    cx,
+                ))
                 .child(host_toggle_row(
                     "toggle-auto-vdisp",
-                    "连接时自动创建虚拟屏 (macOS / IddCx)",
+                    "无显示器时自动启用虚拟屏",
                     auto_vdisp,
                     move |this, _, _, cx| {
                         let mut cfg = this.backend.read_snapshot().config;
@@ -110,7 +132,7 @@ pub fn render_settings(
                 ))
                 .child(host_toggle_row(
                     "toggle-privacy-default",
-                    "被控接入时默认开启物理隐私屏",
+                    "被控时默认开启隐私屏",
                     enable_privacy,
                     move |this, _, _, cx| {
                         let mut cfg = this.backend.read_snapshot().config;
@@ -120,55 +142,63 @@ pub fn render_settings(
                     },
                     cx,
                 ))
-                .child(host_toggle_row(
-                    "toggle-compat-mode",
-                    "兼容模式 (跳过硬编硬解直连，优先软件保底)",
-                    compat_mode,
-                    move |this, _, _, cx| {
-                        let mut cfg = this.backend.read_snapshot().config;
-                        cfg.host.compat_mode = !compat_mode;
-                        this.backend.send(BackendCommand::SaveConfig(cfg));
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(host_toggle_row(
-                    "toggle-system-service",
-                    "启用系统服务托管 (锁屏 / UAC / SendSAS)",
-                    use_sys_svc,
-                    move |this, _, _, cx| {
-                        let mut cfg = this.backend.read_snapshot().config;
-                        cfg.host.use_system_service = !use_sys_svc;
-                        this.backend.send(BackendCommand::SaveConfig(cfg));
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(info_row("设备 ID", &snap.capabilities.device_id))
-                .child(info_row(
-                    "QUIC 传输端口",
-                    &format!("UDP :{}", snap.capabilities.quic_port),
-                ))
-                .child(info_row(
-                    "虚拟屏能力",
-                    if snap.capabilities.virtual_display_supported {
-                        "支持 (CGVirtualDisplay)"
-                    } else {
-                        "使用物理显示器"
-                    },
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .py(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme::text_secondary())
+                                .child("连接偏好"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.0))
+                                .p(px(2.0))
+                                .rounded(px(8.0))
+                                .bg(theme::bg_subtle())
+                                .border_1()
+                                .border_color(theme::border())
+                                .child(transport_btn(
+                                    "tr-auto",
+                                    "自动",
+                                    active_transport == TransportMode::Auto,
+                                    TransportMode::Auto,
+                                    cx,
+                                ))
+                                .child(transport_btn(
+                                    "tr-lan",
+                                    "仅局域网",
+                                    active_transport == TransportMode::LanDirect,
+                                    TransportMode::LanDirect,
+                                    cx,
+                                ))
+                                .child(transport_btn(
+                                    "tr-et-udp",
+                                    "仅组网直连",
+                                    active_transport == TransportMode::EasyTierUdp,
+                                    TransportMode::EasyTierUdp,
+                                    cx,
+                                )),
+                        ),
+                )
                 .child(
                     div().flex().justify_end().child(
                         div()
                             .id("save-host-cfg")
                             .cursor_pointer()
-                            .px(px(12.0))
+                            .px(px(14.0))
                             .py(px(6.0))
-                            .rounded(px(6.0))
+                            .rounded(px(7.0))
                             .bg(theme::accent())
                             .hover(|s| s.bg(theme::accent_hover()))
                             .text_size(px(12.5))
-                            .text_color(theme::text_primary())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_on_accent())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut cfg = this.backend.read_snapshot().config;
                                 match this.drafts.apply_host_to_config(&mut cfg) {
@@ -181,10 +211,11 @@ pub fn render_settings(
                     ),
                 ),
         )
+        // Default Quality & Experience
         .child(
             panel()
                 .gap(px(12.0))
-                .child(panel_title("默认串流参数 (FluxDesk 自研引擎)"))
+                .child(panel_title("默认画质与体验"))
                 .child(
                     div()
                         .flex()
@@ -194,21 +225,21 @@ pub fn render_settings(
                             div()
                                 .text_size(px(12.5))
                                 .text_color(theme::text_secondary())
-                                .child("视频编码器"),
+                                .child("优先编码"),
                         )
                         .child(
                             div()
                                 .flex()
-                                .gap(px(4.0))
+                                .gap(px(2.0))
                                 .p(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(theme::bg_input())
+                                .rounded(px(8.0))
+                                .bg(theme::bg_subtle())
                                 .border_1()
                                 .border_color(theme::border())
                                 .child(codec_btn("codec-auto", "自动", "auto", active_codec, cx))
                                 .child(codec_btn("codec-hevc", "HEVC", "HEVC", active_codec, cx))
-                                .child(codec_btn("codec-av1", "AV1", "AV1", active_codec, cx))
-                                .child(codec_btn("codec-h264", "H.264", "H.264", active_codec, cx)),
+                                .child(codec_btn("codec-h264", "H.264", "H.264", active_codec, cx))
+                                .child(codec_btn("codec-vp9", "VP9", "VP9", active_codec, cx)),
                         ),
                 )
                 .child(
@@ -217,7 +248,7 @@ pub fn render_settings(
                         .gap(px(12.0))
                         .child(editable_field(
                             "field-fps",
-                            "帧率 (FPS)",
+                            "默认帧率 (fps)",
                             "60",
                             &app.drafts.fps,
                             false,
@@ -227,45 +258,221 @@ pub fn render_settings(
                         ))
                         .child(editable_field(
                             "field-bitrate",
-                            "码率 (Kbps)",
+                            "默认码率 (Kbps)",
                             "25000",
                             &app.drafts.bitrate,
                             false,
                             EditField::Bitrate,
                             app,
                             cx,
-                        ))
-                        .child(editable_field(
-                            "field-pkt",
-                            "公网包大小 (防 MTU 分片)",
-                            "1200",
-                            &app.drafts.packet_size,
-                            false,
-                            EditField::PacketSize,
-                            app,
-                            cx,
                         )),
                 )
+                .child(host_toggle_row(
+                    "toggle-sharpen",
+                    "文字锐利增强",
+                    sharpen,
+                    move |this, _, _, cx| {
+                        let mut cfg = this.backend.read_snapshot().config;
+                        cfg.stream_defaults.sharpen = !sharpen;
+                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(host_toggle_row(
+                    "toggle-compat-mode",
+                    "默认使用兼容模式",
+                    compat_mode,
+                    move |this, _, _, cx| {
+                        let mut cfg = this.backend.read_snapshot().config;
+                        cfg.host.compat_mode = !compat_mode;
+                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(host_toggle_row(
+                    "toggle-default-clip",
+                    "默认同步剪切板",
+                    clip_sync,
+                    move |this, _, _, cx| {
+                        let mut cfg = this.backend.read_snapshot().config;
+                        cfg.stream_defaults.clipboard_sync = !clip_sync;
+                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(host_toggle_row(
+                    "toggle-default-audio",
+                    "默认传输系统声音",
+                    enable_audio,
+                    move |this, _, _, cx| {
+                        let mut cfg = this.backend.read_snapshot().config;
+                        cfg.stream_defaults.enable_audio = !enable_audio;
+                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                        cx.notify();
+                    },
+                    cx,
+                ))
                 .child(
                     div().flex().justify_end().child(
                         div()
                             .id("save-stream-preset")
                             .cursor_pointer()
-                            .px(px(12.0))
+                            .px(px(14.0))
                             .py(px(6.0))
-                            .rounded(px(6.0))
+                            .rounded(px(7.0))
                             .bg(theme::accent())
                             .hover(|s| s.bg(theme::accent_hover()))
                             .text_size(px(12.5))
-                            .text_color(theme::text_primary())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_on_accent())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut cfg = this.backend.read_snapshot().config;
                                 this.drafts.apply_stream_to_config(&mut cfg);
                                 this.backend.send(BackendCommand::SaveConfig(cfg));
                                 cx.notify();
                             }))
-                            .child("保存串流参数"),
+                            .child("保存画质设置"),
                     ),
+                ),
+        )
+        // Compact 2-row system status check (replaces filler Runtime tab)
+        .child(render_system_checks(snap, cx))
+}
+
+fn render_system_checks(snap: &UiSnapshot, cx: &mut Context<FluxDeskApp>) -> impl IntoElement {
+    let fw_state = snap.permissions.firewall_ready;
+    let screen_state = snap.permissions.screen_recording;
+    let ax_state = snap.permissions.accessibility;
+
+    let (fw_label, fw_bg, fw_fg, fw_missing) = match fw_state {
+        PermissionState::Granted => ("已放行", theme::green_soft(), theme::green_text(), false),
+        PermissionState::Missing => ("未放行", theme::amber_soft(), theme::amber_text(), true),
+        PermissionState::RestartRequired => {
+            ("需重启", theme::amber_soft(), theme::amber_text(), false)
+        }
+        PermissionState::NotRequired => ("正常", theme::green_soft(), theme::green_text(), false),
+    };
+    let os_perm_missing = matches!(screen_state, PermissionState::Missing)
+        || matches!(ax_state, PermissionState::Missing);
+    let os_perm_restart = matches!(screen_state, PermissionState::RestartRequired)
+        || matches!(ax_state, PermissionState::RestartRequired);
+    let (os_label, os_bg, os_fg, os_btn_label, os_needs_restart) = if os_perm_missing {
+        (
+            "待授权",
+            theme::amber_soft(),
+            theme::amber_text(),
+            "前往开启",
+            false,
+        )
+    } else if os_perm_restart {
+        (
+            "需重启",
+            theme::amber_soft(),
+            theme::amber_text(),
+            "立即重启",
+            true,
+        )
+    } else {
+        ("已就绪", theme::green_soft(), theme::green_text(), "", false)
+    };
+    let missing_kind = if matches!(screen_state, PermissionState::Missing) {
+        "screen_recording"
+    } else {
+        "accessibility"
+    };
+
+    panel()
+        .gap(px(8.0))
+        .child(panel_title("系统连接检查"))
+        .child(
+            div()
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(theme::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::text_secondary())
+                        .child("防火墙放行状态"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge(fw_label, fw_bg, fw_fg))
+                        .when(fw_missing, |el| {
+                            el.child(
+                                div()
+                                    .id("settings-fix-fw")
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::accent())
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_on_accent())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.send(BackendCommand::OpenPermission(
+                                            "firewall".to_string(),
+                                        ));
+                                        cx.notify();
+                                    }))
+                                    .child("立即放行"),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(theme::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::text_secondary())
+                        .child("系统权限状态"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge(os_label, os_bg, os_fg))
+                        .when(os_perm_missing || os_perm_restart, |el| {
+                            el.child(
+                                div()
+                                    .id("settings-fix-perm")
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::accent())
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_on_accent())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if os_needs_restart {
+                                            this.relaunch(cx);
+                                        } else {
+                                            this.backend.send(BackendCommand::OpenPermission(
+                                                missing_kind.to_string(),
+                                            ));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(os_btn_label),
+                            )
+                        }),
                 ),
         )
 }
@@ -293,6 +500,44 @@ fn host_toggle_row(
         .child(toggle_pill(id, active, "已开启", "已关闭", on_toggle, cx))
 }
 
+fn theme_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    mode: ThemeMode,
+    cx: &mut Context<FluxDeskApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(if active {
+            theme::bg_surface()
+        } else {
+            gpui::transparent_black()
+        })
+        .text_size(px(12.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let mut cfg = this.backend.read_snapshot().config;
+            cfg.theme_mode = mode;
+            this.backend.send(BackendCommand::SaveConfig(cfg));
+            cx.notify();
+        }))
+        .child(label)
+}
+
 fn codec_btn(
     id: &'static str,
     label: &'static str,
@@ -306,13 +551,18 @@ fn codec_btn(
         .cursor_pointer()
         .px(px(10.0))
         .py(px(4.0))
-        .rounded(px(4.0))
+        .rounded(px(6.0))
         .bg(if active {
-            theme::bg_surface_hover()
+            theme::bg_surface()
         } else {
             gpui::transparent_black()
         })
         .text_size(px(12.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(if active {
             theme::text_primary()
         } else {
@@ -335,15 +585,20 @@ fn transport_btn(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(9.0))
+        .px(px(10.0))
         .py(px(4.0))
-        .rounded(px(4.0))
+        .rounded(px(6.0))
         .bg(if active {
-            theme::bg_surface_hover()
+            theme::bg_surface()
         } else {
             gpui::transparent_black()
         })
-        .text_size(px(11.5))
+        .text_size(px(12.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(if active {
             theme::text_primary()
         } else {

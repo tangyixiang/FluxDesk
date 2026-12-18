@@ -17,7 +17,8 @@ mod win32_impl {
     use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-        VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
+        VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
+        VK_TAB,
     };
     use windows::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -27,8 +28,8 @@ mod win32_impl {
         CallNextHookEx, CallWindowProcW, ClipCursor, GWLP_WNDPROC, GetClientRect,
         GetForegroundWindow, HHOOK, HTCLIENT, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP,
         PostMessageW, SetCursor, SetWindowLongPtrW, SetWindowsHookExW, UnhookWindowsHookEx,
-        WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-        WM_NCDESTROY, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDPROC,
+        WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS,
+        WM_NCDESTROY, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WNDPROC,
     };
 
     use super::super::bridge::StreamBridge;
@@ -85,6 +86,12 @@ mod win32_impl {
             (INTERCEPTED_VKS[word].load(Ordering::Relaxed) & bit) != 0
         } else {
             false
+        }
+    }
+
+    fn clear_intercepted_vks() {
+        for slot in &INTERCEPTED_VKS {
+            slot.store(0, Ordering::Relaxed);
         }
     }
 
@@ -305,21 +312,64 @@ mod win32_impl {
         mask
     }
 
+    fn is_pure_modifier_vk(vk: u32) -> bool {
+        vk == VK_LWIN.0 as u32
+            || vk == VK_RWIN.0 as u32
+            || vk == VK_LMENU.0 as u32
+            || vk == VK_RMENU.0 as u32
+            || vk == VK_LCONTROL.0 as u32
+            || vk == VK_RCONTROL.0 as u32
+            || vk == VK_LSHIFT.0 as u32
+            || vk == VK_RSHIFT.0 as u32
+    }
+
     fn is_system_shortcut_vk(vk: u32, modifiers: u8) -> bool {
+        let ctrl_down = (modifiers & 0x01) != 0;
+        let shift_down = (modifiers & 0x02) != 0;
         let alt_down = (modifiers & 0x04) != 0;
-        if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
+        let win_down = (modifiers & 0x08) != 0;
+        if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 || win_down {
+            return true;
+        }
+        if vk == VK_SNAPSHOT.0 as u32 {
             return true;
         }
         if alt_down
             && (vk == VK_TAB.0 as u32
                 || vk == VK_ESCAPE.0 as u32
                 || vk == VK_F4.0 as u32
+                || vk == VK_SPACE.0 as u32
                 || vk == VK_LMENU.0 as u32
                 || vk == VK_RMENU.0 as u32)
         {
             return true;
         }
+        if ctrl_down && vk == VK_ESCAPE.0 as u32 {
+            // Covers both Ctrl+Esc (Start menu) and Ctrl+Shift+Esc (Task Manager).
+            let _ = shift_down;
+            return true;
+        }
         false
+    }
+
+    fn apply_vk_to_modifiers(mut mods: u8, vk: u32, pressed: bool) -> u8 {
+        let bit = if vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32 || vk == VK_CONTROL.0 as u32 {
+            0x01
+        } else if vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32 || vk == VK_SHIFT.0 as u32 {
+            0x02
+        } else if vk == VK_LMENU.0 as u32 || vk == VK_RMENU.0 as u32 || vk == VK_MENU.0 as u32 {
+            0x04
+        } else if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
+            0x08
+        } else {
+            return mods;
+        };
+        if pressed {
+            mods |= bit;
+        } else {
+            mods &= !bit;
+        }
+        mods
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -352,16 +402,21 @@ mod win32_impl {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
-        let mods = compute_modifiers_mask();
         let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
             && (kb.flags.0 & LLKHF_UP.0) == 0;
-        let _ = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
-        let was_intercepted = !pressed && is_vk_intercepted(kb.vkCode);
+        let mods = apply_vk_to_modifiers(compute_modifiers_mask(), kb.vkCode, pressed);
+        let already_down = is_vk_intercepted(kb.vkCode);
+        let was_intercepted = !pressed && already_down;
 
         if !is_system_shortcut_vk(kb.vkCode, mods) && !was_intercepted {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         set_vk_intercepted(kb.vkCode, pressed);
+
+        // Swallow Windows key-repeat bursts for pure modifier keys that are already down.
+        if pressed && already_down && is_pure_modifier_vk(kb.vkCode) {
+            return LRESULT(1);
+        }
 
         let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
         if let Some(hid_usage) = win_scancode_to_hid_usage(kb.scanCode as u16, extended) {
@@ -419,6 +474,7 @@ mod win32_impl {
             }
             WM_KILLFOCUS => {
                 state.focus_active.store(false, Ordering::Relaxed);
+                clear_intercepted_vks();
                 unsafe {
                     let _ = ClipCursor(None);
                 }
@@ -429,6 +485,7 @@ mod win32_impl {
                 state.focus_active.store(focused, Ordering::Relaxed);
                 sync_pointer_clip(hwnd, &state.bridge, focused);
                 if !focused {
+                    clear_intercepted_vks();
                     state.bridge.send_input(InputEvent::ReleaseAllKeys);
                 }
             }

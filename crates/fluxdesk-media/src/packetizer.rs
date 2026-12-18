@@ -6,8 +6,8 @@ use fluxdesk_proto::{MEDIA_DATAGRAM_HEADER_LEN, MediaDatagramHeader, MediaDatagr
 use crate::fec::{FecCodec, compute_parity_shards};
 
 /// Conservative application-layer payload cap for EasyTier `--no-tun` tunnels (PMTU <= 1260 B).
-/// Leaves headroom for the 20-byte media header and QUIC/AEAD framing even at initial 1200 B MTU.
-pub const EASYTIER_SAFE_PAYLOAD_BYTES: usize = 1120;
+/// Keeps outer EasyTier + QUIC/UDP packets safely under 1150 B across PPPoE/NAT/relay paths.
+pub const EASYTIER_SAFE_PAYLOAD_BYTES: usize = 960;
 
 /// Application-layer payload cap for direct LAN QUIC paths (PMTU <= 1452 B).
 pub const LAN_SAFE_PAYLOAD_BYTES: usize = 1360;
@@ -38,6 +38,13 @@ impl MediaPacketizer {
 
     pub fn current_frame_id(&self) -> u32 {
         self.next_frame_id.wrapping_sub(1)
+    }
+
+    /// Reserve the next monotonic `frame_id` for a frame delivered out-of-band (e.g. reliable QUIC uni stream).
+    pub fn allocate_frame_id(&mut self) -> u32 {
+        let fid = self.next_frame_id;
+        self.next_frame_id = self.next_frame_id.wrapping_add(1);
+        fid
     }
 
     pub fn set_max_payload_bytes(&mut self, bytes: usize) {
@@ -227,26 +234,43 @@ impl FrameReassembler {
         }
     }
 
-    /// Return the oldest incomplete frame older than `min_age` along with its 64-bit
+    /// Return the oldest incomplete frame older than `min_age` along with its first 64-bit
     /// missing data-shard bitmap for targeted NACK retransmission.
     pub fn oldest_incomplete_frame(
         &self,
         min_age: std::time::Duration,
         now: std::time::Instant,
     ) -> Option<(u32, u64)> {
+        self.oldest_incomplete_frame_range(min_age, now)
+            .map(|(fid, base, bitmap)| (fid, if base == 0 { bitmap } else { 0 }))
+    }
+
+    /// Return the oldest incomplete frame older than `min_age` along with the 64-shard
+    /// window `(frame_id, base_shard_idx, missing_bitmap)` containing the first missing shard,
+    /// supporting large 4K frames with > 64 shards.
+    pub fn oldest_incomplete_frame_range(
+        &self,
+        min_age: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Option<(u32, u16, u64)> {
         self.pending
             .iter()
             .filter(|(_, p)| now.duration_since(p.first_seen) >= min_age)
             .min_by_key(|&(fid, _)| *fid)
             .map(|(fid, p)| {
+                let first_missing = (0..p.data_shards).find(|idx| !p.shards.contains_key(idx));
+                let Some(first) = first_missing else {
+                    return (*fid, 0, 0);
+                };
+                let base = (first / 64) * 64;
+                let end = base.saturating_add(64).min(p.data_shards);
                 let mut bitmap = 0u64;
-                let limit = p.data_shards.min(64);
-                for idx in 0..limit {
+                for idx in base..end {
                     if !p.shards.contains_key(&idx) {
-                        bitmap |= 1u64 << idx;
+                        bitmap |= 1u64 << (idx - base);
                     }
                 }
-                (*fid, bitmap)
+                (*fid, base, bitmap)
             })
     }
 
@@ -293,6 +317,33 @@ impl FrameReassembler {
         self.last_emitted_frame_id
     }
 
+    /// Record a frame delivered outside the datagram reassembler (e.g. via reliable QUIC uni stream)
+    /// so `last_emitted_frame_id` stays synchronized and older pending datagrams are pruned.
+    pub fn note_external_frame(&mut self, frame_id: u32, is_keyframe: bool, payload_bytes: usize) {
+        self.window_received_bytes = self
+            .window_received_bytes
+            .saturating_add(payload_bytes as u64);
+        self.window_frames_total = self.window_frames_total.saturating_add(1);
+        self.last_emitted_frame_id = Some(
+            self.last_emitted_frame_id
+                .map_or(frame_id, |prev| prev.max(frame_id)),
+        );
+        if is_keyframe {
+            self.pending.retain(|&id, _| id > frame_id);
+        }
+    }
+
+    /// Diagnostic snapshot: `(pending_frame_count, oldest_pending_keyframe(frame_id, got, need))`.
+    pub fn pending_summary(&self) -> (usize, Option<(u32, usize, u16)>) {
+        let key = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.is_keyframe)
+            .min_by_key(|&(&id, _)| id)
+            .map(|(&id, p)| (id, p.shards.len(), p.data_shards));
+        (self.pending.len(), key)
+    }
+
     /// Push a raw media datagram (`VideoData` or `VideoFec`). Returns `Some(AssembledFrame)`
     /// immediately once at least `data_shards` distinct shards of a frame arrive.
     pub fn push_datagram(&mut self, datagram: &[u8]) -> Result<Option<AssembledFrame>> {
@@ -320,9 +371,12 @@ impl FrameReassembler {
             return Ok(None);
         }
 
-        if let Some(last_id) = self.last_emitted_frame_id {
-            if hdr.frame_id <= last_id {
-                return Ok(None);
+        let in_pending = self.pending.contains_key(&hdr.frame_id);
+        if !in_pending {
+            if let Some(last_id) = self.last_emitted_frame_id {
+                if hdr.frame_id <= last_id {
+                    return Ok(None);
+                }
             }
         }
 
@@ -408,18 +462,26 @@ impl FrameReassembler {
             self.last_frame_capture_ts_us = Some(completed.capture_ts_us);
             self.last_frame_arrival = Some(now);
 
-            self.last_emitted_frame_id = Some(hdr.frame_id);
-            let dropped_older: u64 = self
-                .pending
-                .iter()
-                .filter(|&(id, _)| *id < hdr.frame_id)
-                .map(|(_, p)| u64::from(p.data_shards))
-                .sum();
+            self.last_emitted_frame_id = Some(
+                self.last_emitted_frame_id
+                    .map_or(hdr.frame_id, |prev| prev.max(hdr.frame_id)),
+            );
+            let mut dropped_older: u64 = 0;
+            self.pending.retain(|&id, p| {
+                let keep_recent_keyframe = !completed.is_keyframe
+                    && p.is_keyframe
+                    && now.duration_since(p.first_seen) < std::time::Duration::from_millis(500);
+                if id > hdr.frame_id || keep_recent_keyframe {
+                    true
+                } else {
+                    dropped_older += u64::from(p.data_shards);
+                    false
+                }
+            });
             if dropped_older > 0 {
                 self.window_expected_shards += dropped_older;
                 self.window_missing_shards += dropped_older;
             }
-            self.pending.retain(|&id, _| id > hdr.frame_id);
             return Ok(Some(AssembledFrame {
                 session_epoch: hdr.session_epoch,
                 frame_id: hdr.frame_id,
@@ -431,7 +493,14 @@ impl FrameReassembler {
         }
 
         if self.pending.len() > self.max_pending_frames {
-            if let Some(&oldest) = self.pending.keys().min() {
+            let evict_id = self
+                .pending
+                .iter()
+                .filter(|&(&id, p)| id != hdr.frame_id && !p.is_keyframe)
+                .map(|(&id, _)| id)
+                .min()
+                .or_else(|| self.pending.keys().copied().min());
+            if let Some(oldest) = evict_id {
                 self.pending.remove(&oldest);
             }
         }
@@ -527,5 +596,67 @@ mod tests {
             "expected >= 95% frame continuity under 5% loss, delivered {delivered}/120"
         );
         assert!(fec_recovered > 0, "FEC should actively recover lost shards");
+    }
+
+    #[test]
+    fn pending_keyframe_survives_newer_small_p_frame_arrival() {
+        let mut pkt = MediaPacketizer::new(300);
+        pkt.set_session_epoch(1);
+        let idr_payload: Vec<u8> = (0..1800).map(|i| (i % 241) as u8).collect();
+        let p_payload = vec![0xAAu8; 120];
+
+        let mut idr_dgs = pkt.packetize_video_frame(&idr_payload, true, 10_000, 0.0).unwrap();
+        let p_dgs = pkt.packetize_video_frame(&p_payload, false, 26_667, 0.0).unwrap();
+        assert!(idr_dgs.len() > 2);
+        assert_eq!(p_dgs.len(), 1);
+
+        let mut rx = FrameReassembler::new(1);
+        // 1800B / 300B = 6 data shards + 2 parity shards; hold back 3 so only 5 arrive initially.
+        let tail3 = idr_dgs.pop().unwrap();
+        let tail2 = idr_dgs.pop().unwrap();
+        let tail1 = idr_dgs.pop().unwrap();
+        for dg in idr_dgs {
+            assert!(rx.push_datagram(&dg).unwrap().is_none());
+        }
+
+        // Newer 1-shard P-frame completes before IDR finishes.
+        let p_out = rx.push_datagram(&p_dgs[0]).unwrap().expect("P-frame emits");
+        assert!(!p_out.is_keyframe);
+
+        // Delayed IDR shard arrives afterwards and must still complete the pending keyframe.
+        let idr_out = rx
+            .push_datagram(&tail1)
+            .unwrap()
+            .expect("pending IDR must survive newer P-frame completion");
+        assert!(idr_out.is_keyframe);
+        assert_eq!(idr_out.data, idr_payload);
+        let _ = (tail2, tail3);
+    }
+
+    #[test]
+    fn oldest_incomplete_frame_range_reports_shards_above_64() {
+        let mut pkt = MediaPacketizer::new(300);
+        pkt.set_session_epoch(1);
+        // 80 shards = 24,000 bytes (> 64 shards)
+        let payload: Vec<u8> = (0..24_000).map(|i| (i % 251) as u8).collect();
+        let dgs = pkt.packetize_video_frame(&payload, false, 10_000, 0.0).unwrap();
+        assert!(dgs.len() >= 80);
+
+        let mut rx = FrameReassembler::new(1);
+        // Drop shard 70 (beyond the first 64-shard window).
+        for (idx, dg) in dgs.into_iter().enumerate() {
+            if idx == 70 {
+                continue;
+            }
+            assert!(rx.push_datagram(&dg).unwrap().is_none());
+        }
+
+        let past = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let (fid, base, bitmap) = rx
+            .oldest_incomplete_frame_range(std::time::Duration::from_millis(25), past)
+            .expect("incomplete frame above shard 64 must be reported");
+        assert_eq!(fid, 1);
+        assert_eq!(base, 64);
+        assert_eq!(bitmap, 1u64 << (70 - 64));
     }
 }
