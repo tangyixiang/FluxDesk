@@ -209,8 +209,16 @@ fn bind_high_throughput_udp_socket(bind_addr: SocketAddr) -> Result<std::net::Ud
         .context("failed to create QUIC UDP socket")?;
     // Enlarge OS kernel UDP socket buffers from Windows' 64 KB default to absorb
     // high-resolution keyframe bursts (e.g. 3200x2000 / 4K IDR frames) without kernel drops.
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    for size in [4 * 1024 * 1024usize, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [4 * 1024 * 1024usize, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
     sock.bind(&bind_addr.into())
         .with_context(|| format!("failed to bind QUIC UDP socket on {bind_addr}"))?;
     let std_sock: std::net::UdpSocket = sock.into();

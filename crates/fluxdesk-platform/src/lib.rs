@@ -13,7 +13,8 @@ pub use logging::{init_daily_file_logging, DailyFileLogMakeWriter};
 
 pub use desktop::{
     SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
-    is_running_as_system, is_secure_desktop_active, send_pipe_json_request, send_sas_native,
+    is_foreground_window_uipi_blocked, is_running_as_system, is_secure_desktop_active,
+    send_pipe_json_request, send_sas_native,
 };
 pub use display::{DisplayManager, DisplaySessionGuard, VirtualDisplayHandle};
 pub use network::local_ipv4_addresses;

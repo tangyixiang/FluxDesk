@@ -234,26 +234,43 @@ impl FrameReassembler {
         }
     }
 
-    /// Return the oldest incomplete frame older than `min_age` along with its 64-bit
+    /// Return the oldest incomplete frame older than `min_age` along with its first 64-bit
     /// missing data-shard bitmap for targeted NACK retransmission.
     pub fn oldest_incomplete_frame(
         &self,
         min_age: std::time::Duration,
         now: std::time::Instant,
     ) -> Option<(u32, u64)> {
+        self.oldest_incomplete_frame_range(min_age, now)
+            .map(|(fid, base, bitmap)| (fid, if base == 0 { bitmap } else { 0 }))
+    }
+
+    /// Return the oldest incomplete frame older than `min_age` along with the 64-shard
+    /// window `(frame_id, base_shard_idx, missing_bitmap)` containing the first missing shard,
+    /// supporting large 4K frames with > 64 shards.
+    pub fn oldest_incomplete_frame_range(
+        &self,
+        min_age: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Option<(u32, u16, u64)> {
         self.pending
             .iter()
             .filter(|(_, p)| now.duration_since(p.first_seen) >= min_age)
             .min_by_key(|&(fid, _)| *fid)
             .map(|(fid, p)| {
+                let first_missing = (0..p.data_shards).find(|idx| !p.shards.contains_key(idx));
+                let Some(first) = first_missing else {
+                    return (*fid, 0, 0);
+                };
+                let base = (first / 64) * 64;
+                let end = base.saturating_add(64).min(p.data_shards);
                 let mut bitmap = 0u64;
-                let limit = p.data_shards.min(64);
-                for idx in 0..limit {
+                for idx in base..end {
                     if !p.shards.contains_key(&idx) {
-                        bitmap |= 1u64 << idx;
+                        bitmap |= 1u64 << (idx - base);
                     }
                 }
-                (*fid, bitmap)
+                (*fid, base, bitmap)
             })
     }
 
@@ -614,5 +631,32 @@ mod tests {
         assert!(idr_out.is_keyframe);
         assert_eq!(idr_out.data, idr_payload);
         let _ = (tail2, tail3);
+    }
+
+    #[test]
+    fn oldest_incomplete_frame_range_reports_shards_above_64() {
+        let mut pkt = MediaPacketizer::new(300);
+        pkt.set_session_epoch(1);
+        // 80 shards = 24,000 bytes (> 64 shards)
+        let payload: Vec<u8> = (0..24_000).map(|i| (i % 251) as u8).collect();
+        let dgs = pkt.packetize_video_frame(&payload, false, 10_000, 0.0).unwrap();
+        assert!(dgs.len() >= 80);
+
+        let mut rx = FrameReassembler::new(1);
+        // Drop shard 70 (beyond the first 64-shard window).
+        for (idx, dg) in dgs.into_iter().enumerate() {
+            if idx == 70 {
+                continue;
+            }
+            assert!(rx.push_datagram(&dg).unwrap().is_none());
+        }
+
+        let past = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let (fid, base, bitmap) = rx
+            .oldest_incomplete_frame_range(std::time::Duration::from_millis(25), past)
+            .expect("incomplete frame above shard 64 must be reported");
+        assert_eq!(fid, 1);
+        assert_eq!(base, 64);
+        assert_eq!(bitmap, 1u64 << (70 - 64));
     }
 }

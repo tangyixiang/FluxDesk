@@ -42,6 +42,22 @@ pub fn is_secure_desktop_active() -> bool {
     }
 }
 
+/// Query whether Windows UIPI will silently block `SendInput` from this process
+/// because the active foreground window belongs to a higher-integrity (elevated) process.
+pub fn is_foreground_window_uipi_blocked() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if is_running_as_system() {
+            return false;
+        }
+        windows_impl::is_foreground_window_elevated_above_self()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Trigger the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) via `sas.dll!SendSAS(FALSE)`.
 /// Succeeds when executed in a LocalSystem service or signed UIAccess process with SAS policy enabled.
 pub fn send_sas_native() -> Result<()> {
@@ -102,10 +118,13 @@ mod windows_impl {
 
     use anyhow::{Result, bail};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HMODULE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError,
+        HANDLE, HMODULE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, WinLocalSystemSid,
+        CheckTokenMembership, CreateWellKnownSid, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+        WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, ReadFile, WriteFile,
@@ -113,6 +132,12 @@ mod windows_impl {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
     };
 
     const DESKTOP_SWITCH_RIGHTS: u32 = 0x01FF; // DESKTOP_ALL_ACCESS subset safe for OpenInputDesktop
@@ -175,6 +200,85 @@ mod windows_impl {
             name.as_deref()
                 .map(|n| n.eq_ignore_ascii_case("Winlogon"))
                 .unwrap_or(false)
+        }
+    }
+
+    unsafe fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+        let mut needed: u32 = 0;
+        let _ = unsafe {
+            GetTokenInformation(token, TokenIntegrityLevel, std::ptr::null_mut(), 0, &mut needed)
+        };
+        if needed == 0 || needed > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                buf.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+        if label.Label.Sid.is_null() {
+            return None;
+        }
+        let sub_count_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+        if sub_count_ptr.is_null() {
+            return None;
+        }
+        let sub_count = unsafe { *sub_count_ptr } as u32;
+        if sub_count == 0 {
+            return None;
+        }
+        let rid_ptr = unsafe { GetSidSubAuthority(label.Label.Sid, sub_count - 1) };
+        if rid_ptr.is_null() {
+            return None;
+        }
+        Some(unsafe { *rid_ptr })
+    }
+
+    pub fn is_foreground_window_elevated_above_self() -> bool {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut fg_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, &mut fg_pid);
+            if fg_pid == 0 || fg_pid == std::process::id() {
+                return false;
+            }
+
+            let mut self_token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_token) == 0 {
+                return false;
+            }
+            let self_rid = token_integrity_rid(self_token);
+            let _ = CloseHandle(self_token);
+            let Some(self_rid) = self_rid else {
+                return false;
+            };
+
+            let fg_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, fg_pid);
+            if fg_proc.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut fg_token: HANDLE = std::ptr::null_mut();
+            let tok_ok = OpenProcessToken(fg_proc, TOKEN_QUERY, &mut fg_token);
+            let tok_err = GetLastError();
+            let _ = CloseHandle(fg_proc);
+            if tok_ok == 0 {
+                return tok_err == ERROR_ACCESS_DENIED;
+            }
+            let fg_rid = token_integrity_rid(fg_token);
+            let _ = CloseHandle(fg_token);
+            fg_rid.is_some_and(|rid| rid > self_rid)
         }
     }
 

@@ -19,24 +19,29 @@ pub enum KeyMappingMode {
     GameRawPassthrough,
 }
 
-/// Coalesces high-polling-rate (1000-8000 Hz) relative mouse motion within a short
-/// tick window while flushing immediately before button, wheel, or keyboard events
+/// Coalesces high-polling-rate (1000-8000 Hz) relative and absolute mouse motion within a
+/// short tick window while flushing immediately before button, wheel, or keyboard events
 /// so click positions remain strictly causally ordered.
 #[derive(Debug)]
 pub struct MouseCoalescer {
     interval: Duration,
     pending_rel_dx: i32,
     pending_rel_dy: i32,
-    last_flush: Instant,
+    last_rel_flush: Instant,
+    pending_abs: Option<(u32, u16, u16)>,
+    last_abs_flush: Instant,
 }
 
 impl MouseCoalescer {
     pub fn new(interval: Duration) -> Self {
+        let now = Instant::now();
         Self {
             interval,
             pending_rel_dx: 0,
             pending_rel_dy: 0,
-            last_flush: Instant::now(),
+            last_rel_flush: now,
+            pending_abs: None,
+            last_abs_flush: now,
         }
     }
 
@@ -45,8 +50,25 @@ impl MouseCoalescer {
     pub fn push_relative(&mut self, dx: i32, dy: i32, now: Instant) -> Option<InputEvent> {
         self.pending_rel_dx = self.pending_rel_dx.saturating_add(dx);
         self.pending_rel_dy = self.pending_rel_dy.saturating_add(dy);
-        if now.duration_since(self.last_flush) >= self.interval {
+        if now.duration_since(self.last_rel_flush) >= self.interval {
             self.flush(now)
+        } else {
+            None
+        }
+    }
+
+    /// Push an absolute pointer coordinate; retains the latest coordinate in the window
+    /// and emits `Some(InputEvent::MouseMoveAbs)` once the coalescing interval elapses.
+    pub fn push_absolute(
+        &mut self,
+        display_id: u32,
+        x: u16,
+        y: u16,
+        now: Instant,
+    ) -> Option<InputEvent> {
+        self.pending_abs = Some((display_id, x, y));
+        if now.duration_since(self.last_abs_flush) >= self.interval {
+            self.flush_absolute(now)
         } else {
             None
         }
@@ -63,8 +85,15 @@ impl MouseCoalescer {
         };
         self.pending_rel_dx = 0;
         self.pending_rel_dy = 0;
-        self.last_flush = now;
+        self.last_rel_flush = now;
         Some(ev)
+    }
+
+    /// Immediately flush any pending absolute cursor coordinate (called before clicks/keys).
+    pub fn flush_absolute(&mut self, now: Instant) -> Option<InputEvent> {
+        let (display_id, x, y) = self.pending_abs.take()?;
+        self.last_abs_flush = now;
+        Some(InputEvent::MouseMoveAbs { display_id, x, y })
     }
 }
 
@@ -114,5 +143,20 @@ mod tests {
             .expect("should flush past interval");
         assert_eq!(flushed, InputEvent::MouseMoveRel { dx: 8, dy: 5 });
         assert!(c.flush(t0 + Duration::from_millis(4)).is_none());
+
+        assert!(c.push_absolute(0, 100, 200, t0 + Duration::from_millis(1)).is_none());
+        assert!(c.push_absolute(0, 300, 400, t0 + Duration::from_millis(2)).is_none());
+        let abs = c
+            .push_absolute(0, 500, 600, t0 + Duration::from_millis(4))
+            .expect("should flush latest absolute pos");
+        assert_eq!(
+            abs,
+            InputEvent::MouseMoveAbs {
+                display_id: 0,
+                x: 500,
+                y: 600,
+            }
+        );
+        assert!(c.flush_absolute(t0 + Duration::from_millis(4)).is_none());
     }
 }

@@ -14,21 +14,22 @@ use fluxdesk_codec::{
     DecodedVideoFrame, DecoderConfig, EncoderConfig, MediaError, VideoDecoder, VideoEncoder,
     backend_cli_name, create_decoder,
 };
-use fluxdesk_input::{InputInjector, KeyMappingMode, create_default_injector};
+use fluxdesk_input::{KeyMappingMode, create_default_injector};
 use fluxdesk_media::{
     AbrController, AbrDecision, AudioJitterBuffer, AudioPop, EASYTIER_SAFE_PAYLOAD_BYTES,
     FrameReassembler, LAN_SAFE_PAYLOAD_BYTES, MediaPacketizer, RecoveryAction, RecoveryScheduler,
 };
 use fluxdesk_platform::{
     DisplayManager, DisplaySessionGuard, HostPowerGuard, PrivacyScreenGuard,
-    attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc, is_secure_desktop_active,
+    attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
+    is_foreground_window_uipi_blocked, is_secure_desktop_active,
 };
 use fluxdesk_proto::{
     ClipboardPayload, CodecCapability, ControlMessage, CursorShapeUpdate, FallbackReason,
     InputEvent, MEDIA_DATAGRAM_HEADER_LEN, MediaBackend, NodeCapabilities, OsKind, StreamProfile,
     StreamRequestSpec, TelemetryStats, VideoCodec, decode_audio_datagram,
-    decode_mouse_rel_datagram, encode_audio_datagram, encode_mouse_rel_datagram, read_frame,
-    write_frame,
+    decode_mouse_abs_datagram, decode_mouse_rel_datagram, encode_audio_datagram,
+    encode_frame, encode_mouse_abs_datagram, encode_mouse_rel_datagram, read_frame, write_frame,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -77,6 +78,7 @@ pub struct StreamUiState {
     pub rx_fps: u16,
     pub render_fps: u16,
     pub last_frame_age_ms: u64,
+    pub input_uipi_blocked: bool,
     pub last_error: Option<String>,
 }
 
@@ -101,6 +103,7 @@ impl StreamUiState {
             rx_fps: 0,
             render_fps: 0,
             last_frame_age_ms: 0,
+            input_uipi_blocked: false,
             last_error: None,
         }
     }
@@ -267,9 +270,59 @@ enum HostEncoderCmd {
     },
 }
 
+enum HostInputCmd {
+    Event(InputEvent),
+    SetActiveDisplay(Option<String>),
+    ReleaseAll,
+}
+
+fn resend_nack_shards(
+    nack_ring: &Mutex<VecDeque<(u32, Vec<Vec<u8>>)>>,
+    conn: &quinn::Connection,
+    frame_id: u32,
+    base_shard_idx: u16,
+    missing_bitmap: u64,
+) {
+    let base = usize::from(base_shard_idx);
+    let resend: Vec<Vec<u8>> = nack_ring
+        .lock()
+        .ok()
+        .and_then(|ring| {
+            ring.iter()
+                .find(|(fid, _)| *fid == frame_id)
+                .map(|(_, shards)| {
+                    shards
+                        .iter()
+                        .enumerate()
+                        .skip(base)
+                        .take(64)
+                        .filter(|(idx, _)| {
+                            let bit = idx - base;
+                            (missing_bitmap & (1u64 << bit)) != 0
+                        })
+                        .map(|(_, bytes)| bytes.clone())
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    for pkt in resend {
+        let _ = conn.send_datagram(bytes::Bytes::from(pkt));
+    }
+}
+
+fn is_discrete_input_event(ev: &InputEvent) -> bool {
+    matches!(
+        ev,
+        InputEvent::Key { .. }
+            | InputEvent::MouseButton { .. }
+            | InputEvent::MouseButtonAbs { .. }
+            | InputEvent::MouseWheel { .. }
+    )
+}
+
 /// Host-side streaming pipeline driving Capture -> CSC -> Encode -> QUIC Datagram (with NACK ring
-/// buffer, dynamic FEC, ABR), prioritized Streams 0/1/2+, UDP Datagram relative mouse injection,
-/// and cross-endpoint fallback / compatibility tier switching.
+/// buffer, dynamic FEC, ABR), prioritized Streams 0/1/2+, UDP Datagram relative & absolute mouse
+/// injection, and cross-endpoint fallback / compatibility tier switching.
 pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipelineParams) {
     let conn = session.connection.clone();
     let conn_dg_rx = conn.clone();
@@ -292,19 +345,89 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let (aux_out_tx, mut aux_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let (enc_cmd_tx, enc_cmd_rx) = mpsc::unbounded_channel::<HostEncoderCmd>();
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<HostInputCmd>();
 
     let init_mode = if params.initial_game_mode {
         KeyMappingMode::GameRawPassthrough
     } else {
         KeyMappingMode::OfficeIntuitive
     };
-    let injector: Arc<Mutex<Option<Box<dyn InputInjector>>>> = Arc::new(Mutex::new({
-        let mut inj = create_default_injector(params.peer_os, init_mode).ok();
-        if let Some(ref mut inner) = inj {
-            inner.set_active_display(params.spec.display_id.as_deref());
-        }
-        inj
-    }));
+    let peer_os = params.peer_os;
+    let init_display = params.spec.display_id.clone();
+    let shutdown_input = Arc::clone(&shutdown);
+    let ctrl_out_uipi = ctrl_out_tx.clone();
+    let input_thread = std::thread::Builder::new()
+        .name("fluxdesk-host-input".to_string())
+        .spawn(move || {
+            let mut injector = create_default_injector(peer_os, init_mode).ok();
+            if let Some(ref mut inj) = injector {
+                inj.set_active_display(init_display.as_deref());
+            }
+            let _ = attach_thread_to_active_input_desktop();
+            let mut last_secure_state = false;
+            let mut last_sec_check = Instant::now() - Duration::from_secs(1);
+            let mut last_uipi_check = Instant::now() - Duration::from_secs(1);
+            let mut last_uipi_blocked = false;
+
+            while !shutdown_input.load(Ordering::Relaxed) {
+                match input_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(HostInputCmd::Event(ev)) => {
+                        if last_sec_check.elapsed() >= Duration::from_millis(250) {
+                            last_sec_check = Instant::now();
+                            let sec_now = is_secure_desktop_active();
+                            if sec_now != last_secure_state {
+                                last_secure_state = sec_now;
+                                let _ = attach_thread_to_active_input_desktop();
+                            }
+                        }
+                        if is_discrete_input_event(&ev)
+                            && last_uipi_check.elapsed() >= Duration::from_millis(500)
+                        {
+                            last_uipi_check = Instant::now();
+                            let blocked_now = is_foreground_window_uipi_blocked();
+                            if blocked_now != last_uipi_blocked {
+                                last_uipi_blocked = blocked_now;
+                                if blocked_now {
+                                    warn!("host foreground window is elevated above FluxDesk user session; Windows UIPI will block simulated input");
+                                }
+                                let _ = ctrl_out_uipi.send(ControlMessage::InputBlockedByUipi {
+                                    active: blocked_now,
+                                });
+                            }
+                        }
+                        if let Some(ref mut inj) = injector {
+                            let _ = inj.inject(&ev);
+                        }
+                    }
+                    Ok(HostInputCmd::SetActiveDisplay(did)) => {
+                        if let Some(ref mut inj) = injector {
+                            inj.set_active_display(did.as_deref());
+                        }
+                    }
+                    Ok(HostInputCmd::ReleaseAll) => {
+                        if let Some(ref mut inj) = injector {
+                            let _ = inj.release_all();
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if last_uipi_blocked && last_uipi_check.elapsed() >= Duration::from_secs(1) {
+                            last_uipi_check = Instant::now();
+                            if !is_foreground_window_uipi_blocked() {
+                                last_uipi_blocked = false;
+                                let _ = ctrl_out_uipi.send(ControlMessage::InputBlockedByUipi {
+                                    active: false,
+                                });
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            if let Some(ref mut inj) = injector {
+                let _ = inj.release_all();
+            }
+        })
+        .ok();
     let state_dir = params.state_dir.clone();
     let privacy_guard: Arc<Mutex<Option<PrivacyScreenGuard>>> = Arc::new(Mutex::new(
         if params.initial_privacy_screen {
@@ -363,10 +486,10 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
         }
     });
 
-    // Task C: Stream 0 reader (Input, NackFrame, RequestKeyFrame, FallbackRequest, SwitchCompatMode, EndStream).
+    // Task C: Stream 0 reader (Input, NackFrame, NackFrameRange, RequestKeyFrame, FallbackRequest, SwitchCompatMode, EndStream).
     let shutdown_s0r = Arc::clone(&shutdown);
     let clean_ended_s0r = Arc::clone(&clean_ended);
-    let injector_s0 = Arc::clone(&injector);
+    let input_tx_s0 = input_tx.clone();
     let privacy_s0 = Arc::clone(&privacy_guard);
     let state_dir_s0 = state_dir.clone();
     let nack_ring_s0 = Arc::clone(&nack_ring);
@@ -374,7 +497,6 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
     let host_in_s0 = Arc::clone(&host_in_ev);
     let manual_q_s0 = Arc::clone(&manual_quality_override);
     let s0_read_task = tokio::spawn(async move {
-        let mut last_secure_state = false;
         let mut last_idr_log_at = Instant::now() - Duration::from_secs(1);
         loop {
             match read_frame(&mut ctrl_recv).await {
@@ -385,16 +507,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                             pg.feed_heartbeat();
                         }
                     }
-                    let sec_now = is_secure_desktop_active();
-                    if sec_now != last_secure_state {
-                        last_secure_state = sec_now;
-                        let _ = attach_thread_to_active_input_desktop();
-                    }
-                    if let Ok(mut guard) = injector_s0.lock() {
-                        if let Some(inj) = guard.as_mut() {
-                            let _ = inj.inject(&ev);
-                        }
-                    }
+                    let _ = input_tx_s0.send(HostInputCmd::Event(ev));
                 }
                 Ok(ControlMessage::RequestKeyFrame {
                     session_epoch,
@@ -438,11 +551,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                 Ok(ControlMessage::SwitchDisplay { display_id }) => {
                     info!("host received SwitchDisplay: display_id={display_id}");
                     if display_id != "__virtual__" {
-                        if let Ok(mut guard) = injector_s0.lock() {
-                            if let Some(inj) = guard.as_mut() {
-                                inj.set_active_display(Some(&display_id));
-                            }
-                        }
+                        let _ = input_tx_s0.send(HostInputCmd::SetActiveDisplay(Some(display_id.clone())));
                     }
                     let _ = enc_cmd_s0.send(HostEncoderCmd::SwitchDisplay { display_id });
                 }
@@ -451,27 +560,21 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                     missing_bitmap,
                     ..
                 }) => {
-                    let resend: Vec<Vec<u8>> = nack_ring_s0
-                        .lock()
-                        .ok()
-                        .and_then(|ring| {
-                            ring.iter()
-                                .find(|(fid, _)| *fid == frame_id)
-                                .map(|(_, shards)| {
-                                    shards
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(idx, _)| {
-                                            *idx < 64 && (missing_bitmap & (1u64 << idx)) != 0
-                                        })
-                                        .map(|(_, bytes)| bytes.clone())
-                                        .collect()
-                                })
-                        })
-                        .unwrap_or_default();
-                    for pkt in resend {
-                        let _ = conn_nack.send_datagram(bytes::Bytes::from(pkt));
-                    }
+                    resend_nack_shards(&nack_ring_s0, &conn_nack, frame_id, 0, missing_bitmap);
+                }
+                Ok(ControlMessage::NackFrameRange {
+                    frame_id,
+                    base_shard_idx,
+                    missing_bitmap,
+                    ..
+                }) => {
+                    resend_nack_shards(
+                        &nack_ring_s0,
+                        &conn_nack,
+                        frame_id,
+                        base_shard_idx,
+                        missing_bitmap,
+                    );
                 }
                 Ok(ControlMessage::RequestStreamReconfig {
                     width,
@@ -489,11 +592,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                     });
                 }
                 Ok(ControlMessage::SendSas) => {
-                    if let Ok(mut guard) = injector_s0.lock() {
-                        if let Some(inj) = guard.as_mut() {
-                            let _ = inj.release_all();
-                        }
-                    }
+                    let _ = input_tx_s0.send(HostInputCmd::ReleaseAll);
                     if let Err(err) = dispatch_sas_native_or_ipc() {
                         warn!(
                             "SendSAS dispatch requires LocalSystem or running FluxDeskService ({err:#})"
@@ -530,11 +629,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                 }
             }
         }
-        if let Ok(mut guard) = injector_s0.lock() {
-            if let Some(inj) = guard.as_mut() {
-                let _ = inj.release_all();
-            }
-        }
+        let _ = input_tx_s0.send(HostInputCmd::ReleaseAll);
     });
 
     // Task D: Stream 1 reader (ReceiverFeedback -> dynamic FEC + ABR; ClipboardUpdate).
@@ -603,9 +698,10 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
         }
     });
 
-    // Task E: QUIC Unreliable Datagram reader on Host for high-frequency relative mouse motion.
+    // Task E: QUIC Unreliable Datagram reader on Host for high-frequency relative & coalesced
+    // absolute mouse motion.
     let shutdown_dg = Arc::clone(&shutdown);
-    let injector_dg = Arc::clone(&injector);
+    let input_tx_dg = input_tx.clone();
     let host_in_dg = Arc::clone(&host_in_ev);
     let dg_read_task = tokio::spawn(async move {
         while !shutdown_dg.load(Ordering::Relaxed) {
@@ -613,11 +709,17 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                 Ok(bytes) => {
                     if let Some((dx, dy)) = decode_mouse_rel_datagram(&bytes) {
                         host_in_dg.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(mut guard) = injector_dg.lock() {
-                            if let Some(inj) = guard.as_mut() {
-                                let _ = inj.inject(&InputEvent::MouseMoveRel { dx, dy });
-                            }
-                        }
+                        let _ = input_tx_dg.send(HostInputCmd::Event(InputEvent::MouseMoveRel {
+                            dx,
+                            dy,
+                        }));
+                    } else if let Some((display_id, x, y)) = decode_mouse_abs_datagram(&bytes) {
+                        host_in_dg.fetch_add(1, Ordering::Relaxed);
+                        let _ = input_tx_dg.send(HostInputCmd::Event(InputEvent::MouseMoveAbs {
+                            display_id,
+                            x,
+                            y,
+                        }));
                     }
                 }
                 Err(_) => break,
@@ -739,7 +841,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
     let client_decoders = params.client_decoders;
     let spec = params.spec;
     let display_guard = params.display_guard;
-    let injector_cap = Arc::clone(&injector);
+    let input_tx_cap = input_tx;
     let encoder_factory = params.encoder_factory;
     let rt_handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -754,7 +856,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
             client_decoders,
             spec,
             display_guard,
-            injector_cap,
+            input_tx_cap,
             route,
             active_epoch,
             live_loss_bps,
@@ -764,11 +866,12 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
             enc_cmd_rx,
             ctrl_out_tx,
             aux_out_tx,
-            shutdown_cap,
+            Arc::clone(&shutdown_cap),
             encoder_factory,
         ) {
             warn!("host capture/encode loop stopped: {err:#}");
         }
+        shutdown_cap.store(true, Ordering::Relaxed);
         if let Ok(mut pg) = privacy_exit.lock() {
             *pg = None;
         }
@@ -781,6 +884,9 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
         dg_read_task.abort();
         file_accept_task.abort();
         if let Some(Ok(handle)) = audio_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = input_thread {
             let _ = handle.join();
         }
         on_exit(clean_ended_exit.load(Ordering::Relaxed));
@@ -1086,7 +1192,7 @@ fn run_host_capture_encode_loop(
     client_decoders: Vec<CodecCapability>,
     mut spec: StreamRequestSpec,
     #[allow(unused_variables, unused_assignments)] mut display_guard: Option<DisplaySessionGuard>,
-    injector: Arc<Mutex<Option<Box<dyn InputInjector>>>>,
+    host_input_tx: std::sync::mpsc::Sender<HostInputCmd>,
     route: RouteKind,
     active_epoch: Arc<AtomicU32>,
     live_loss_bps: Arc<AtomicU32>,
@@ -1428,11 +1534,8 @@ fn run_host_capture_encode_loop(
                                 host_caps.displays = displays;
                             }
                         }
-                        if let Ok(mut guard) = injector.lock() {
-                            if let Some(inj) = guard.as_mut() {
-                                inj.set_active_display(Some(resolved));
-                            }
-                        }
+                        let _ = host_input_tx
+                            .send(HostInputCmd::SetActiveDisplay(Some(resolved.clone())));
                         match create_default_capturer(CaptureConfig {
                             display_id: Some(resolved.clone()),
                             target_fps: u32::from(negotiated.fps),
@@ -1795,9 +1898,9 @@ fn run_host_capture_encode_loop(
                     packetizer.set_max_payload_bytes(effective_payload);
                 }
                 let raw_loss = (live_loss_bps.load(Ordering::Relaxed) as f32) / 10_000.0;
-                // On non-LAN routes, attach baseline RS-FEC to multi-shard P-frames (>= 4 shards
-                // -> ~11% parity; >= 16 shards -> ~15% parity) so packet jitter recovers in 0ms
-                // without triggering an IDR flush.
+                // Attach baseline RS-FEC on WAN frames (>= 4 shards) and on large LAN 4K frames
+                // (>= 24 shards, < 256 shards) so single Wi-Fi / UDP socket drops recover in 0 ms
+                // without triggering an IDR flush, while leaving small UI/cursor LAN frames at 0% overhead.
                 let loss_rate = if !matches!(route, RouteKind::LanDirect) {
                     if pkt.data.len() >= effective_payload.saturating_mul(16) {
                         raw_loss.max(0.05)
@@ -1806,6 +1909,8 @@ fn run_host_capture_encode_loop(
                     } else {
                         raw_loss
                     }
+                } else if pkt.data.len() >= effective_payload.saturating_mul(24) {
+                    raw_loss.max(0.025)
                 } else {
                     raw_loss
                 };
@@ -1824,20 +1929,9 @@ fn run_host_capture_encode_loop(
                     sent_pts_ring.pop_front();
                 }
                 sent_pts_ring.push_back((fid, pkt.pts_us));
-                let pace_wan_burst =
-                    !matches!(route, RouteKind::LanDirect) && shards.len() > 8;
-                let mut sent_all = true;
-                for (idx, dg) in shards.iter().enumerate() {
-                    if pace_wan_burst && idx > 0 && idx % 10 == 0 && idx <= 80 {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    window_bytes_sent += dg.len() as u64;
-                    if let Err(err) = conn.send_datagram(bytes::Bytes::copy_from_slice(dg)) {
-                        debug!("send_datagram backpressure drop: {err}");
-                        sent_all = false;
-                        break;
-                    }
-                }
+                let (sent_all, sent_bytes) =
+                    send_paced_frame_datagrams(&conn, &shards, matches!(route, RouteKind::LanDirect));
+                window_bytes_sent += sent_bytes;
                 if sent_all {
                     diag_send_ok = diag_send_ok.saturating_add(1);
                     window_frames_sent = window_frames_sent.saturating_add(1);
@@ -1923,6 +2017,56 @@ fn run_host_capture_encode_loop(
     }
 
     Ok(())
+}
+
+fn pace_wait_micros(us: u64) {
+    if us == 0 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_micros(us);
+    // Yield to Tokio QUIC I/O workers while avoiding Windows' 15.6 ms thread::sleep granularity.
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if deadline.duration_since(now) > Duration::from_micros(50) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn send_paced_frame_datagrams(
+    conn: &quinn::Connection,
+    shards: &[Vec<u8>],
+    is_lan_direct: bool,
+) -> (bool, u64) {
+    let (batch_threshold, batch_size, step_us, max_batches): (usize, usize, u64, usize) =
+        if is_lan_direct {
+            (24, 12, 160, 18)
+        } else {
+            (8, 8, 450, 16)
+        };
+    let should_pace = shards.len() > batch_threshold;
+    let mut sent_all = true;
+    let mut bytes_sent = 0u64;
+    let mut pace_batches = 0usize;
+
+    for (idx, dg) in shards.iter().enumerate() {
+        if should_pace && idx > 0 && idx % batch_size == 0 && pace_batches < max_batches {
+            pace_batches += 1;
+            pace_wait_micros(step_us);
+        }
+        bytes_sent += dg.len() as u64;
+        if let Err(err) = conn.send_datagram(bytes::Bytes::copy_from_slice(dg)) {
+            debug!("send_datagram backpressure drop: {err}");
+            sent_all = false;
+            break;
+        }
+    }
+    (sent_all, bytes_sent)
 }
 
 fn spawn_client_decode_worker(
@@ -2307,6 +2451,7 @@ fn spawn_client_decode_worker(
         .expect("spawn fluxdesk-video-decode thread")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_ui_state(
     tx: &watch::Sender<StreamUiState>,
     phase: StreamPhase,
@@ -2316,6 +2461,7 @@ fn push_ui_state(
     rx_fps: u16,
     render_fps: u16,
     last_frame_age_ms: u64,
+    input_uipi_blocked: bool,
     last_error: Option<String>,
 ) {
     tx.send_if_modified(|state| {
@@ -2333,6 +2479,7 @@ fn push_ui_state(
             rx_fps,
             render_fps,
             last_frame_age_ms,
+            input_uipi_blocked,
             last_error,
         };
         if *state == next {
@@ -2342,6 +2489,41 @@ fn push_ui_state(
             true
         }
     });
+}
+
+async fn run_batched_stream_writer(
+    mut stream: quinn::SendStream,
+    mut rx: mpsc::UnboundedReceiver<ControlMessage>,
+    label: &'static str,
+) {
+    use tokio::io::AsyncWriteExt;
+    while let Some(first) = rx.recv().await {
+        let mut batch = Vec::new();
+        if let Ok(bytes) = encode_frame(&first) {
+            batch.extend_from_slice(&bytes);
+        }
+        while batch.len() < 32 * 1024 {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    if let Ok(bytes) = encode_frame(&msg) {
+                        batch.extend_from_slice(&bytes);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        if let Err(err) = stream.write_all(&batch).await {
+            warn!("{label} write failed: {err:#}");
+            break;
+        }
+        if let Err(err) = stream.flush().await {
+            warn!("{label} flush failed: {err:#}");
+            break;
+        }
+    }
 }
 
 /// Client-side streaming pipeline implementing an explicit FSM (`Negotiating` -> `ProbingFirstFrame`
@@ -2356,9 +2538,9 @@ pub fn spawn_client_media_pipeline(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let conn = session.connection.clone();
-        let mut ctrl_send = session.control_send;
+        let ctrl_send = session.control_send;
         let mut ctrl_recv = session.control_recv;
-        let mut aux_send = session.aux_send;
+        let aux_send = session.aux_send;
         let mut aux_recv = session.aux_recv;
 
         let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<ClientDecodeCmd>(64);
@@ -2402,6 +2584,7 @@ pub fn spawn_client_media_pipeline(
         let mut active_epoch = params.initial_epoch.max(1);
         let total_tiers = params.total_tiers.max(1);
         let mut current_profile = params.negotiated.clone();
+        let mut input_uipi_blocked = false;
         let mut last_error: Option<String> = None;
 
         let clip_sink = ClipboardSink::default();
@@ -2417,6 +2600,10 @@ pub fn spawn_client_media_pipeline(
 
         let mut last_feedback_at = Instant::now();
         let mut last_pli_sent_at: Option<Instant> = None;
+        let mut last_abs_mouse_sent = Instant::now() - Duration::from_millis(10);
+        let mut pending_abs_mouse: Option<(u32, u16, u16)> = None;
+        let mut abs_mouse_flush_deadline: Option<tokio::time::Instant> = None;
+        const ABS_MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(3);
         let mut fps_window_start = Instant::now();
         let mut rx_window_frames: u16 = 0;
         let mut render_window_frames: u16 = 0;
@@ -2476,6 +2663,19 @@ pub fn spawn_client_media_pipeline(
             }
         });
 
+        let (s0_out_tx, s0_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let s0_write_task = tokio::spawn(run_batched_stream_writer(
+            ctrl_send,
+            s0_out_rx,
+            "client s0 ctrl",
+        ));
+        let (s1_out_tx, s1_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let s1_write_task = tokio::spawn(run_batched_stream_writer(
+            aux_send,
+            s1_out_rx,
+            "client s1 aux",
+        ));
+
         // Trigger initial decoder creation immediately.
         push_ui_state(
             &params.ui_state_tx,
@@ -2486,6 +2686,7 @@ pub fn spawn_client_media_pipeline(
             current_rx_fps,
             current_render_fps,
             0,
+            input_uipi_blocked,
             None,
         );
         let _ = decode_tx.send(ClientDecodeCmd::Reconfig {
@@ -2519,8 +2720,24 @@ pub fn spawn_client_media_pipeline(
                     std::future::pending::<()>().await;
                 }
             };
+            let abs_flush_sleep = async {
+                if let Some(deadline) = abs_mouse_flush_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
 
             tokio::select! {
+                _ = abs_flush_sleep, if pending_abs_mouse.is_some() => {
+                    abs_mouse_flush_deadline = None;
+                    if let Some((display_id, x, y)) = pending_abs_mouse.take() {
+                        last_abs_mouse_sent = Instant::now();
+                        let ts = started_at.elapsed().as_micros() as u32;
+                        let dg = encode_mouse_abs_datagram(active_epoch, display_id, x, y, ts);
+                        let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&dg));
+                    }
+                }
                 _ = ff_sleep, if phase == StreamPhase::ProbingFirstFrame && first_frame_deadline.is_some() => {
                     first_frame_deadline = None;
                     phase = StreamPhase::Reconfiguring;
@@ -2550,14 +2767,18 @@ pub fn spawn_client_media_pipeline(
                         current_rx_fps,
                         current_render_fps,
                         epoch_started_at.elapsed().as_millis() as u64,
+                        input_uipi_blocked,
                         last_error.clone(),
                     );
-                    if let Err(err) = write_frame(&mut ctrl_send, &ControlMessage::FallbackRequest {
-                        session_epoch: active_epoch,
-                        failed_tier: current_profile.tier_index,
-                        reason: FallbackReason::FirstFrameTimeout,
-                    }).await {
-                        warn!("client failed to send FirstFrameTimeout FallbackRequest: {err:#}");
+                    if s0_out_tx
+                        .send(ControlMessage::FallbackRequest {
+                            session_epoch: active_epoch,
+                            failed_tier: current_profile.tier_index,
+                            reason: FallbackReason::FirstFrameTimeout,
+                        })
+                        .is_err()
+                    {
+                        warn!("client failed to queue FirstFrameTimeout FallbackRequest");
                         break;
                     }
                 }
@@ -2582,6 +2803,7 @@ pub fn spawn_client_media_pipeline(
                         current_rx_fps,
                         current_render_fps,
                         epoch_started_at.elapsed().as_millis() as u64,
+                        input_uipi_blocked,
                         last_error.clone(),
                     );
                 }
@@ -2609,13 +2831,14 @@ pub fn spawn_client_media_pipeline(
                                         current_rx_fps,
                                         current_render_fps,
                                         0,
+                                        input_uipi_blocked,
                                         last_error.clone(),
                                     );
                                     last_pli_sent_at = Some(Instant::now());
-                                    let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                    let _ = s0_out_tx.send(ControlMessage::RequestKeyFrame {
                                         session_epoch: active_epoch,
                                         last_good_frame_id: None,
-                                    }).await;
+                                    });
                                 }
                                 Err(err_detail) => {
                                     phase = StreamPhase::Reconfiguring;
@@ -2633,14 +2856,18 @@ pub fn spawn_client_media_pipeline(
                                         current_rx_fps,
                                         current_render_fps,
                                         0,
+                                        input_uipi_blocked,
                                         last_error.clone(),
                                     );
-                                    if let Err(err) = write_frame(&mut ctrl_send, &ControlMessage::FallbackRequest {
-                                        session_epoch: epoch,
-                                        failed_tier: tier_index,
-                                        reason: FallbackReason::DecoderInitFailed(err_detail),
-                                    }).await {
-                                        warn!("client failed to send DecoderInitFailed FallbackRequest: {err:#}");
+                                    if s0_out_tx
+                                        .send(ControlMessage::FallbackRequest {
+                                            session_epoch: epoch,
+                                            failed_tier: tier_index,
+                                            reason: FallbackReason::DecoderInitFailed(err_detail),
+                                        })
+                                        .is_err()
+                                    {
+                                        warn!("client failed to queue DecoderInitFailed FallbackRequest");
                                         break;
                                     }
                                 }
@@ -2667,6 +2894,7 @@ pub fn spawn_client_media_pipeline(
                                     current_rx_fps,
                                     current_render_fps,
                                     0,
+                                    input_uipi_blocked,
                                     None,
                                 );
                             }
@@ -2677,10 +2905,10 @@ pub fn spawn_client_media_pipeline(
                                 && can_send_pli(last_pli_sent_at, conn.rtt(), Instant::now())
                             {
                                 last_pli_sent_at = Some(Instant::now());
-                                let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                let _ = s0_out_tx.send(ControlMessage::RequestKeyFrame {
                                     session_epoch: active_epoch,
                                     last_good_frame_id: reassembler.last_emitted_frame_id(),
-                                }).await;
+                                });
                             }
                         }
                         ClientDecodeEvent::FallbackTriggered { epoch, failed_tier, reason } => {
@@ -2703,14 +2931,18 @@ pub fn spawn_client_media_pipeline(
                                 current_rx_fps,
                                 current_render_fps,
                                 epoch_started_at.elapsed().as_millis() as u64,
+                                input_uipi_blocked,
                                 last_error.clone(),
                             );
-                            if let Err(err) = write_frame(&mut ctrl_send, &ControlMessage::FallbackRequest {
-                                session_epoch: epoch,
-                                failed_tier,
-                                reason,
-                            }).await {
-                                warn!("client failed to send FallbackRequest: {err:#}");
+                            if s0_out_tx
+                                .send(ControlMessage::FallbackRequest {
+                                    session_epoch: epoch,
+                                    failed_tier,
+                                    reason,
+                                })
+                                .is_err()
+                            {
+                                warn!("client failed to queue FallbackRequest");
                                 break;
                             }
                         }
@@ -2823,9 +3055,45 @@ pub fn spawn_client_media_pipeline(
                             let dg = encode_mouse_rel_datagram(active_epoch, dx, dy, ts);
                             let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&dg));
                         }
+                        InputEvent::MouseMoveAbs { display_id, x, y } => {
+                            let now = Instant::now();
+                            if now.duration_since(last_abs_mouse_sent) >= ABS_MOUSE_COALESCE_INTERVAL {
+                                pending_abs_mouse = None;
+                                abs_mouse_flush_deadline = None;
+                                last_abs_mouse_sent = now;
+                                let ts = started_at.elapsed().as_micros() as u32;
+                                let dg = encode_mouse_abs_datagram(active_epoch, display_id, x, y, ts);
+                                let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&dg));
+                            } else {
+                                pending_abs_mouse = Some((display_id, x, y));
+                                if abs_mouse_flush_deadline.is_none() {
+                                    let remain = ABS_MOUSE_COALESCE_INTERVAL
+                                        .saturating_sub(now.duration_since(last_abs_mouse_sent));
+                                    abs_mouse_flush_deadline =
+                                        Some(tokio::time::Instant::now() + remain);
+                                }
+                            }
+                        }
+                        ev @ InputEvent::MouseButtonAbs { .. } => {
+                            // Atomic click carries exact fresher position on Stream 0; drop any
+                            // older queued move datagram so it cannot arrive after the click.
+                            pending_abs_mouse = None;
+                            abs_mouse_flush_deadline = None;
+                            if s0_out_tx.send(ControlMessage::Input(ev)).is_err() {
+                                warn!("client s0 input queue closed");
+                                break;
+                            }
+                        }
                         other => {
-                            if let Err(err) = write_frame(&mut ctrl_send, &ControlMessage::Input(other)).await {
-                                warn!("client s0 input write failed: {err:#}");
+                            if let Some((display_id, x, y)) = pending_abs_mouse.take() {
+                                abs_mouse_flush_deadline = None;
+                                last_abs_mouse_sent = Instant::now();
+                                let ts = started_at.elapsed().as_micros() as u32;
+                                let dg = encode_mouse_abs_datagram(active_epoch, display_id, x, y, ts);
+                                let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&dg));
+                            }
+                            if s0_out_tx.send(ControlMessage::Input(other)).is_err() {
+                                warn!("client s0 input queue closed");
                                 break;
                             }
                         }
@@ -2834,8 +3102,8 @@ pub fn spawn_client_media_pipeline(
                 Some(cmd) = ctrl_cmd_rx.recv() => {
                     let is_end = matches!(cmd, ControlMessage::EndStream { .. });
                     let is_compat = matches!(cmd, ControlMessage::SwitchCompatMode { .. });
-                    if let Err(err) = write_frame(&mut ctrl_send, &cmd).await {
-                        warn!("client s0 ctrl command write failed: {err:#}");
+                    if s0_out_tx.send(cmd).is_err() {
+                        warn!("client s0 ctrl command queue closed");
                         break;
                     }
                     if is_end {
@@ -2858,15 +3126,16 @@ pub fn spawn_client_media_pipeline(
                             current_rx_fps,
                             current_render_fps,
                             0,
+                            input_uipi_blocked,
                             None,
                         );
                     }
                 }
                 Some(payload) = clipboard_rx.recv() => {
-                    let _ = write_frame(&mut aux_send, &ControlMessage::ClipboardUpdate {
+                    let _ = s1_out_tx.send(ControlMessage::ClipboardUpdate {
                         session_id: params.session_id.clone(),
                         payload,
-                    }).await;
+                    });
                 }
                 Some(s0_msg) = s0_in_rx.recv() => {
                     match s0_msg {
@@ -2906,6 +3175,7 @@ pub fn spawn_client_media_pipeline(
                                 current_rx_fps,
                                 current_render_fps,
                                 0,
+                                input_uipi_blocked,
                                 last_error.clone(),
                             );
                             let _ = decode_tx.send(ClientDecodeCmd::Reconfig {
@@ -2938,6 +3208,7 @@ pub fn spawn_client_media_pipeline(
                                 current_rx_fps,
                                 current_render_fps,
                                 epoch_started_at.elapsed().as_millis() as u64,
+                                input_uipi_blocked,
                                 last_error.clone(),
                             );
                         }
@@ -2945,6 +3216,21 @@ pub fn spawn_client_media_pipeline(
                             warn!("stream preempted by {by_device_name}");
                             params.preempted_flag.store(true, Ordering::Relaxed);
                             break;
+                        }
+                        Ok(ControlMessage::InputBlockedByUipi { active }) => {
+                            input_uipi_blocked = active;
+                            push_ui_state(
+                                &params.ui_state_tx,
+                                phase,
+                                active_epoch,
+                                total_tiers,
+                                &current_profile,
+                                current_rx_fps,
+                                current_render_fps,
+                                0,
+                                input_uipi_blocked,
+                                last_error.clone(),
+                            );
                         }
                         Ok(ControlMessage::Input(InputEvent::PointerModeChanged { relative })) => {
                             if relative {
@@ -3018,16 +3304,18 @@ pub fn spawn_client_media_pipeline(
                         current_rx_fps,
                         current_render_fps,
                         age_ms,
+                        input_uipi_blocked,
                         last_error.clone(),
                     );
 
                     if matches!(phase, StreamPhase::ProbingFirstFrame | StreamPhase::Streaming) {
-                        if let Some((fid, bitmap)) =
-                            reassembler.oldest_incomplete_frame(Duration::from_millis(25), now)
+                        if let Some((fid, base_shard_idx, bitmap)) =
+                            reassembler.oldest_incomplete_frame_range(Duration::from_millis(25), now)
                         {
-                            if let Some(action) = recovery.on_incomplete_frame(
+                            if let Some(action) = recovery.on_incomplete_frame_range(
                                 active_epoch,
                                 fid,
+                                base_shard_idx,
                                 bitmap,
                                 reassembler.last_emitted_frame_id(),
                                 rtt,
@@ -3039,20 +3327,33 @@ pub fn spawn_client_media_pipeline(
                                         frame_id,
                                         missing_bitmap,
                                     } => {
-                                        let _ = write_frame(&mut ctrl_send, &ControlMessage::NackFrame {
+                                        let _ = s0_out_tx.send(ControlMessage::NackFrame {
                                             session_epoch,
                                             frame_id,
                                             missing_bitmap,
-                                        }).await;
+                                        });
+                                    }
+                                    RecoveryAction::SendNackRange {
+                                        session_epoch,
+                                        frame_id,
+                                        base_shard_idx,
+                                        missing_bitmap,
+                                    } => {
+                                        let _ = s0_out_tx.send(ControlMessage::NackFrameRange {
+                                            session_epoch,
+                                            frame_id,
+                                            base_shard_idx,
+                                            missing_bitmap,
+                                        });
                                     }
                                     RecoveryAction::SendRpsi {
                                         session_epoch,
                                         reference_frame_id,
                                     } => {
-                                        let _ = write_frame(&mut ctrl_send, &ControlMessage::Rpsi {
+                                        let _ = s0_out_tx.send(ControlMessage::Rpsi {
                                             session_epoch,
                                             reference_frame_id,
-                                        }).await;
+                                        });
                                     }
                                     RecoveryAction::RequestKeyFrame {
                                         session_epoch,
@@ -3060,10 +3361,10 @@ pub fn spawn_client_media_pipeline(
                                     } => {
                                         if can_send_pli(last_pli_sent_at, rtt, now) {
                                             last_pli_sent_at = Some(now);
-                                            let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                            let _ = s0_out_tx.send(ControlMessage::RequestKeyFrame {
                                                 session_epoch,
                                                 last_good_frame_id,
-                                            }).await;
+                                            });
                                         }
                                     }
                                 }
@@ -3084,10 +3385,10 @@ pub fn spawn_client_media_pipeline(
                             ) {
                                 if can_send_pli(last_pli_sent_at, rtt, now) {
                                     last_pli_sent_at = Some(now);
-                                    let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                    let _ = s0_out_tx.send(ControlMessage::RequestKeyFrame {
                                         session_epoch,
                                         last_good_frame_id,
-                                    }).await;
+                                    });
                                 }
                             }
                         }
@@ -3102,16 +3403,20 @@ pub fn spawn_client_media_pipeline(
                             let sample = rtt.as_secs_f32() * 1000.0;
                             hud.stats.rtt_ms = smooth_rtt_ms(hud.stats.rtt_ms, sample);
                         }
-                        let _ = write_frame(&mut aux_send, &ControlMessage::ReceiverFeedback {
+                        let _ = s1_out_tx.send(ControlMessage::ReceiverFeedback {
                             loss_rate_pct: st.loss_rate_pct,
                             fec_recovery_pct: st.fec_recovery_pct,
                             delay_gradient_us: st.delay_gradient_us.round() as i32,
                             delivered_kbps: st.delivered_kbps,
-                        }).await;
+                        });
                     }
                 }
             }
         }
+        drop(s0_out_tx);
+        drop(s1_out_tx);
+        let _ = tokio::time::timeout(Duration::from_millis(50), s0_write_task).await;
+        s1_write_task.abort();
         let _ = decode_tx.send(ClientDecodeCmd::Destroy);
         drop(decode_tx);
         let _ = decode_thread.join();

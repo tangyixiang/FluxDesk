@@ -33,6 +33,7 @@ pub struct WindowsInputInjector {
     source_os: OsKind,
     mode: KeyMappingMode,
     pressed_scancodes: HashSet<(u16, bool)>,
+    pressed_buttons: HashSet<u8>,
     cached_monitors: Vec<(String, RECT)>,
     active_display_id: Option<String>,
     monitors_refreshed_at: Instant,
@@ -44,6 +45,7 @@ impl WindowsInputInjector {
             source_os,
             mode,
             pressed_scancodes: HashSet::new(),
+            pressed_buttons: HashSet::new(),
             cached_monitors: enumerate_monitor_rects(),
             active_display_id: None,
             monitors_refreshed_at: Instant::now(),
@@ -91,14 +93,64 @@ impl WindowsInputInjector {
     }
 
     fn send_mouse(&self, mi: MOUSEINPUT) {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 { mi },
-        };
-        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        self.send_mouse_batch(&[mi]);
+    }
+
+    fn send_mouse_batch(&self, mis: &[MOUSEINPUT]) {
+        let inputs: Vec<INPUT> = mis
+            .iter()
+            .copied()
+            .map(|mi| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 { mi },
+            })
+            .collect();
+        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
         if sent == 0 {
             log_send_input_uipi_warning();
         }
+    }
+
+    fn track_mouse_button(&mut self, button: u8, pressed: bool) {
+        if pressed {
+            self.pressed_buttons.insert(button);
+        } else {
+            self.pressed_buttons.remove(&button);
+        }
+    }
+
+    fn abs_mouse_input(&mut self, display_id: u32, x: u16, y: u16) -> MOUSEINPUT {
+        let active_name = self.active_display_id.clone();
+        let monitors = self.monitors().to_vec();
+        let (vx, vy) =
+            map_normalized_to_virtual_desktop(&monitors, active_name.as_deref(), display_id, x, y);
+        MOUSEINPUT {
+            dx: vx,
+            dy: vy,
+            mouseData: 0,
+            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            time: 0,
+            dwExtraInfo: 0,
+        }
+    }
+}
+
+fn mouse_button_flags(
+    button: u8,
+    pressed: bool,
+) -> Option<(windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS, u32)> {
+    match (button, pressed) {
+        (0, true) => Some((MOUSEEVENTF_LEFTDOWN, 0)),
+        (0, false) => Some((MOUSEEVENTF_LEFTUP, 0)),
+        (1, true) => Some((MOUSEEVENTF_RIGHTDOWN, 0)),
+        (1, false) => Some((MOUSEEVENTF_RIGHTUP, 0)),
+        (2, true) => Some((MOUSEEVENTF_MIDDLEDOWN, 0)),
+        (2, false) => Some((MOUSEEVENTF_MIDDLEUP, 0)),
+        (3, true) => Some((MOUSEEVENTF_XDOWN, 1)),
+        (3, false) => Some((MOUSEEVENTF_XUP, 1)),
+        (4, true) => Some((MOUSEEVENTF_XDOWN, 2)),
+        (4, false) => Some((MOUSEEVENTF_XUP, 2)),
+        _ => None,
     }
 }
 
@@ -115,23 +167,8 @@ impl InputInjector for WindowsInputInjector {
                 }
             }
             InputEvent::MouseMoveAbs { display_id, x, y } => {
-                let active_name = self.active_display_id.clone();
-                let monitors = self.monitors().to_vec();
-                let (vx, vy) = map_normalized_to_virtual_desktop(
-                    &monitors,
-                    active_name.as_deref(),
-                    display_id,
-                    x,
-                    y,
-                );
-                self.send_mouse(MOUSEINPUT {
-                    dx: vx,
-                    dy: vy,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    time: 0,
-                    dwExtraInfo: 0,
-                });
+                let mi = self.abs_mouse_input(display_id, x, y);
+                self.send_mouse(mi);
             }
             InputEvent::MouseMoveRel { dx, dy } => {
                 self.send_mouse(MOUSEINPUT {
@@ -144,19 +181,10 @@ impl InputInjector for WindowsInputInjector {
                 });
             }
             InputEvent::MouseButton { button, pressed } => {
-                let (flags, data) = match (button, pressed) {
-                    (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-                    (0, false) => (MOUSEEVENTF_LEFTUP, 0),
-                    (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-                    (1, false) => (MOUSEEVENTF_RIGHTUP, 0),
-                    (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-                    (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-                    (3, true) => (MOUSEEVENTF_XDOWN, 1),
-                    (3, false) => (MOUSEEVENTF_XUP, 1),
-                    (4, true) => (MOUSEEVENTF_XDOWN, 2),
-                    (4, false) => (MOUSEEVENTF_XUP, 2),
-                    _ => return Ok(()),
+                let Some((flags, data)) = mouse_button_flags(button, pressed) else {
+                    return Ok(());
                 };
+                self.track_mouse_button(button, pressed);
                 self.send_mouse(MOUSEINPUT {
                     dx: 0,
                     dy: 0,
@@ -165,6 +193,28 @@ impl InputInjector for WindowsInputInjector {
                     time: 0,
                     dwExtraInfo: 0,
                 });
+            }
+            InputEvent::MouseButtonAbs {
+                display_id,
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                let Some((flags, data)) = mouse_button_flags(button, pressed) else {
+                    return Ok(());
+                };
+                self.track_mouse_button(button, pressed);
+                let move_mi = self.abs_mouse_input(display_id, x, y);
+                let btn_mi = MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                };
+                self.send_mouse_batch(&[move_mi, btn_mi]);
             }
             InputEvent::MouseWheel { dx, dy } => {
                 if dy != 0 {
@@ -207,6 +257,19 @@ impl InputInjector for WindowsInputInjector {
         let held: Vec<(u16, bool)> = self.pressed_scancodes.iter().copied().collect();
         for (code, extended) in held {
             self.send_key(WinScancode { code, extended }, false);
+        }
+        let held_btns: Vec<u8> = self.pressed_buttons.drain().collect();
+        for btn in held_btns {
+            if let Some((flags, data)) = mouse_button_flags(btn, false) {
+                self.send_mouse(MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                });
+            }
         }
         Ok(())
     }

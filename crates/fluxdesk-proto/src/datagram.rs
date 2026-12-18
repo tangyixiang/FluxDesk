@@ -7,6 +7,10 @@ pub const MEDIA_DATAGRAM_HEADER_LEN: usize = 24;
 /// carried under `MediaDatagramType::Probe`.
 pub const MOUSE_REL_DATAGRAM_GROUP_ID: u16 = 0x4D52;
 
+/// Marker `fec_group_id` identifying coalesced absolute mouse motion datagrams
+/// carried under `MediaDatagramType::Probe`.
+pub const MOUSE_ABS_DATAGRAM_GROUP_ID: u16 = 0x4D41;
+
 /// Decoded real-time Opus audio datagram received over QUIC Unreliable Datagrams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDatagram {
@@ -117,6 +121,68 @@ pub fn decode_mouse_rel_datagram(buf: &[u8]) -> Option<(i32, i32)> {
         buf[MEDIA_DATAGRAM_HEADER_LEN + 7],
     ]);
     Some((dx, dy))
+}
+
+/// Encode coalesced absolute mouse coordinates (`display_id`, `x`, `y`) into a 32-byte QUIC
+/// datagram using `MediaDatagramHeader` (`MediaDatagramType::Probe`).
+pub fn encode_mouse_abs_datagram(
+    session_epoch: u32,
+    display_id: u32,
+    x: u16,
+    y: u16,
+    ts_us: u32,
+) -> [u8; 32] {
+    let hdr = MediaDatagramHeader::new(
+        MediaDatagramType::Probe,
+        false,
+        true,
+        session_epoch,
+        0,
+        0,
+        1,
+        0,
+        ts_us,
+        8,
+        MOUSE_ABS_DATAGRAM_GROUP_ID,
+    );
+    let mut out = [0u8; 32];
+    let mut hdr_bytes = [0u8; MEDIA_DATAGRAM_HEADER_LEN];
+    hdr.encode_into(&mut hdr_bytes);
+    out[..MEDIA_DATAGRAM_HEADER_LEN].copy_from_slice(&hdr_bytes);
+    out[MEDIA_DATAGRAM_HEADER_LEN..MEDIA_DATAGRAM_HEADER_LEN + 4]
+        .copy_from_slice(&display_id.to_le_bytes());
+    out[MEDIA_DATAGRAM_HEADER_LEN + 4..MEDIA_DATAGRAM_HEADER_LEN + 6]
+        .copy_from_slice(&x.to_le_bytes());
+    out[MEDIA_DATAGRAM_HEADER_LEN + 6..32].copy_from_slice(&y.to_le_bytes());
+    out
+}
+
+/// Decode a coalesced absolute mouse datagram produced by `encode_mouse_abs_datagram`.
+pub fn decode_mouse_abs_datagram(buf: &[u8]) -> Option<(u32, u16, u16)> {
+    if buf.len() < MEDIA_DATAGRAM_HEADER_LEN + 8 {
+        return None;
+    }
+    let hdr = MediaDatagramHeader::decode(&buf[..MEDIA_DATAGRAM_HEADER_LEN]).ok()?;
+    if hdr.packet_type() != Some(MediaDatagramType::Probe)
+        || hdr.fec_group_id != MOUSE_ABS_DATAGRAM_GROUP_ID
+    {
+        return None;
+    }
+    let display_id = u32::from_le_bytes([
+        buf[MEDIA_DATAGRAM_HEADER_LEN],
+        buf[MEDIA_DATAGRAM_HEADER_LEN + 1],
+        buf[MEDIA_DATAGRAM_HEADER_LEN + 2],
+        buf[MEDIA_DATAGRAM_HEADER_LEN + 3],
+    ]);
+    let x = u16::from_le_bytes([
+        buf[MEDIA_DATAGRAM_HEADER_LEN + 4],
+        buf[MEDIA_DATAGRAM_HEADER_LEN + 5],
+    ]);
+    let y = u16::from_le_bytes([
+        buf[MEDIA_DATAGRAM_HEADER_LEN + 6],
+        buf[MEDIA_DATAGRAM_HEADER_LEN + 7],
+    ]);
+    Some((display_id, x, y))
 }
 
 /// Packet kind encoded in bits 0..=1 of `magic_flags`.
@@ -294,5 +360,8 @@ mod tests {
 
         let mouse = encode_mouse_rel_datagram(512, -17, 42, 999);
         assert_eq!(decode_mouse_rel_datagram(&mouse), Some((-17, 42)));
+
+        let mouse_abs = encode_mouse_abs_datagram(512, 2, 12345, 54321, 999);
+        assert_eq!(decode_mouse_abs_datagram(&mouse_abs), Some((2, 12345, 54321)));
     }
 }

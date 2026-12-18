@@ -203,6 +203,8 @@ static enum AVCodecID resolve_av_codec_id(int32_t codec) {
     }
 }
 
+#define FF_ENC_PTS_MAP_SIZE 32
+
 struct FfEncoder {
     int32_t        codec;
     int32_t        backend;
@@ -213,6 +215,9 @@ struct FfEncoder {
     AVCodecContext *ctx;
     AVBufferRef    *hw_dev_ref;
     AVFrame        *frame;
+    int64_t        next_frame_pts;
+    int64_t        pts_map_key[FF_ENC_PTS_MAP_SIZE];
+    int64_t        pts_map_val[FF_ENC_PTS_MAP_SIZE];
 #ifdef _WIN32
     ID3D11Device        *d3d_dev;
     ID3D11DeviceContext *d3d_ctx;
@@ -220,14 +225,45 @@ struct FfEncoder {
 #endif
 };
 
+static int64_t alloc_encoder_pts(FfEncoder *enc, int64_t orig_pts_us) {
+    int64_t enc_pts = enc->next_frame_pts++;
+    size_t slot = (size_t)((uint64_t)enc_pts % FF_ENC_PTS_MAP_SIZE);
+    enc->pts_map_key[slot] = enc_pts;
+    enc->pts_map_val[slot] = orig_pts_us;
+    return enc_pts;
+}
+
+static int64_t resolve_original_pts_us(const FfEncoder *enc, int64_t pkt_pts) {
+    if (pkt_pts == AV_NOPTS_VALUE || pkt_pts < 0) {
+        return 0;
+    }
+    size_t slot = (size_t)((uint64_t)pkt_pts % FF_ENC_PTS_MAP_SIZE);
+    if (enc->pts_map_key[slot] == pkt_pts) {
+        return enc->pts_map_val[slot];
+    }
+    return pkt_pts;
+}
+
 static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg, int backend_variant) {
+    int fps = (int)(cfg->fps > 0 ? cfg->fps : 60);
     ctx->width = (int)cfg->width;
     ctx->height = (int)cfg->height;
-    ctx->time_base = (AVRational){ 1, (int)(cfg->fps > 0 ? cfg->fps : 60) };
-    ctx->framerate = (AVRational){ (int)(cfg->fps > 0 ? cfg->fps : 60), 1 };
+    /* Keep time_base = 1/fps for full AMF/QSV/NVENC/OpenH264 compatibility and pass monotonic
+       frame indices as AVFrame->pts while preserving original pts_us in FfEncoder::pts_map. */
+    ctx->time_base = (AVRational){ 1, fps };
+    ctx->framerate = (AVRational){ fps, 1 };
     ctx->bit_rate = (int64_t)cfg->bitrate_bps;
     ctx->rc_max_rate = (int64_t)cfg->bitrate_bps;
-    ctx->rc_buffer_size = (int)(cfg->bitrate_bps / (cfg->fps > 0 ? cfg->fps : 60) * 2);
+    {
+        int64_t vbv_bits = ((int64_t)cfg->bitrate_bps / (int64_t)fps) * 3 / 2;
+        if (vbv_bits < 65536) {
+            vbv_bits = 65536;
+        }
+        if (vbv_bits > 200000000) {
+            vbv_bits = 200000000;
+        }
+        ctx->rc_buffer_size = (int)vbv_bits;
+    }
     ctx->gop_size = 36000; /* Long GOP; keyframes are triggered explicitly via AV_PICTURE_TYPE_I */
     ctx->keyint_min = 0;
     ctx->max_b_frames = 0;
@@ -471,7 +507,7 @@ static int receive_encoded_packet(
 
     out_pkt->data = pkt->data;
     out_pkt->size = (size_t)pkt->size;
-    out_pkt->pts_us = pkt->pts;
+    out_pkt->pts_us = resolve_original_pts_us(enc, pkt->pts);
     out_pkt->is_keyframe = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
     out_pkt->_avpkt = pkt;
     return FF_STATUS_OK;
@@ -522,7 +558,7 @@ int ff_enc_encode_d3d11(
     );
     d3d11_unlock_ctx(enc->d3d_mt);
 
-    enc->frame->pts = pts_us;
+    enc->frame->pts = alloc_encoder_pts(enc, pts_us);
     enc->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     enc->frame->color_range = enc->is_p010 ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
     enc->frame->colorspace = enc->is_p010 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
@@ -595,7 +631,7 @@ int ff_enc_encode_nv12(
         }
     }
 
-    enc->frame->pts = pts_us;
+    enc->frame->pts = alloc_encoder_pts(enc, pts_us);
     enc->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     enc->frame->color_range = AVCOL_RANGE_JPEG;
     enc->frame->colorspace = AVCOL_SPC_BT709;
@@ -622,9 +658,16 @@ int ff_enc_reconfigure_bitrate(
     enc->ctx->bit_rate = (int64_t)bitrate_bps;
     enc->ctx->rc_max_rate = (int64_t)bitrate_bps;
     if (fps > 0) {
+        int64_t vbv_bits = ((int64_t)bitrate_bps / (int64_t)fps) * 3 / 2;
+        if (vbv_bits < 65536) {
+            vbv_bits = 65536;
+        }
+        if (vbv_bits > 200000000) {
+            vbv_bits = 200000000;
+        }
         enc->ctx->framerate = (AVRational){ (int)fps, 1 };
         enc->ctx->time_base = (AVRational){ 1, (int)fps };
-        enc->ctx->rc_buffer_size = (int)(bitrate_bps / fps * 2);
+        enc->ctx->rc_buffer_size = (int)vbv_bits;
     }
     return FF_STATUS_OK;
 }

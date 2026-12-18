@@ -58,6 +58,7 @@ pub struct StreamViewport {
     file_drag_over: bool,
     suppressed_hotkey_hid: Option<u16>,
     last_modifiers: Modifiers,
+    remote_buttons_down: u8,
     last_hud_fingerprint: (u32, u32, u32, u32, u32, u32, u16, u32),
     hud: LiveStreamHudStats,
     last_ui_fingerprint: UiFingerprint,
@@ -79,6 +80,7 @@ struct UiFingerprint {
     host_backend: u8,
     client_backend: u8,
     overlay_visible: bool,
+    input_uipi_blocked: bool,
     last_error: Option<String>,
     rx_fps: u16,
     render_fps: u16,
@@ -147,6 +149,7 @@ fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
         host_backend: backend_code(st.host_backend),
         client_backend: backend_code(st.client_backend),
         overlay_visible,
+        input_uipi_blocked: st.input_uipi_blocked,
         last_error: st.last_error.clone(),
         rx_fps,
         render_fps,
@@ -261,6 +264,7 @@ impl StreamViewport {
 
         cx.observe_window_activation(window, |this, window, _cx| {
             if !window.is_window_active() {
+                this.remote_buttons_down = 0;
                 this.bridge.send_input(InputEvent::ReleaseAllKeys);
             }
         })
@@ -305,9 +309,13 @@ impl StreamViewport {
                     let mut should_notify = false;
                     if let Some(st) = view.bridge.snapshot_ui_state() {
                         let visible = should_show_diagnostic_overlay(&st);
-                        if view.diag_overlay_visible && !visible {
+                        if (view.diag_overlay_visible && !visible)
+                            || (view.ui_state.input_uipi_blocked && !st.input_uipi_blocked)
+                        {
                             view.set_overlay_hovered(false);
-                            view.diag_copied = false;
+                            if view.diag_overlay_visible && !visible {
+                                view.diag_copied = false;
+                            }
                         }
                         view.diag_overlay_visible = visible;
                         view.meta.negotiated.codec = st.codec;
@@ -404,6 +412,7 @@ impl StreamViewport {
             file_drag_over: false,
             suppressed_hotkey_hid: None,
             last_modifiers: Modifiers::default(),
+            remote_buttons_down: 0,
             last_hud_fingerprint: (0, 0, 0, 0, 0, 0, 0, 0),
             hud: LiveStreamHudStats::default(),
             last_ui_fingerprint: initial_ui_fp,
@@ -681,24 +690,12 @@ impl StreamViewport {
     }
 
     fn handle_mouse_button(
-        &self,
+        &mut self,
         button: MouseButton,
         pressed: bool,
         pos: Point<Pixels>,
         window: &Window,
     ) {
-        if self.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
-            return;
-        }
-        self.bridge.flush_mouse_before_action();
-        if !self.bridge.is_pointer_locked() {
-            let (x, y) = self.map_abs_coords(pos, window);
-            self.bridge.send_input(InputEvent::MouseMoveAbs {
-                display_id: self.active_display_index,
-                x,
-                y,
-            });
-        }
         let code = match button {
             MouseButton::Left => 0,
             MouseButton::Right => 1,
@@ -706,8 +703,31 @@ impl StreamViewport {
             MouseButton::Navigate(NavigationDirection::Back) => 3,
             MouseButton::Navigate(NavigationDirection::Forward) => 4,
         };
-        self.bridge
-            .send_input(InputEvent::MouseButton { button: code, pressed });
+        let mask = 1u8 << code;
+        if self.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
+            if pressed || (self.remote_buttons_down & mask) == 0 {
+                return;
+            }
+        }
+        if pressed {
+            self.remote_buttons_down |= mask;
+        } else {
+            self.remote_buttons_down &= !mask;
+        }
+        self.bridge.flush_mouse_before_action();
+        if !self.bridge.is_pointer_locked() {
+            let (x, y) = self.map_abs_coords(pos, window);
+            self.bridge.send_input(InputEvent::MouseButtonAbs {
+                display_id: self.active_display_index,
+                x,
+                y,
+                button: code,
+                pressed,
+            });
+        } else {
+            self.bridge
+                .send_input(InputEvent::MouseButton { button: code, pressed });
+        }
     }
 
     fn handle_wheel(&self, event: &ScrollWheelEvent) {
@@ -1278,6 +1298,36 @@ impl Render for StreamViewport {
 
         if should_show_diagnostic_overlay(&self.ui_state) {
             root = root.child(self.render_diagnostic_overlay(cx));
+        }
+
+        if self.ui_state.input_uipi_blocked {
+            root = root.child(
+                div()
+                    .id("uipi-warning-pill")
+                    .absolute()
+                    .top(px(56.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("uipi-warning-card")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(theme::bg_overlay())
+                            .border_1()
+                            .border_color(theme::amber())
+                            .text_size(px(12.0))
+                            .text_color(theme::text_primary())
+                            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                                this.set_overlay_hovered(*hovered);
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child("被控端当前前景为管理员窗口，请以管理员身份运行或安装 FluxDesk 服务以恢复输入控制"),
+                    ),
+            );
         }
 
         if self.show_hud {
