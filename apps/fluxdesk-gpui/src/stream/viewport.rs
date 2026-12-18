@@ -154,7 +154,7 @@ fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
 }
 
 fn should_show_diagnostic_overlay(st: &StreamUiState) -> bool {
-    st.phase != StreamPhase::Streaming || st.last_frame_age_ms > 1500
+    st.phase != StreamPhase::Streaming
 }
 
 fn format_diagnostic_report(meta: &ActiveStreamMeta, st: &StreamUiState) -> String {

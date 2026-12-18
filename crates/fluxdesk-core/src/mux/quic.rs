@@ -35,6 +35,7 @@ pub const QUIC_LAN_MAX_MTU: u16 = 1452;
 /// Stream priority weights enforcing Control (0) > VideoKeyframe (uni) > Cursor/Clipboard (1) > FileTransfer (2+).
 pub const PRIORITY_SIGNALING_AND_INPUT: i32 = 100;
 pub const PRIORITY_VIDEO_KEYFRAME: i32 = 90;
+pub const PRIORITY_VIDEO_DELTA: i32 = 85;
 pub const PRIORITY_CURSOR_AND_CLIPBOARD: i32 = 50;
 pub const PRIORITY_FILE_TRANSFER: i32 = 0;
 
@@ -98,6 +99,8 @@ pub enum ReliableChannelKind {
     FileTransfer = 2,
     /// Independent unidirectional stream for reliable, BBR-paced delivery of video keyframes.
     VideoKeyframe = 3,
+    /// Independent unidirectional stream for BBR-paced delivery of large WAN delta (P) frames.
+    VideoDeltaFrame = 4,
 }
 
 impl ReliableChannelKind {
@@ -107,6 +110,7 @@ impl ReliableChannelKind {
             1 => Some(Self::CursorAndClipboard),
             2 => Some(Self::FileTransfer),
             3 => Some(Self::VideoKeyframe),
+            4 => Some(Self::VideoDeltaFrame),
             _ => None,
         }
     }
@@ -115,6 +119,7 @@ impl ReliableChannelKind {
         match self {
             Self::SignalingAndInput => PRIORITY_SIGNALING_AND_INPUT,
             Self::VideoKeyframe => PRIORITY_VIDEO_KEYFRAME,
+            Self::VideoDeltaFrame => PRIORITY_VIDEO_DELTA,
             Self::CursorAndClipboard => PRIORITY_CURSOR_AND_CLIPBOARD,
             Self::FileTransfer => PRIORITY_FILE_TRANSFER,
         }
@@ -786,18 +791,95 @@ where
     Ok(record)
 }
 
-/// Decoded video keyframe delivered over an independent unidirectional QUIC stream.
+/// Decoded video frame (keyframe or large WAN delta frame) delivered over an independent
+/// unidirectional QUIC stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UniVideoKeyframe {
     pub session_epoch: u32,
     pub frame_id: u32,
     pub capture_ts_us: u32,
+    pub is_keyframe: bool,
     pub data: Vec<u8>,
 }
 
+/// Send an encoded video frame (IDR keyframe or large WAN P-frame) on its own unidirectional
+/// QUIC stream so BBR pacing and selective ACK guarantee intact arrival without UDP burst drops.
+pub async fn send_video_frame_uni(
+    conn: &Connection,
+    session_epoch: u32,
+    frame_id: u32,
+    capture_ts_us: u32,
+    is_keyframe: bool,
+    payload: &[u8],
+) -> Result<()> {
+    send_video_frame_uni_cancellable(
+        conn,
+        session_epoch,
+        frame_id,
+        capture_ts_us,
+        is_keyframe,
+        payload,
+        None,
+    )
+    .await
+}
+
+/// Send an encoded video frame on an independent unidirectional QUIC stream with optional
+/// cancellation. When cancelled (because a newer IDR supersedes an in-flight stream), immediately
+/// resets the QUIC stream so obsolete bytes stop consuming tunnel bandwidth.
+pub async fn send_video_frame_uni_cancellable(
+    conn: &Connection,
+    session_epoch: u32,
+    frame_id: u32,
+    capture_ts_us: u32,
+    is_keyframe: bool,
+    payload: &[u8],
+    mut cancel_rx: Option<oneshot::Receiver<()>>,
+) -> Result<()> {
+    if payload.is_empty() || payload.len() > MAX_VIDEO_KEYFRAME_BYTES {
+        bail!(
+            "invalid video uni-stream payload length {} (max {})",
+            payload.len(),
+            MAX_VIDEO_KEYFRAME_BYTES
+        );
+    }
+    let kind = if is_keyframe {
+        ReliableChannelKind::VideoKeyframe
+    } else {
+        ReliableChannelKind::VideoDeltaFrame
+    };
+    let mut send = conn.open_uni().await?;
+    let _ = send.set_priority(kind.priority());
+    let mut hdr = [0u8; 17];
+    hdr[0] = kind as u8;
+    hdr[1..5].copy_from_slice(&session_epoch.to_le_bytes());
+    hdr[5..9].copy_from_slice(&frame_id.to_le_bytes());
+    hdr[9..13].copy_from_slice(&capture_ts_us.to_le_bytes());
+    hdr[13..17].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    send.write_all(&hdr).await?;
+
+    const CHUNK_SIZE: usize = 16 * 1024;
+    for chunk in payload.chunks(CHUNK_SIZE) {
+        if let Some(rx) = cancel_rx.as_mut() {
+            tokio::select! {
+                biased;
+                _ = &mut *rx => {
+                    let _ = send.reset(quinn::VarInt::from_u32(1));
+                    return Ok(());
+                }
+                res = send.write_all(chunk) => {
+                    res?;
+                }
+            }
+        } else {
+            send.write_all(chunk).await?;
+        }
+    }
+    send.finish()?;
+    Ok(())
+}
+
 /// Send an encoded video keyframe on its own unidirectional QUIC stream (priority 90).
-/// Independent per-keyframe streams eliminate HoL blocking while letting QUIC BBR/MTU
-/// pacing and selective ACK guarantee intact arrival across constrained UDP tunnels.
 pub async fn send_video_keyframe_uni(
     conn: &Connection,
     session_epoch: u32,
@@ -805,41 +887,25 @@ pub async fn send_video_keyframe_uni(
     capture_ts_us: u32,
     payload: &[u8],
 ) -> Result<()> {
-    if payload.is_empty() || payload.len() > MAX_VIDEO_KEYFRAME_BYTES {
-        bail!(
-            "invalid video keyframe payload length {} (max {})",
-            payload.len(),
-            MAX_VIDEO_KEYFRAME_BYTES
-        );
-    }
-    let mut send = conn.open_uni().await?;
-    let _ = send.set_priority(ReliableChannelKind::VideoKeyframe.priority());
-    let mut hdr = [0u8; 17];
-    hdr[0] = ReliableChannelKind::VideoKeyframe as u8;
-    hdr[1..5].copy_from_slice(&session_epoch.to_le_bytes());
-    hdr[5..9].copy_from_slice(&frame_id.to_le_bytes());
-    hdr[9..13].copy_from_slice(&capture_ts_us.to_le_bytes());
-    hdr[13..17].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    send.write_all(&hdr).await?;
-    send.write_all(payload).await?;
-    send.finish()?;
-    Ok(())
+    send_video_frame_uni(conn, session_epoch, frame_id, capture_ts_us, true, payload).await
 }
 
-/// Read a single video keyframe from an accepted unidirectional QUIC stream.
+/// Read a single video frame (keyframe or large delta frame) from an accepted unidirectional QUIC stream.
 pub async fn recv_video_keyframe_uni(mut recv: quinn::RecvStream) -> Result<UniVideoKeyframe> {
     let mut hdr = [0u8; 17];
     recv.read_exact(&mut hdr).await?;
-    if ReliableChannelKind::from_u8(hdr[0]) != Some(ReliableChannelKind::VideoKeyframe) {
-        bail!("unexpected uni stream channel tag {}", hdr[0]);
-    }
+    let is_keyframe = match ReliableChannelKind::from_u8(hdr[0]) {
+        Some(ReliableChannelKind::VideoKeyframe) => true,
+        Some(ReliableChannelKind::VideoDeltaFrame) => false,
+        _ => bail!("unexpected uni stream channel tag {}", hdr[0]),
+    };
     let session_epoch = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     let frame_id = u32::from_le_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]);
     let capture_ts_us = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]);
     let payload_len = u32::from_le_bytes([hdr[13], hdr[14], hdr[15], hdr[16]]) as usize;
     if payload_len == 0 || payload_len > MAX_VIDEO_KEYFRAME_BYTES {
         bail!(
-            "invalid uni keyframe payload length {payload_len} (max {MAX_VIDEO_KEYFRAME_BYTES})"
+            "invalid uni video payload length {payload_len} (max {MAX_VIDEO_KEYFRAME_BYTES})"
         );
     }
     let mut data = vec![0u8; payload_len];
@@ -848,6 +914,7 @@ pub async fn recv_video_keyframe_uni(mut recv: quinn::RecvStream) -> Result<UniV
         session_epoch,
         frame_id,
         capture_ts_us,
+        is_keyframe,
         data,
     })
 }
