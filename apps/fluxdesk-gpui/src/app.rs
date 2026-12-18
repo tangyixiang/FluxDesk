@@ -28,7 +28,7 @@ impl FluxDeskApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(120))
                     .await;
                 let keep_going = this.update(cx, |app, cx| {
                     app.maybe_open_stream_window(cx);

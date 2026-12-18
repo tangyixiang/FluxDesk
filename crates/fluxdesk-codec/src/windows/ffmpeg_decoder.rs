@@ -175,6 +175,7 @@ impl VideoDecoder for FfmpegDecoder {
                 width: out.width,
                 height: out.height,
                 pts_us: out.pts_us.max(0) as u64,
+                is_full_range: out.is_full_range != 0,
                 _keepalive: keepalive_arc,
             })));
         }
@@ -203,6 +204,7 @@ impl VideoDecoder for FfmpegDecoder {
             width: out.width,
             height: out.height,
             pts_us: out.pts_us.max(0) as u64,
+            is_full_range: out.is_full_range != 0,
         }))
     }
 

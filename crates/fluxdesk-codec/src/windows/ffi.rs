@@ -94,6 +94,7 @@ pub struct FfDecFrame {
     pub width: u32,
     pub height: u32,
     pub pts_us: i64,
+    pub is_full_range: i32,
 }
 
 impl Default for FfDecFrame {
@@ -110,6 +111,7 @@ impl Default for FfDecFrame {
             width: 0,
             height: 0,
             pts_us: 0,
+            is_full_range: 0,
         }
     }
 }

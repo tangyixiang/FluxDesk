@@ -75,6 +75,7 @@ typedef struct FfDecFrame {
     uint32_t       width;
     uint32_t       height;
     int64_t        pts_us;
+    int32_t        is_full_range;
 } FfDecFrame;
 
 int ff_enc_create(

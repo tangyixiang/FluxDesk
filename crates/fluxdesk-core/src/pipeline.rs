@@ -64,6 +64,7 @@ pub struct StreamUiState {
     pub codec: VideoCodec,
     pub capture_size: (u32, u32),
     pub encode_size: (u32, u32),
+    pub fps: u16,
     pub host_backend: MediaBackend,
     pub client_backend: MediaBackend,
     pub rx_fps: u16,
@@ -87,6 +88,7 @@ impl StreamUiState {
             codec: profile.codec,
             capture_size: (profile.capture_width, profile.capture_height),
             encode_size: (profile.encode_width, profile.encode_height),
+            fps: profile.fps,
             host_backend: profile.host_backend,
             client_backend: profile.client_backend,
             rx_fps: 0,
@@ -1592,6 +1594,7 @@ fn push_ui_state(
             codec: profile.codec,
             capture_size: (profile.capture_width, profile.capture_height),
             encode_size: (profile.encode_width, profile.encode_height),
+            fps: profile.fps,
             host_backend: profile.host_backend,
             client_backend: profile.client_backend,
             rx_fps,
@@ -2451,6 +2454,7 @@ mod tests {
                     width: 4,
                     height: 4,
                     pts_us,
+                    is_full_range: true,
                 })),
                 MockDecBehavior::FailDecode(msg) => Err(MediaError::RuntimeFailed {
                     backend: self.backend,
@@ -2936,6 +2940,243 @@ mod tests {
 
         let _ = cmd_tx.send(ControlMessage::EndStream {
             session_id: "fsm-exhaust".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_manual_switch_compat_mode_transitions_and_recovers() {
+        let mut rig = setup_quic_rig().await;
+        let hw_tier =
+            tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let mut compat_tier =
+            tier_profile(0, VideoCodec::H264, MediaBackend::FfmpegOpenH264, MediaBackend::FfmpegSw);
+        compat_tier.encode_width = 1920;
+        compat_tier.encode_height = 1080;
+        compat_tier.fps = 60;
+
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle_dec = Arc::clone(&lifecycle);
+        let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let next_id_dec = Arc::clone(&next_id);
+
+        let factory: DecoderFactory = Arc::new(move |cfg| {
+            let id = next_id_dec.fetch_add(1, Ordering::Relaxed);
+            lifecycle_dec.lock().unwrap().push(format!("create:{id}:{:?}", cfg.backend));
+            Ok(Box::new(MockDecoder {
+                id,
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior: MockDecBehavior::OkFrame,
+                lifecycle: Arc::clone(&lifecycle_dec),
+            }))
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let rendered_pts = Arc::new(Mutex::new(Vec::new()));
+        let rendered_pts_sink = Arc::clone(&rendered_pts);
+        let (ui_tx, mut ui_rx) = watch::channel(StreamUiState::initial(
+            StreamPhase::Negotiating,
+            1,
+            2,
+            &hw_tier,
+        ));
+
+        let mut params = ClientPipelineParams::new(
+            hw_tier.clone(),
+            1,
+            2,
+            RouteKind::LanDirect,
+            "fsm-compat".to_string(),
+            Arc::new(move |frame| {
+                let pts = match frame {
+                    DecodedVideoFrame::CpuNv12 { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "macos")]
+                    DecodedVideoFrame::CvPixelBuffer { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "windows")]
+                    DecodedVideoFrame::D3D11(f) => f.pts_us,
+                };
+                rendered_pts_sink.lock().unwrap().push(pts);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+
+        // Drain initial epoch=1 keyframe request, render initial HW frame.
+        let kf1 = rig.host_sess.recv_control().await.expect("recv initial RequestKeyFrame");
+        assert!(matches!(kf1, ControlMessage::RequestKeyFrame { session_epoch: 1, .. }));
+        let mut pkt1 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt1.set_session_epoch(1);
+        send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, 100);
+        let st1 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st1.client_backend, MediaBackend::FfmpegD3d11va);
+
+        // Trigger manual SwitchCompatMode(enable=true): client enters Reconfiguring and destroys decoder 1.
+        cmd_tx
+            .send(ControlMessage::SwitchCompatMode { enable: true })
+            .unwrap();
+        let sw = rig.host_sess.recv_control().await.expect("recv SwitchCompatMode");
+        assert!(matches!(sw, ControlMessage::SwitchCompatMode { enable: true }));
+        let reconf = wait_for_phase(&mut ui_rx, StreamPhase::Reconfiguring).await;
+        assert_eq!(reconf.session_epoch, 1);
+
+        // Host replies with compat profile on epoch=2 and sends epoch=2 IDR.
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: compat_tier,
+            })
+            .await
+            .unwrap();
+        let kf2 = rig.host_sess.recv_control().await.expect("recv epoch=2 RequestKeyFrame");
+        assert!(matches!(kf2, ControlMessage::RequestKeyFrame { session_epoch: 2, .. }));
+
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 200);
+        let st2 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st2.session_epoch, 2);
+        assert_eq!(st2.codec, VideoCodec::H264);
+        assert_eq!(st2.host_backend, MediaBackend::FfmpegOpenH264);
+        assert_eq!(st2.client_backend, MediaBackend::FfmpegSw);
+        assert_eq!(st2.encode_size, (1920, 1080));
+        assert_eq!(st2.fps, 60);
+
+        let events = lifecycle.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                "create:1:FfmpegD3d11va",
+                "drop:1",
+                "create:2:FfmpegSw",
+            ]
+        );
+        assert_eq!(*rendered_pts.lock().unwrap(), vec![100, 200]);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-compat".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_resolution_reconfig_updates_epoch_and_dimensions() {
+        let mut rig = setup_quic_rig().await;
+        let tier_native =
+            tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let mut tier_720p = tier_native.clone();
+        tier_720p.encode_width = 1280;
+        tier_720p.encode_height = 720;
+        tier_720p.fps = 120;
+
+        let factory: DecoderFactory = Arc::new(|cfg| {
+            Ok(Box::new(MockDecoder {
+                id: 1,
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior: MockDecBehavior::OkFrame,
+                lifecycle: Arc::new(Mutex::new(Vec::new())),
+            }))
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let rendered_pts = Arc::new(Mutex::new(Vec::new()));
+        let rendered_pts_sink = Arc::clone(&rendered_pts);
+        let (ui_tx, mut ui_rx) = watch::channel(StreamUiState::initial(
+            StreamPhase::Negotiating,
+            1,
+            2,
+            &tier_native,
+        ));
+
+        let mut params = ClientPipelineParams::new(
+            tier_native,
+            1,
+            2,
+            RouteKind::LanDirect,
+            "fsm-res".to_string(),
+            Arc::new(move |frame| {
+                let pts = match frame {
+                    DecodedVideoFrame::CpuNv12 { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "macos")]
+                    DecodedVideoFrame::CvPixelBuffer { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "windows")]
+                    DecodedVideoFrame::D3D11(f) => f.pts_us,
+                };
+                rendered_pts_sink.lock().unwrap().push(pts);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+        let _ = rig.host_sess.recv_control().await.expect("initial RequestKeyFrame");
+
+        let mut pkt1 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt1.set_session_epoch(1);
+        send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, 10);
+        let st1 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st1.encode_size, (1920, 1080));
+        assert_eq!(st1.fps, 60);
+
+        cmd_tx
+            .send(ControlMessage::RequestStreamReconfig {
+                width: 1280,
+                height: 720,
+                fps: 120,
+                bitrate_kbps: 8000,
+            })
+            .unwrap();
+        let req = rig.host_sess.recv_control().await.expect("recv RequestStreamReconfig");
+        assert!(matches!(
+            req,
+            ControlMessage::RequestStreamReconfig {
+                width: 1280,
+                height: 720,
+                fps: 120,
+                bitrate_kbps: 8000,
+            }
+        ));
+
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: tier_720p,
+            })
+            .await
+            .unwrap();
+        let kf2 = rig.host_sess.recv_control().await.expect("recv epoch=2 RequestKeyFrame");
+        assert!(matches!(kf2, ControlMessage::RequestKeyFrame { session_epoch: 2, .. }));
+
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 20);
+        let st2 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st2.session_epoch, 2);
+        assert_eq!(st2.encode_size, (1280, 720));
+        assert_eq!(st2.fps, 120);
+        assert_eq!(*rendered_pts.lock().unwrap(), vec![10, 20]);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-res".to_string(),
         });
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }

@@ -377,6 +377,7 @@ fn verify_colorbars_sample(
             uv_stride,
             width,
             height,
+            is_full_range,
             ..
         } => (
             y_plane.clone(),
@@ -385,7 +386,7 @@ fn verify_colorbars_sample(
             *uv_stride,
             *width,
             *height,
-            true,
+            *is_full_range,
         ),
         #[cfg(target_os = "windows")]
         DecodedVideoFrame::D3D11(d3d) => {
@@ -398,7 +399,15 @@ fn verify_colorbars_sample(
                 d3d.height,
             )?;
             let w = (d3d.width & !1) as usize;
-            (y_plane, uv_plane, w, w, d3d.width, d3d.height, true)
+            (
+                y_plane,
+                uv_plane,
+                w,
+                w,
+                d3d.width,
+                d3d.height,
+                d3d.is_full_range,
+            )
         }
         #[cfg(target_os = "macos")]
         DecodedVideoFrame::CvPixelBuffer { raw_ptr, .. } => {

@@ -54,6 +54,7 @@ pub struct ActiveStreamSession {
     active_sessions: Arc<Mutex<usize>>,
     ended: Arc<AtomicBool>,
     preempted: Arc<AtomicBool>,
+    session_released: bool,
 }
 
 impl ActiveStreamSession {
@@ -71,6 +72,33 @@ impl ActiveStreamSession {
 
     pub fn is_audio_muted(&self) -> bool {
         self.audio_muted.load(Ordering::Relaxed)
+    }
+
+    /// Gracefully signal `EndStream` over QUIC Stream 0 and wait briefly for the pipeline
+    /// to flush before tearing down the endpoint, ensuring clean host teardown on reconnects.
+    pub async fn close(&mut self) {
+        self.ended.store(true, Ordering::Relaxed);
+        let _ = self.ctrl_cmd_tx.send(ControlMessage::EndStream {
+            session_id: self.session_id.clone(),
+        });
+        if let Some(mut task) = self.media_task.take() {
+            match tokio::time::timeout(std::time::Duration::from_millis(80), &mut task).await {
+                Ok(_) => {}
+                Err(_) => task.abort(),
+            }
+        }
+        if let Some(task) = self.clipboard_task.take() {
+            task.abort();
+        }
+        if let Some(ep) = self.quic_endpoint.take() {
+            ep.close(0u32.into(), b"session closed");
+        }
+        if !self.session_released {
+            self.session_released = true;
+            if let Ok(mut count) = self.active_sessions.lock() {
+                *count = count.saturating_sub(1);
+            }
+        }
     }
 
     /// Update displayed route transparently when EasyTier upgrades Relay -> P2P without
@@ -144,8 +172,11 @@ impl Drop for ActiveStreamSession {
         if let Some(ep) = self.quic_endpoint.take() {
             ep.close(0u32.into(), b"session closed");
         }
-        if let Ok(mut count) = self.active_sessions.lock() {
-            *count = count.saturating_sub(1);
+        if !self.session_released {
+            self.session_released = true;
+            if let Ok(mut count) = self.active_sessions.lock() {
+                *count = count.saturating_sub(1);
+            }
         }
     }
 }
@@ -329,6 +360,7 @@ pub async fn start_stream_session(
         active_sessions,
         ended,
         preempted,
+        session_released: false,
     })
 }
 
@@ -484,6 +516,7 @@ pub async fn promote_stream_to_lan(
         active_sessions,
         ended,
         preempted,
+        session_released: false,
     })
 }
 

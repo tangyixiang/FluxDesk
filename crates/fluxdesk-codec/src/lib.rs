@@ -83,6 +83,7 @@ pub struct D3D11DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub pts_us: u64,
+    pub is_full_range: bool,
     /// RAII keepalive holding FFmpeg's `AVFrame` refcount until presentation finishes.
     pub _keepalive: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -95,6 +96,7 @@ impl std::fmt::Debug for D3D11DecodedFrame {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("pts_us", &self.pts_us)
+            .field("is_full_range", &self.is_full_range)
             .finish()
     }
 }
@@ -124,6 +126,7 @@ pub enum DecodedVideoFrame {
         width: u32,
         height: u32,
         pts_us: u64,
+        is_full_range: bool,
     },
 }
 

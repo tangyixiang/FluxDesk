@@ -88,6 +88,8 @@ mod win32_impl {
 cbuffer VideoParams : register(b0) {
     float2 uv_scale;
     float2 uv_max;
+    uint is_full_range;
+    float3 _pad;
 };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -106,6 +108,8 @@ VSOut main(uint id : SV_VertexID) {
 cbuffer VideoParams : register(b0) {
     float2 uv_scale;
     float2 uv_max;
+    uint is_full_range;
+    float3 _pad;
 };
 Texture2D<float> YTex : register(t0);
 Texture2D<float2> UVTex : register(t1);
@@ -118,8 +122,14 @@ struct VSOut {
 
 float4 main(VSOut input) : SV_TARGET {
     float2 uv_clamped = clamp(input.uv, float2(0.0, 0.0), uv_max);
-    float y = YTex.Sample(LinearClamp, uv_clamped);
-    float2 uv = UVTex.Sample(LinearClamp, uv_clamped) - float2(0.5, 0.5);
+    float y_raw = YTex.Sample(LinearClamp, uv_clamped);
+    float2 uv_raw = UVTex.Sample(LinearClamp, uv_clamped);
+    float y = (is_full_range != 0)
+        ? y_raw
+        : saturate((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
+    float2 uv = (is_full_range != 0)
+        ? (uv_raw - float2(0.5, 0.5))
+        : ((uv_raw - float2(128.0 / 255.0, 128.0 / 255.0)) * (255.0 / 224.0));
     float r = y + 1.5748 * uv.y;
     float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
     float b = y + 1.8556 * uv.x;
@@ -132,6 +142,8 @@ float4 main(VSOut input) : SV_TARGET {
     struct VideoParamsCbuf {
         uv_scale: [f32; 2],
         uv_max: [f32; 2],
+        is_full_range: u32,
+        _pad: [f32; 3],
     }
 
     pub(crate) fn compile_video_shaders() -> Result<(ID3DBlob, ID3DBlob)> {
@@ -189,6 +201,7 @@ float4 main(VSOut input) : SV_TARGET {
         scale_mode: VideoScaleMode,
         last_uv_scale: (f32, f32),
         last_uv_max: (f32, f32),
+        last_is_full_range: bool,
         pipeline: Option<PipelineState>,
         render_us_ema: AtomicU32,
         last_diag_at: Instant,
@@ -214,6 +227,7 @@ float4 main(VSOut input) : SV_TARGET {
                 scale_mode: VideoScaleMode::Contain,
                 last_uv_scale: (1.0, 1.0),
                 last_uv_max: (1.0, 1.0),
+                last_is_full_range: true,
                 pipeline,
                 render_us_ema: AtomicU32::new(0),
                 last_diag_at: Instant::now(),
@@ -244,14 +258,14 @@ float4 main(VSOut input) : SV_TARGET {
             } else {
                 let (ux, uy) = self.last_uv_scale;
                 let (mx, my) = self.last_uv_max;
-                let _ = self.draw_current_nv12(ux, uy, mx, my);
+                let _ = self.draw_current_nv12(ux, uy, mx, my, self.last_is_full_range);
             }
         }
 
-        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
+        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
             let t0 = Instant::now();
-            let res = match frame {
-                DecodedVideoFrame::D3D11(d3d) => self.render_d3d11(d3d),
+            match frame {
+                DecodedVideoFrame::D3D11(d3d) => self.render_d3d11(d3d)?,
                 DecodedVideoFrame::CpuNv12 {
                     y_plane,
                     uv_plane,
@@ -259,6 +273,7 @@ float4 main(VSOut input) : SV_TARGET {
                     uv_stride,
                     width,
                     height,
+                    is_full_range,
                     ..
                 } => self.render_cpu_nv12(
                     *width,
@@ -267,23 +282,18 @@ float4 main(VSOut input) : SV_TARGET {
                     *y_stride,
                     uv_plane,
                     *uv_stride,
-                ),
-            };
-            match res {
-                Ok(()) => {
-                    let us = t0.elapsed().as_micros() as u32;
-                    let prev = self.render_us_ema.load(Ordering::Relaxed);
-                    let next = if prev == 0 {
-                        us
-                    } else {
-                        ((prev as u64 * 3 + us as u64) / 4) as u32
-                    };
-                    self.render_us_ema.store(next, Ordering::Relaxed);
-                }
-                Err(err) => {
-                    warn!("video layer render failed: {err:#}");
-                }
+                    *is_full_range,
+                )?,
             }
+            let us = t0.elapsed().as_micros() as u32;
+            let prev = self.render_us_ema.load(Ordering::Relaxed);
+            let next = if prev == 0 {
+                us
+            } else {
+                ((prev as u64 * 3 + us as u64) / 4) as u32
+            };
+            self.render_us_ema.store(next, Ordering::Relaxed);
+            Ok(())
         }
 
         pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
@@ -294,7 +304,7 @@ float4 main(VSOut input) : SV_TARGET {
             if self.video_w > 0 && self.video_h > 0 {
                 let (ux, uy) = self.last_uv_scale;
                 let (mx, my) = self.last_uv_max;
-                let _ = self.draw_current_nv12(ux, uy, mx, my);
+                let _ = self.draw_current_nv12(ux, uy, mx, my, self.last_is_full_range);
             }
         }
 
@@ -408,7 +418,8 @@ float4 main(VSOut input) : SV_TARGET {
             let uv_max_y = (uv_y - 0.5 / tex_h as f32).max(0.0);
             self.last_uv_scale = (uv_x, uv_y);
             self.last_uv_max = (uv_max_x, uv_max_y);
-            let res = self.draw_current_nv12(uv_x, uv_y, uv_max_x, uv_max_y);
+            self.last_is_full_range = frame.is_full_range;
+            let res = self.draw_current_nv12(uv_x, uv_y, uv_max_x, uv_max_y, frame.is_full_range);
             if self.last_diag_at.elapsed() >= std::time::Duration::from_secs(2) {
                 self.last_diag_at = Instant::now();
                 info!(
@@ -435,6 +446,7 @@ float4 main(VSOut input) : SV_TARGET {
             y_stride: usize,
             uv_plane: &[u8],
             uv_stride: usize,
+            is_full_range: bool,
         ) -> Result<()> {
             let w = (width & !1).max(2);
             let h = (height & !1).max(2);
@@ -491,20 +503,26 @@ float4 main(VSOut input) : SV_TARGET {
             let uv_max_y = (1.0 - 0.5 / h as f32).max(0.0);
             self.last_uv_scale = (1.0, 1.0);
             self.last_uv_max = (uv_max_x, uv_max_y);
-            self.draw_current_nv12(1.0, 1.0, uv_max_x, uv_max_y)
+            self.last_is_full_range = is_full_range;
+            self.draw_current_nv12(1.0, 1.0, uv_max_x, uv_max_y, is_full_range)
         }
 
-        fn draw_current_nv12(&mut self, uv_x: f32, uv_y: f32, uv_max_x: f32, uv_max_y: f32) -> Result<()> {
-            let Some(p) = self.pipeline.as_ref() else {
-                return Ok(());
-            };
+        fn draw_current_nv12(
+            &mut self,
+            uv_x: f32,
+            uv_y: f32,
+            uv_max_x: f32,
+            uv_max_y: f32,
+            is_full_range: bool,
+        ) -> Result<()> {
+            let p = self.pipeline.as_ref().context("video pipeline missing")?;
             let (y_opt, uv_opt) = if p.use_cpu_srvs {
                 (p.cpu_y_srv.as_ref(), p.cpu_uv_srv.as_ref())
             } else {
                 (p.y_srv.as_ref(), p.uv_srv.as_ref())
             };
             let (Some(y_srv), Some(uv_srv), Some(rtv)) = (y_opt, uv_opt, p.rtv.as_ref()) else {
-                return Ok(());
+                anyhow::bail!("D3D11 NV12 shader resources or render target missing");
             };
 
             if !p.waitable_object.is_invalid() {
@@ -541,6 +559,8 @@ float4 main(VSOut input) : SV_TARGET {
                     let params = VideoParamsCbuf {
                         uv_scale: [uv_x, uv_y],
                         uv_max: [uv_max_x, uv_max_y],
+                        is_full_range: u32::from(is_full_range),
+                        _pad: [0.0; 3],
                     };
                     std::ptr::copy_nonoverlapping(
                         &params as *const VideoParamsCbuf as *const u8,
@@ -993,7 +1013,8 @@ mod metal_impl {
     const NS_VIEW_FLEXIBLE_SIZE_MASK: usize = 2 | 16;
     // NSWindowOrderingMode::NSWindowBelow (-1)
     const NS_WINDOW_BELOW: isize = -1;
-    // P010 pixel format FourCCs ('xf20' full range, 'x420' video range)
+    // NV12 & P010 pixel format FourCCs ('420f' full, '420v' video, 'xf20' p010 full, 'x420' p010 video)
+    const K_CV_PIXEL_FORMAT_420F: u32 = 0x3432_3066;
     const K_CV_PIXEL_FORMAT_P010_FULL: u32 = 0x7866_3230;
     const K_CV_PIXEL_FORMAT_P010_VIDEO: u32 = 0x7834_3230;
 
@@ -1017,12 +1038,19 @@ vertex VSOut video_vs(uint vid [[vertex_id]]) {
 fragment float4 nv12_fs(
     VSOut in [[stage_in]],
     texture2d<float> y_tex [[texture(0)]],
-    texture2d<float> uv_tex [[texture(1)]]
+    texture2d<float> uv_tex [[texture(1)]],
+    constant uint &is_full_range [[buffer(0)]]
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y = y_tex.sample(s, in.uv).r;
-    float2 uv = uv_tex.sample(s, in.uv).rg - float2(0.5, 0.5);
-    // BT.709 Full Range (0..255) -> RGB
+    float y_raw = y_tex.sample(s, in.uv).r;
+    float2 uv_raw = uv_tex.sample(s, in.uv).rg;
+    float y = (is_full_range != 0u)
+        ? y_raw
+        : saturate((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
+    float2 uv = (is_full_range != 0u)
+        ? (uv_raw - float2(0.5, 0.5))
+        : ((uv_raw - float2(128.0 / 255.0, 128.0 / 255.0)) * (255.0 / 224.0));
+    // BT.709 -> RGB
     float r = y + 1.5748 * uv.y;
     float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
     float b = y + 1.8556 * uv.x;
@@ -1044,11 +1072,18 @@ static inline float3 pq_to_linear(float3 pq) {
 fragment float4 p010_fs(
     VSOut in [[stage_in]],
     texture2d<float> y_tex [[texture(0)]],
-    texture2d<float> uv_tex [[texture(1)]]
+    texture2d<float> uv_tex [[texture(1)]],
+    constant uint &is_full_range [[buffer(0)]]
 ) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y = y_tex.sample(s, in.uv).r;
-    float2 uv = uv_tex.sample(s, in.uv).rg - float2(0.5, 0.5);
+    float y_raw = y_tex.sample(s, in.uv).r;
+    float2 uv_raw = uv_tex.sample(s, in.uv).rg;
+    float y = (is_full_range != 0u)
+        ? y_raw
+        : saturate((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0));
+    float2 uv = (is_full_range != 0u)
+        ? (uv_raw - float2(0.5, 0.5))
+        : ((uv_raw - float2(0.5, 0.5)) * (1023.0 / 896.0));
     // BT.2020 YCbCr -> PQ RGB -> lightweight Reinhard tone-map to SDR sRGB
     float r = y + 1.4746 * uv.y;
     float g = y - 0.164553 * uv.x - 0.571353 * uv.y;
@@ -1133,6 +1168,44 @@ fragment float4 p010_fs(
                 f64::ENCODING,
             ],
         );
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlOrigin {
+        x: usize,
+        y: usize,
+        z: usize,
+    }
+
+    unsafe impl Encode for MtlOrigin {
+        const ENCODING: Encoding =
+            Encoding::Struct("?", &[usize::ENCODING, usize::ENCODING, usize::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlSize {
+        width: usize,
+        height: usize,
+        depth: usize,
+    }
+
+    unsafe impl Encode for MtlSize {
+        const ENCODING: Encoding =
+            Encoding::Struct("?", &[usize::ENCODING, usize::ENCODING, usize::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MtlRegion {
+        origin: MtlOrigin,
+        size: MtlSize,
+    }
+
+    unsafe impl Encode for MtlRegion {
+        const ENCODING: Encoding =
+            Encoding::Struct("?", &[MtlOrigin::ENCODING, MtlSize::ENCODING]);
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -1274,6 +1347,9 @@ fragment float4 p010_fs(
         nv12_pipeline: Retained<AnyObject>,
         p010_pipeline: Retained<AnyObject>,
         tex_cache: CVMetalTextureCacheRef,
+        cpu_y_tex: Option<Retained<AnyObject>>,
+        cpu_uv_tex: Option<Retained<AnyObject>>,
+        cpu_tex_size: (u32, u32),
         backing_scale: f64,
         client_size: (u32, u32),
         video_size: (u32, u32),
@@ -1398,6 +1474,9 @@ fragment float4 p010_fs(
                     nv12_pipeline,
                     p010_pipeline,
                     tex_cache,
+                    cpu_y_tex: None,
+                    cpu_uv_tex: None,
+                    cpu_tex_size: (0, 0),
                     backing_scale,
                     client_size: (w, h),
                     video_size: (0, 0),
@@ -1444,21 +1523,44 @@ fragment float4 p010_fs(
             self.scale_mode = mode;
         }
 
-        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
+        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
             let t0 = Instant::now();
-            if let DecodedVideoFrame::CvPixelBuffer {
-                raw_ptr,
-                width,
-                height,
-                ..
-            } = frame
-            {
-                let w = (*width).max(1);
-                let h = (*height).max(1);
-                self.video_size = (w, h);
-                let pb = *raw_ptr as CVPixelBufferRef;
-                if !pb.is_null() {
-                    self.render_cv_pixel_buffer(pb, w, h);
+            match frame {
+                DecodedVideoFrame::CvPixelBuffer {
+                    raw_ptr,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let w = (*width).max(1);
+                    let h = (*height).max(1);
+                    self.video_size = (w, h);
+                    let pb = *raw_ptr as CVPixelBufferRef;
+                    if pb.is_null() {
+                        bail!("null CVPixelBuffer pointer");
+                    }
+                    self.render_cv_pixel_buffer(pb, w, h)?;
+                }
+                DecodedVideoFrame::CpuNv12 {
+                    y_plane,
+                    uv_plane,
+                    y_stride,
+                    uv_stride,
+                    width,
+                    height,
+                    is_full_range,
+                    ..
+                } => {
+                    self.video_size = ((*width).max(1), (*height).max(1));
+                    self.render_cpu_nv12(
+                        *width,
+                        *height,
+                        y_plane,
+                        *y_stride,
+                        uv_plane,
+                        *uv_stride,
+                        *is_full_range,
+                    )?;
                 }
             }
             let elapsed = t0.elapsed().as_micros() as u32;
@@ -1469,25 +1571,88 @@ fragment float4 p010_fs(
                 (prev * 3 + elapsed) / 4
             };
             self.render_us_ema.store(next, Ordering::Relaxed);
+            Ok(())
         }
 
-        fn render_cv_pixel_buffer(&mut self, pb: CVPixelBufferRef, width: u32, height: u32) {
+        fn ensure_cpu_nv12_textures(&mut self, width: u32, height: u32) -> Result<()> {
+            let w = (width & !1).max(2);
+            let h = (height & !1).max(2);
+            if self.cpu_y_tex.is_some()
+                && self.cpu_uv_tex.is_some()
+                && self.cpu_tex_size == (w, h)
+            {
+                return Ok(());
+            }
+            let (y_tex, uv_tex) = create_metal_cpu_nv12_textures(&self.mtl_device, w, h)?;
+            self.cpu_y_tex = Some(y_tex);
+            self.cpu_uv_tex = Some(uv_tex);
+            self.cpu_tex_size = (w, h);
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn render_cpu_nv12(
+            &mut self,
+            width: u32,
+            height: u32,
+            y_plane: &[u8],
+            y_stride: usize,
+            uv_plane: &[u8],
+            uv_stride: usize,
+            is_full_range: bool,
+        ) -> Result<()> {
+            let w = (width & !1).max(2);
+            let h = (height & !1).max(2);
+            if y_stride < (w as usize)
+                || uv_stride < (w as usize)
+                || y_plane.len() < y_stride * (h as usize)
+                || uv_plane.len() < uv_stride * ((h / 2) as usize)
+            {
+                bail!("invalid CpuNv12 plane stride/length");
+            }
+            self.ensure_cpu_nv12_textures(w, h)?;
+            let y_tex = self
+                .cpu_y_tex
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Metal CPU NV12 Y texture missing"))?;
+            let uv_tex = self
+                .cpu_uv_tex
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Metal CPU NV12 UV texture missing"))?;
+
+            upload_metal_nv12_planes(y_tex, uv_tex, w, h, y_plane, y_stride, uv_plane, uv_stride);
+
+            let y_mtl = Retained::as_ptr(y_tex) as *mut AnyObject;
+            let uv_mtl = Retained::as_ptr(uv_tex) as *mut AnyObject;
+            autoreleasepool(|_| unsafe {
+                self.encode_and_present_yuv(
+                    y_mtl,
+                    uv_mtl,
+                    width.max(1),
+                    height.max(1),
+                    false,
+                    is_full_range,
+                    None,
+                )
+            })
+        }
+
+        fn render_cv_pixel_buffer(
+            &mut self,
+            pb: CVPixelBufferRef,
+            width: u32,
+            height: u32,
+        ) -> Result<()> {
             autoreleasepool(|_| unsafe {
                 let fmt = CVPixelBufferGetPixelFormatType(pb);
                 let is_p010 =
                     fmt == K_CV_PIXEL_FORMAT_P010_FULL || fmt == K_CV_PIXEL_FORMAT_P010_VIDEO;
-                let (y_fmt, uv_fmt, pipeline) = if is_p010 {
-                    (
-                        MTL_PIXEL_FORMAT_R16_UNORM,
-                        MTL_PIXEL_FORMAT_RG16_UNORM,
-                        &*self.p010_pipeline,
-                    )
+                let is_full_range =
+                    fmt == K_CV_PIXEL_FORMAT_420F || fmt == K_CV_PIXEL_FORMAT_P010_FULL;
+                let (y_fmt, uv_fmt) = if is_p010 {
+                    (MTL_PIXEL_FORMAT_R16_UNORM, MTL_PIXEL_FORMAT_RG16_UNORM)
                 } else {
-                    (
-                        MTL_PIXEL_FORMAT_R8_UNORM,
-                        MTL_PIXEL_FORMAT_RG8_UNORM,
-                        &*self.nv12_pipeline,
-                    )
+                    (MTL_PIXEL_FORMAT_R8_UNORM, MTL_PIXEL_FORMAT_RG8_UNORM)
                 };
 
                 let mut y_cv: CVMetalTextureRef = std::ptr::null_mut();
@@ -1521,30 +1686,69 @@ fragment float4 p010_fs(
                     if !uv_cv.is_null() {
                         CFRelease(uv_cv);
                     }
-                    return;
+                    bail!("CVMetalTextureCacheCreateTextureFromImage failed (rc_y={rc_y}, rc_uv={rc_uv})");
                 }
 
                 let y_mtl = CVMetalTextureGetTexture(y_cv);
                 let uv_mtl = CVMetalTextureGetTexture(uv_cv);
-                let drawable: *mut AnyObject = msg_send![&*self.metal_layer, nextDrawable];
-                if y_mtl.is_null() || uv_mtl.is_null() || drawable.is_null() {
+                if y_mtl.is_null() || uv_mtl.is_null() {
                     CFRelease(y_cv);
                     CFRelease(uv_cv);
-                    return;
+                    bail!("CVMetalTextureGetTexture returned null");
                 }
 
-                let drawable_tex: *mut AnyObject = msg_send![drawable, texture];
-                let pass_cls = match AnyClass::get(c"MTLRenderPassDescriptor") {
-                    Some(c) => c,
-                    None => {
+                self.encode_and_present_yuv(
+                    y_mtl,
+                    uv_mtl,
+                    width,
+                    height,
+                    is_p010,
+                    is_full_range,
+                    Some((y_cv, uv_cv)),
+                )
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn encode_and_present_yuv(
+            &mut self,
+            y_mtl: *mut AnyObject,
+            uv_mtl: *mut AnyObject,
+            width: u32,
+            height: u32,
+            is_p010: bool,
+            is_full_range: bool,
+            cv_textures: Option<(CVMetalTextureRef, CVMetalTextureRef)>,
+        ) -> Result<()> {
+            let release_cv = |cv: Option<(CVMetalTextureRef, CVMetalTextureRef)>| {
+                if let Some((y_cv, uv_cv)) = cv {
+                    unsafe {
                         CFRelease(y_cv);
                         CFRelease(uv_cv);
-                        return;
                     }
-                };
-                let pass_desc: *mut AnyObject = msg_send![pass_cls, renderPassDescriptor];
-                let color_atts: *mut AnyObject = msg_send![pass_desc, colorAttachments];
-                let att0: *mut AnyObject = msg_send![color_atts, objectAtIndexedSubscript: 0usize];
+                }
+            };
+
+            let pipeline = if is_p010 {
+                &*self.p010_pipeline
+            } else {
+                &*self.nv12_pipeline
+            };
+            let drawable: *mut AnyObject = unsafe { msg_send![&*self.metal_layer, nextDrawable] };
+            if drawable.is_null() {
+                release_cv(cv_textures);
+                bail!("CAMetalLayer nextDrawable returned null");
+            }
+
+            let drawable_tex: *mut AnyObject = unsafe { msg_send![drawable, texture] };
+            let Some(pass_cls) = AnyClass::get(c"MTLRenderPassDescriptor") else {
+                release_cv(cv_textures);
+                bail!("MTLRenderPassDescriptor class unavailable");
+            };
+            let pass_desc: *mut AnyObject = unsafe { msg_send![pass_cls, renderPassDescriptor] };
+            let color_atts: *mut AnyObject = unsafe { msg_send![pass_desc, colorAttachments] };
+            let att0: *mut AnyObject = unsafe { msg_send![color_atts, objectAtIndexedSubscript: 0usize] };
+            unsafe {
                 let _: () = msg_send![att0, setTexture: drawable_tex];
                 let _: () = msg_send![att0, setLoadAction: MTL_LOAD_ACTION_CLEAR];
                 let _: () = msg_send![att0, setStoreAction: MTL_STORE_ACTION_STORE];
@@ -1557,29 +1761,30 @@ fragment float4 p010_fs(
                         alpha: 1.0,
                     }
                 ];
+            }
 
-                let cmd_buf: *mut AnyObject = msg_send![&*self.cmd_queue, commandBuffer];
-                if cmd_buf.is_null() {
-                    CFRelease(y_cv);
-                    CFRelease(uv_cv);
-                    return;
-                }
+            let cmd_buf: *mut AnyObject = unsafe { msg_send![&*self.cmd_queue, commandBuffer] };
+            if cmd_buf.is_null() {
+                release_cv(cv_textures);
+                bail!("Metal commandBuffer returned null");
+            }
 
-                let encoder: *mut AnyObject =
-                    msg_send![cmd_buf, renderCommandEncoderWithDescriptor: pass_desc];
-                if encoder.is_null() {
-                    CFRelease(y_cv);
-                    CFRelease(uv_cv);
-                    return;
-                }
+            let encoder: *mut AnyObject =
+                unsafe { msg_send![cmd_buf, renderCommandEncoderWithDescriptor: pass_desc] };
+            if encoder.is_null() {
+                release_cv(cv_textures);
+                bail!("Metal renderCommandEncoderWithDescriptor returned null");
+            }
 
-                let (vx, vy, vw, vh) = compute_video_rect(
-                    self.client_size.0,
-                    self.client_size.1,
-                    width,
-                    height,
-                    self.scale_mode,
-                );
+            let (vx, vy, vw, vh) = compute_video_rect(
+                self.client_size.0,
+                self.client_size.1,
+                width,
+                height,
+                self.scale_mode,
+            );
+            let full_range_flag: u32 = u32::from(is_full_range);
+            unsafe {
                 let _: () = msg_send![
                     encoder,
                     setViewport: MtlViewport {
@@ -1596,25 +1801,42 @@ fragment float4 p010_fs(
                 let _: () = msg_send![encoder, setFragmentTexture: uv_mtl, atIndex: 1usize];
                 let _: () = msg_send![
                     encoder,
+                    setFragmentBytes: (&full_range_flag as *const u32 as *const c_void),
+                    length: std::mem::size_of::<u32>(),
+                    atIndex: 0usize
+                ];
+                let _: () = msg_send![
+                    encoder,
                     drawPrimitives: MTL_PRIMITIVE_TYPE_TRIANGLE,
                     vertexStart: 0usize,
                     vertexCount: 3usize
                 ];
                 let _: () = msg_send![encoder, endEncoding];
                 let _: () = msg_send![cmd_buf, presentDrawable: drawable];
+            }
 
+            if let Some((y_cv, uv_cv)) = cv_textures {
                 // Extend CVMetalTexture (and underlying CVPixelBuffer) lifetime until GPU completion
                 // to avoid tearing or black frames under low-quota VideoToolbox buffer pools.
                 let y_raw = y_cv as usize;
                 let uv_raw = uv_cv as usize;
                 let completion = RcBlock::new(move |_cb: *mut AnyObject| {
-                    CFRelease(y_raw as *const c_void);
-                    CFRelease(uv_raw as *const c_void);
+                    unsafe {
+                        CFRelease(y_raw as *const c_void);
+                        CFRelease(uv_raw as *const c_void);
+                    }
                 });
-                let _: () = msg_send![cmd_buf, addCompletedHandler: &*completion];
+                unsafe {
+                    let _: () = msg_send![cmd_buf, addCompletedHandler: &*completion];
+                }
+            }
+            unsafe {
                 let _: () = msg_send![cmd_buf, commit];
-                CVMetalTextureCacheFlush(self.tex_cache, 0);
-            });
+                if cv_textures.is_some() {
+                    CVMetalTextureCacheFlush(self.tex_cache, 0);
+                }
+            }
+            Ok(())
         }
 
         pub fn video_rect(&self) -> (f32, f32, f32, f32) {
@@ -1668,6 +1890,84 @@ fragment float4 p010_fs(
     pub(crate) fn create_system_metal_device() -> Option<Retained<AnyObject>> {
         unsafe { Retained::from_raw(MTLCreateSystemDefaultDevice()) }
     }
+
+    pub(crate) fn create_metal_cpu_nv12_textures(
+        mtl_device: &AnyObject,
+        width: u32,
+        height: u32,
+    ) -> Result<(Retained<AnyObject>, Retained<AnyObject>)> {
+        autoreleasepool(|_| unsafe {
+            let desc_cls = AnyClass::get(c"MTLTextureDescriptor")
+                .ok_or_else(|| anyhow::anyhow!("MTLTextureDescriptor class unavailable"))?;
+            let make_plane = |fmt: usize, pw: usize, ph: usize| -> Result<Retained<AnyObject>> {
+                let desc_raw: *mut AnyObject = msg_send![
+                    desc_cls,
+                    texture2DDescriptorWithPixelFormat: fmt,
+                    width: pw,
+                    height: ph,
+                    mipmapped: Bool::NO
+                ];
+                if desc_raw.is_null() {
+                    bail!("texture2DDescriptorWithPixelFormat returned null");
+                }
+                let tex_raw: *mut AnyObject = msg_send![mtl_device, newTextureWithDescriptor: desc_raw];
+                Retained::from_raw(tex_raw)
+                    .ok_or_else(|| anyhow::anyhow!("newTextureWithDescriptor returned null"))
+            };
+            let w = (width & !1).max(2) as usize;
+            let h = (height & !1).max(2) as usize;
+            Ok((
+                make_plane(MTL_PIXEL_FORMAT_R8_UNORM, w, h)?,
+                make_plane(MTL_PIXEL_FORMAT_RG8_UNORM, w / 2, h / 2)?,
+            ))
+        })
+    }
+
+    pub(crate) fn upload_metal_nv12_planes(
+        y_tex: &AnyObject,
+        uv_tex: &AnyObject,
+        width: u32,
+        height: u32,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+    ) {
+        let w = (width & !1).max(2) as usize;
+        let h = (height & !1).max(2) as usize;
+        let y_region = MtlRegion {
+            origin: MtlOrigin { x: 0, y: 0, z: 0 },
+            size: MtlSize {
+                width: w,
+                height: h,
+                depth: 1,
+            },
+        };
+        let uv_region = MtlRegion {
+            origin: MtlOrigin { x: 0, y: 0, z: 0 },
+            size: MtlSize {
+                width: w / 2,
+                height: h / 2,
+                depth: 1,
+            },
+        };
+        unsafe {
+            let _: () = msg_send![
+                y_tex,
+                replaceRegion: y_region,
+                mipmapLevel: 0usize,
+                withBytes: y_plane.as_ptr().cast::<c_void>(),
+                bytesPerRow: y_stride
+            ];
+            let _: () = msg_send![
+                uv_tex,
+                replaceRegion: uv_region,
+                mipmapLevel: 0usize,
+                withBytes: uv_plane.as_ptr().cast::<c_void>(),
+                bytesPerRow: uv_stride
+            ];
+        }
+    }
 }
 
 /// Cross-platform handle to the native bottom-layer video renderer attached to a stream window.
@@ -1716,7 +2016,7 @@ impl NativeVideoRenderer {
         }
     }
 
-    pub fn render_frame(&mut self, frame: &DecodedVideoFrame) {
+    pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
         match frame {
             #[cfg(target_os = "windows")]
             DecodedVideoFrame::D3D11(f) => self.last_video_size = (f.width.max(1), f.height.max(1)),
@@ -1729,9 +2029,14 @@ impl NativeVideoRenderer {
             }
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        self.inner.render_frame(frame);
+        {
+            self.inner.render_frame(frame)
+        }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let _ = frame;
+        {
+            let _ = frame;
+            Ok(())
+        }
     }
 
     pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
@@ -1797,5 +2102,20 @@ mod tests {
     fn metal_nv12_and_p010_shaders_compile() {
         let dev = metal_impl::create_system_metal_device().expect("Metal device");
         let (_nv12, _p010) = metal_impl::compile_metal_pipelines(&dev).expect("compile MSL");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_cpu_nv12_texture_upload_with_padded_stride_succeeds() {
+        let dev = metal_impl::create_system_metal_device().expect("Metal device");
+        let (y_tex, uv_tex) =
+            metal_impl::create_metal_cpu_nv12_textures(&dev, 64, 48).expect("create nv12 textures");
+        let y_stride = 96usize;
+        let uv_stride = 96usize;
+        let y_plane = vec![128u8; y_stride * 48];
+        let uv_plane = vec![128u8; uv_stride * 24];
+        metal_impl::upload_metal_nv12_planes(
+            &y_tex, &uv_tex, 64, 48, &y_plane, y_stride, &uv_plane, uv_stride,
+        );
     }
 }

@@ -167,6 +167,22 @@ impl HostSessionCoordinator {
         }
     }
 
+    /// Transition to `Reconnecting` only if the currently tracked session matches `expected_session_id`.
+    /// Prevents a superseded pipeline's delayed teardown from clobbering a newly admitted session.
+    pub fn enter_reconnecting_for(
+        &mut self,
+        expected_session_id: u64,
+        last_frame_id: u32,
+        now: Instant,
+    ) -> bool {
+        match self.state {
+            SessionState::Streaming { session_id, .. } if session_id == expected_session_id => {
+                self.enter_reconnecting(last_frame_id, now)
+            }
+            _ => false,
+        }
+    }
+
     pub fn resume_if_within_grace(
         &mut self,
         session_id: u64,
@@ -242,6 +258,20 @@ impl HostSessionCoordinator {
         self.state = SessionState::Closed { reason };
         self.active_controller_id = None;
     }
+
+    /// Close only if the currently active session matches `expected_session_id`.
+    pub fn close_for(&mut self, expected_session_id: u64, reason: CloseReason) -> bool {
+        match self.state {
+            SessionState::Streaming { session_id, .. }
+            | SessionState::Reconnecting { session_id, .. }
+                if session_id == expected_session_id =>
+            {
+                self.close(reason);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -287,6 +317,36 @@ mod tests {
             sm.state(),
             SessionState::Closed {
                 reason: CloseReason::ReconnectGraceExpired
+            }
+        ));
+    }
+
+    #[test]
+    fn superseded_pipeline_exit_cannot_clobber_reconnected_session() {
+        let t0 = Instant::now();
+        let mut sm = HostSessionCoordinator::new();
+        let (sid1, _) = sm
+            .admit_controller("ctrl-a", "A", RouteKind::LanDirect, true, t0)
+            .unwrap();
+        let (sid2, _) = sm
+            .admit_controller("ctrl-a", "A", RouteKind::LanDirect, true, t0 + Duration::from_millis(50))
+            .unwrap();
+        assert_ne!(sid1, sid2);
+
+        // Old pipeline sid1 exits late (either unclean or clean): must not touch sid2.
+        assert!(!sm.enter_reconnecting_for(sid1, 0, t0 + Duration::from_millis(100)));
+        assert!(!sm.close_for(sid1, CloseReason::UserRequested));
+        assert!(matches!(
+            sm.state(),
+            SessionState::Streaming { session_id, .. } if *session_id == sid2
+        ));
+
+        // Current sid2 exit transitions cleanly.
+        assert!(sm.close_for(sid2, CloseReason::UserRequested));
+        assert!(matches!(
+            sm.state(),
+            SessionState::Closed {
+                reason: CloseReason::UserRequested
             }
         ));
     }

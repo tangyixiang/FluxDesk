@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fluxdesk_core::{
-    DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, VideoScaleMode,
+    DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, StreamUiState,
+    VideoScaleMode,
 };
 use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, InputEvent, StreamProfile};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::video_renderer::NativeVideoRenderer;
 
@@ -22,12 +23,14 @@ pub struct ActiveStreamMeta {
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
+    pub ui_state: watch::Receiver<StreamUiState>,
     pub audio_muted: Arc<AtomicBool>,
 }
 
 /// Shared lock-free / low-contention bridge connecting the media decode thread and the GPUI stream viewport.
 pub struct StreamBridge {
     video_renderer: Mutex<Option<NativeVideoRenderer>>,
+    renderer_init_error: Mutex<Option<String>>,
     cursor_shape: Mutex<Option<CursorShapeUpdate>>,
     coalescer: Mutex<MouseCoalescer>,
     meta: Mutex<Option<ActiveStreamMeta>>,
@@ -58,6 +61,7 @@ impl StreamBridge {
     pub fn new() -> Self {
         Self {
             video_renderer: Mutex::new(None),
+            renderer_init_error: Mutex::new(None),
             cursor_shape: Mutex::new(None),
             coalescer: Mutex::new(MouseCoalescer::new(std::time::Duration::from_millis(3))),
             meta: Mutex::new(None),
@@ -98,6 +102,9 @@ impl StreamBridge {
                 *g = None;
             }
         }
+        if let Ok(mut g) = self.renderer_init_error.lock() {
+            *g = None;
+        }
         if let Ok(mut g) = self.meta.lock() {
             *g = meta;
         }
@@ -107,8 +114,24 @@ impl StreamBridge {
         self.meta.lock().ok().and_then(|g| g.clone())
     }
 
+    pub fn snapshot_ui_state(&self) -> Option<StreamUiState> {
+        self.meta
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m| m.ui_state.borrow().clone()))
+    }
+
+    pub fn set_renderer_error(&self, err: String) {
+        if let Ok(mut g) = self.renderer_init_error.lock() {
+            *g = Some(err);
+        }
+    }
+
     pub fn attach_renderer(&self, mut renderer: NativeVideoRenderer) {
         renderer.set_scale_mode(self.scale_mode());
+        if let Ok(mut g) = self.renderer_init_error.lock() {
+            *g = None;
+        }
         if let Ok(mut g) = self.video_renderer.lock() {
             *g = Some(renderer);
         }
@@ -157,6 +180,7 @@ impl StreamBridge {
     /// Cursor bitmap scale factor matching the remote desktop's rendered size inside this window.
     /// DXGI always captures cursor bitmaps at the host's native display DPI/resolution, not the
     /// downscaled video encode resolution, so scale against native_host dimensions.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn cursor_scale(&self, client_w: u32, client_h: u32) -> f32 {
         let nw = self.native_host_w.load(Ordering::Relaxed);
         let nh = self.native_host_h.load(Ordering::Relaxed);
@@ -181,7 +205,7 @@ impl StreamBridge {
     pub fn emit_frame(&self, frame: &DecodedVideoFrame) -> anyhow::Result<()> {
         if let Ok(mut g) = self.video_renderer.lock() {
             if let Some(renderer) = g.as_mut() {
-                renderer.render_frame(frame);
+                renderer.render_frame(frame)?;
                 let (vw, vh) = renderer.video_size();
                 if vw > 0 && vh > 0 {
                     self.cached_video_w.store(vw, Ordering::Relaxed);
@@ -189,6 +213,12 @@ impl StreamBridge {
                 }
                 self.render_us_ema
                     .store(renderer.render_p50_us(), Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        if let Ok(g) = self.renderer_init_error.lock() {
+            if let Some(err) = g.as_ref() {
+                anyhow::bail!("native video renderer failed: {err}");
             }
         }
         Ok(())
@@ -211,6 +241,7 @@ impl StreamBridge {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn latest_cursor(&self) -> Option<CursorShapeUpdate> {
         self.cursor_shape.lock().ok().and_then(|g| g.clone())
     }
@@ -291,5 +322,28 @@ impl StreamBridge {
             hud.stats.render_p50_us = measured_render;
         }
         Some(hud)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_frame_propagates_renderer_init_error() {
+        let bridge = StreamBridge::new();
+        bridge.set_renderer_error("simulated swapchain init failure".to_string());
+        let frame = DecodedVideoFrame::CpuNv12 {
+            y_plane: vec![128; 16],
+            uv_plane: vec![128; 8],
+            y_stride: 4,
+            uv_stride: 4,
+            width: 4,
+            height: 4,
+            pts_us: 1,
+            is_full_range: true,
+        };
+        let err = bridge.emit_frame(&frame).expect_err("expected render error");
+        assert!(err.to_string().contains("simulated swapchain init failure"));
     }
 }

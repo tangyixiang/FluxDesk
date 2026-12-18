@@ -232,6 +232,17 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     ctx->keyint_min = 0;
     ctx->max_b_frames = 0;
     ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (cfg->is_p010) {
+        ctx->color_range = AVCOL_RANGE_MPEG;
+        ctx->colorspace = AVCOL_SPC_BT2020_NCL;
+        ctx->color_primaries = AVCOL_PRI_BT2020;
+        ctx->color_trc = AVCOL_TRC_SMPTE2084;
+    } else {
+        ctx->color_range = AVCOL_RANGE_JPEG;
+        ctx->colorspace = AVCOL_SPC_BT709;
+        ctx->color_primaries = AVCOL_PRI_BT709;
+        ctx->color_trc = AVCOL_TRC_BT709;
+    }
 
     switch (cfg->backend) {
     case FF_BACKEND_NVENC:
@@ -507,6 +518,8 @@ int ff_enc_encode_d3d11(
 
     enc->frame->pts = pts_us;
     enc->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    enc->frame->color_range = enc->is_p010 ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
+    enc->frame->colorspace = enc->is_p010 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
 
     rc = avcodec_send_frame(enc->ctx, enc->frame);
     av_frame_unref(enc->frame);
@@ -578,6 +591,8 @@ int ff_enc_encode_nv12(
 
     enc->frame->pts = pts_us;
     enc->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    enc->frame->color_range = AVCOL_RANGE_JPEG;
+    enc->frame->colorspace = AVCOL_SPC_BT709;
 
     rc = avcodec_send_frame(enc->ctx, enc->frame);
     if (rc < 0) {
@@ -834,6 +849,10 @@ int ff_dec_decode(
     out_frame->width = (uint32_t)dec->frame->width;
     out_frame->height = (uint32_t)dec->frame->height;
     out_frame->pts_us = (dec->frame->pts != AV_NOPTS_VALUE) ? dec->frame->pts : pts_us;
+    out_frame->is_full_range =
+        (dec->frame->color_range == AVCOL_RANGE_JPEG || dec->frame->format == AV_PIX_FMT_YUVJ420P)
+            ? 1
+            : 0;
 
 #ifdef _WIN32
     if (dec->frame->format == AV_PIX_FMT_D3D11) {

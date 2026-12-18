@@ -205,9 +205,7 @@ impl FluxDeskEngine {
             let events_for_quic = self.events_tx.clone();
             let state_dir_for_quic = self.paths.config_dir.clone();
             let transfers_dir_for_quic = self.paths.transfers_dir.clone();
-            let take_over = cfg.host.take_over_if_busy;
-            let initial_privacy = cfg.host.enable_privacy_screen;
-            let host_compat_mode = cfg.host.compat_mode;
+            let take_over_cfg = Arc::clone(&self.config);
             let quic_port_cfg = cfg.host.quic_port;
             let caps_builder = Arc::new({
                 let dev_id = device_id_for_quic.clone();
@@ -234,6 +232,16 @@ impl FluxDeskEngine {
                     let state_dir = state_dir_for_quic.clone();
                     let transfers_dir = transfers_dir_for_quic.clone();
                     let local_caps = caps_for_handler();
+                    let (take_over, initial_privacy, host_compat_mode) = take_over_cfg
+                        .read()
+                        .map(|c| {
+                            (
+                                c.host.take_over_if_busy,
+                                c.host.enable_privacy_screen,
+                                c.host.compat_mode,
+                            )
+                        })
+                        .unwrap_or((true, false, false));
                     tokio::spawn(async move {
                         handle_incoming_quic_session(
                             sess,
@@ -627,7 +635,7 @@ async fn handle_incoming_quic_session(
                         let _ = c.tick_grace_expiry(Instant::now());
                         c.admit_controller(&peer_id, &peer_name, route, take_over, Instant::now())
                     });
-                    let Some(Ok((_sid, preempted_by))) = admit_res else {
+                    let Some(Ok((coord_sid, preempted_by))) = admit_res else {
                         warn!("rejecting PrepareStream from {peer_name} ({peer_id}): active session refuses preemption");
                         let _ = sess.send_control(&ControlMessage::StreamFailed {
                             session_id,
@@ -669,7 +677,7 @@ async fn handle_incoming_quic_session(
                     }).await {
                         warn!("failed to send StreamReady to {peer_name} ({peer_id}): {err:#}");
                         if let Ok(mut c) = coord.lock() {
-                            c.close(CloseReason::PeerClosed);
+                            c.close_for(coord_sid, CloseReason::PeerClosed);
                         }
                         return;
                     }
@@ -686,6 +694,7 @@ async fn handle_incoming_quic_session(
                     launch_host_pipeline(
                         sess,
                         session_id,
+                        coord_sid,
                         tiers,
                         local_caps,
                         client_caps_snapshot,
@@ -708,7 +717,7 @@ async fn handle_incoming_quic_session(
                     let resumed = coord.lock().ok().and_then(|mut c| {
                         c.resume_controller_if_within_grace(&peer_id, route, Instant::now())
                     });
-                    let Some((_sid, next_epoch)) = resumed else {
+                    let Some((coord_sid, next_epoch)) = resumed else {
                         let _ = sess.send_control(&ControlMessage::StreamFailed {
                             session_id,
                             reason: "8s reconnect grace window expired".to_string(),
@@ -722,6 +731,11 @@ async fn handle_incoming_quic_session(
                         }).await;
                         return;
                     };
+                    if let Ok(mut prev) = shutdown_slot.lock() {
+                        if let Some(old_flag) = prev.take() {
+                            old_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
                     let active_profile = prev_neg.tiers[0].clone();
                     let available_tiers = prev_neg.tiers.len();
                     if sess.send_control(&ControlMessage::StreamReady {
@@ -731,11 +745,15 @@ async fn handle_incoming_quic_session(
                         available_tiers,
                         virtual_display_id: None,
                     }).await.is_err() {
+                        if let Ok(mut c) = coord.lock() {
+                            c.close_for(coord_sid, CloseReason::PeerClosed);
+                        }
                         return;
                     }
                     launch_host_pipeline(
                         sess,
                         session_id,
+                        coord_sid,
                         prev_neg.tiers,
                         local_caps,
                         prev_neg.client_caps,
@@ -764,6 +782,7 @@ async fn handle_incoming_quic_session(
 fn launch_host_pipeline(
     sess: UnifiedQuicSession,
     session_id: String,
+    coord_sid: u64,
     tiers: Vec<StreamProfile>,
     host_caps: NodeCapabilities,
     client_caps: NodeCapabilities,
@@ -819,13 +838,13 @@ fn launch_host_pipeline(
             on_exit: Box::new(move |clean_end| {
                 if clean_end {
                     if let Ok(mut c) = coord_exit.lock() {
-                        c.close(CloseReason::UserRequested);
+                        c.close_for(coord_sid, CloseReason::UserRequested);
                     }
                 } else {
                     let entered = coord_exit
                         .lock()
                         .ok()
-                        .map(|mut c| c.enter_reconnecting(0, Instant::now()))
+                        .map(|mut c| c.enter_reconnecting_for(coord_sid, 0, Instant::now()))
                         .unwrap_or(false);
                     if entered {
                         let coord_timer = Arc::clone(&coord_exit);
@@ -1012,7 +1031,7 @@ mod tests {
 
         let (events_tx, _) = broadcast::channel(8);
         let coord = Arc::new(Mutex::new(HostSessionCoordinator::new()));
-        coord
+        let (coord_sid, _) = coord
             .lock()
             .unwrap()
             .admit_controller(
@@ -1064,6 +1083,7 @@ mod tests {
         launch_host_pipeline(
             host_sess,
             session_id.clone(),
+            coord_sid,
             tiers,
             host_caps,
             host_client_caps,
