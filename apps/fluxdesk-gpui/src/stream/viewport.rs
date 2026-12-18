@@ -6,12 +6,13 @@ use fluxdesk_core::{
     LiveStreamHudStats, RouteKind, StreamPhase, StreamUiState, VideoScaleMode, backend_cli_name,
     gpui_key_to_hid_usage,
 };
-use fluxdesk_proto::{ControlMessage, InputEvent, MediaBackend, VideoCodec};
+use fluxdesk_proto::{ControlMessage, DisplayInfo, InputEvent, MediaBackend, VideoCodec};
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{info, warn};
 
 use crate::backend::{BackendCommand, BackendHandle};
+use crate::components::icon;
 use crate::theme;
 
 use super::bridge::{ActiveStreamMeta, StreamBridge};
@@ -19,6 +20,13 @@ use super::bridge::{ActiveStreamMeta, StreamBridge};
 use super::input_macos::MacOsInputAttachment;
 use super::input_win32::StreamInputAttachment;
 use super::video_renderer::NativeVideoRenderer;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePopover {
+    Display,
+    Input,
+    More,
+}
 
 /// Transparent GPUI interactive overlay composited above the native video layer.
 pub struct StreamViewport {
@@ -31,11 +39,18 @@ pub struct StreamViewport {
     #[cfg(target_os = "macos")]
     macos_attachment: Option<MacOsInputAttachment>,
     pill_expanded: bool,
-    show_display_menu: bool,
+    active_popover: Option<ActivePopover>,
     show_hud: bool,
+    is_fullscreen: bool,
+    fullscreen_bar_revealed: bool,
+    bar_offset_x: f32,
+    dragging_bar: Option<f32>,
     game_mode: bool,
     scale_mode: VideoScaleMode,
+    sharpen: bool,
     selected_native_res: bool,
+    active_display_id: Option<String>,
+    active_display_index: u32,
     audio_muted: bool,
     privacy_screen: bool,
     manual_pointer_lock: bool,
@@ -69,19 +84,24 @@ struct UiFingerprint {
     render_fps: u16,
 }
 
-const RES_OPTIONS: &[(&str, Option<(u32, u32)>)] = &[
-    ("原生", None),
-    ("2560x1440", Some((2560, 1440))),
-    ("1920x1080", Some((1920, 1080))),
-    ("1280x720", Some((1280, 720))),
-];
-
 const FPS_OPTIONS: &[u16] = &[30, 60, 120];
-
+const BITRATE_OPTIONS_KBPS: &[(u32, &str)] = &[
+    (15_000, "15 Mbps"),
+    (25_000, "25 Mbps"),
+    (45_000, "45 Mbps"),
+    (60_000, "60 Mbps"),
+];
+const STANDARD_RES_PRESETS: &[(u32, u32, &str)] = &[
+    (3840, 2160, "4K"),
+    (2560, 1440, "2K"),
+    (1920, 1080, "1080p"),
+    (1280, 720, "720p"),
+];
 const SCALE_OPTIONS: &[(&str, VideoScaleMode)] = &[
     ("适应窗口", VideoScaleMode::Contain),
+    ("1:1 原始像素", VideoScaleMode::Original),
     ("铺满画面", VideoScaleMode::Cover),
-    ("拉伸填充", VideoScaleMode::Stretch),
+    ("拉伸", VideoScaleMode::Stretch),
 ];
 
 fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
@@ -226,8 +246,23 @@ impl StreamViewport {
             None
         };
 
-        cx.observe_window_bounds(window, |this, window, _cx| {
+        cx.observe_window_bounds(window, |this, window, cx| {
+            let now_fs = window.is_fullscreen();
+            if now_fs != this.is_fullscreen {
+                this.is_fullscreen = now_fs;
+                if !now_fs {
+                    this.fullscreen_bar_revealed = false;
+                }
+                cx.notify();
+            }
             this.sync_renderer_bounds(window);
+        })
+        .detach();
+
+        cx.observe_window_activation(window, |this, window, _cx| {
+            if !window.is_window_active() {
+                this.bridge.send_input(InputEvent::ReleaseAllKeys);
+            }
         })
         .detach();
 
@@ -290,16 +325,12 @@ impl StreamViewport {
                             should_notify = true;
                         }
                     }
-                    // Redraw GPUI overlay ONLY when live telemetry UI is visible AND values changed.
-                    let telemetry_visible = view.show_hud || !view.pill_expanded;
-                    if telemetry_visible {
-                        if let Some(hud) = view.bridge.snapshot_hud() {
-                            let fp = hud_fingerprint(&hud);
-                            if fp != view.last_hud_fingerprint {
-                                view.last_hud_fingerprint = fp;
-                                view.hud = hud;
-                                should_notify = true;
-                            }
+                    if let Some(hud) = view.bridge.snapshot_hud() {
+                        let fp = hud_fingerprint(&hud);
+                        if fp != view.last_hud_fingerprint {
+                            view.last_hud_fingerprint = fp;
+                            view.hud = hud;
+                            should_notify = true;
                         }
                     }
                     if should_notify {
@@ -315,10 +346,11 @@ impl StreamViewport {
 
         let game_mode = meta.game_mode;
         let scale_mode = meta.scale_mode;
+        let sharpen = meta.sharpen;
         let audio_muted = meta.audio_muted.load(Ordering::Relaxed);
         let manual_pointer_lock = bridge.pointer_lock_manual.load(Ordering::Relaxed);
         let intercept_shortcuts = bridge.intercept_shortcuts.load(Ordering::Relaxed);
-        let selected_native_res = backend
+        let (selected_native_res, preset_display_id) = backend
             .snapshot
             .lock()
             .ok()
@@ -326,9 +358,22 @@ impl StreamViewport {
                 s.config
                     .device_presets
                     .get(&meta.device.device_id)
-                    .map(|p| p.width.is_none() || p.height.is_none())
+                    .map(|p| (p.width.is_none() || p.height.is_none(), p.display_id.clone()))
             })
-            .unwrap_or(true);
+            .unwrap_or((true, None));
+
+        let displays = meta.remote_displays.clone();
+        let active_display_id = preset_display_id.or_else(|| {
+            displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+                .map(|d| d.id.clone())
+        });
+        let active_display_index = active_display_id
+            .as_deref()
+            .and_then(|id| displays.iter().position(|d| d.id.eq_ignore_ascii_case(id)))
+            .unwrap_or(0) as u32;
 
         Self {
             backend,
@@ -339,12 +384,19 @@ impl StreamViewport {
             attachment,
             #[cfg(target_os = "macos")]
             macos_attachment,
-            pill_expanded: false,
-            show_display_menu: false,
+            pill_expanded: true,
+            active_popover: None,
             show_hud: false,
+            is_fullscreen: window.is_fullscreen(),
+            fullscreen_bar_revealed: false,
+            bar_offset_x: 0.0,
+            dragging_bar: None,
             game_mode,
             scale_mode,
+            sharpen,
             selected_native_res,
+            active_display_id,
+            active_display_index,
             audio_muted,
             privacy_screen: false,
             manual_pointer_lock,
@@ -363,6 +415,14 @@ impl StreamViewport {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    fn remote_displays(&self) -> Vec<DisplayInfo> {
+        self.meta.remote_displays.clone()
+    }
+
+    fn supports_remote_virtual_display(&self) -> bool {
+        self.meta.remote_virtual_display_supported
     }
 
     fn sync_renderer_bounds(&mut self, window: &Window) {
@@ -406,10 +466,9 @@ impl StreamViewport {
         self.bridge
             .pointer_lock_manual
             .store(self.manual_pointer_lock, Ordering::Relaxed);
-        self.bridge
-            .send_input(InputEvent::PointerModeChanged {
-                relative: self.bridge.is_pointer_locked(),
-            });
+        self.bridge.send_input(InputEvent::PointerModeChanged {
+            relative: self.bridge.is_pointer_locked(),
+        });
         if let Some(att) = &self.attachment {
             att.refresh_pointer_lock();
         }
@@ -417,6 +476,16 @@ impl StreamViewport {
         if let Some(att) = &mut self.macos_attachment {
             att.refresh_pointer_lock();
         }
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window) {
+        window.toggle_fullscreen();
+        self.is_fullscreen = window.is_fullscreen();
+        if self.is_fullscreen {
+            self.active_popover = None;
+            self.fullscreen_bar_revealed = false;
+        }
+        self.persist_device_preset();
     }
 
     fn toggle_audio_muted(&mut self) {
@@ -438,49 +507,40 @@ impl StreamViewport {
             .store(self.intercept_shortcuts, Ordering::Relaxed);
     }
 
-    fn send_ctrl_alt_del(&self) {
-        self.bridge.flush_mouse_before_action();
-        self.bridge.send_control_cmd(ControlMessage::SendSas);
-    }
-
-    fn toggle_game_mode(&mut self) {
+    fn toggle_cmd_ctrl_map(&mut self) {
+        // `game_mode == true` preserves 1:1 physical HID pass-through; `false` enables Mac Cmd <-> Win Ctrl swap.
         self.game_mode = !self.game_mode;
-        self.bridge
-            .game_mode
-            .store(self.game_mode, Ordering::Relaxed);
-        if !self.game_mode {
-            self.bridge
-                .pointer_lock_manual
-                .store(false, Ordering::Relaxed);
-            self.bridge
-                .remote_cursor_hidden
-                .store(false, Ordering::Relaxed);
-        }
+        self.bridge.game_mode.store(self.game_mode, Ordering::Relaxed);
         self.bridge.send_input(InputEvent::KeyMappingModeChanged {
             game_mode: self.game_mode,
         });
         if let Some(att) = &self.attachment {
             att.refresh_pointer_lock();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(att) = &mut self.macos_attachment {
+            att.refresh_pointer_lock();
+        }
         self.persist_device_preset();
     }
 
-    fn recommend_bitrate_kbps(width: u32, height: u32, fps: u16) -> u32 {
-        let pixels = u64::from(width) * u64::from(height);
-        let base_60 = if pixels <= 1280 * 720 {
-            10_000
-        } else if pixels <= 1920 * 1200 {
-            22_000
-        } else if pixels <= 2560 * 1600 {
-            28_000
-        } else {
-            32_000
-        };
-        match fps {
-            0..=35 => (base_60 * 6) / 10,
-            36..=75 => base_60,
-            _ => (base_60 * 14) / 10,
-        }
+    fn toggle_sharpen(&mut self) {
+        self.sharpen = !self.sharpen;
+        self.bridge.set_sharpen(self.sharpen);
+        self.persist_device_preset();
+    }
+
+    fn send_ctrl_alt_del(&self) {
+        self.bridge.flush_mouse_before_action();
+        self.bridge.send_control_cmd(ControlMessage::SendSas);
+    }
+
+    fn switch_display(&mut self, idx: usize, display_id: String) {
+        self.active_display_index = idx as u32;
+        self.active_display_id = Some(display_id.clone());
+        self.bridge
+            .send_control_cmd(ControlMessage::SwitchDisplay { display_id });
+        self.persist_device_preset();
     }
 
     fn persist_device_preset(&self) {
@@ -500,10 +560,13 @@ impl StreamViewport {
             preset.width = Some(self.meta.negotiated.encode_width);
             preset.height = Some(self.meta.negotiated.encode_height);
         }
+        preset.display_id = self.active_display_id.clone();
         preset.fps = u32::from(self.meta.negotiated.fps);
         preset.bitrate_kbps = self.meta.negotiated.bitrate_kbps;
         preset.game_mode = self.game_mode;
         preset.scale_mode = self.scale_mode;
+        preset.sharpen = self.sharpen;
+        preset.fullscreen = self.is_fullscreen;
         cfg.device_presets.insert(device_id, preset);
         self.backend.send(BackendCommand::SaveConfig(cfg));
     }
@@ -512,16 +575,11 @@ impl StreamViewport {
         self.selected_native_res = dims.is_none();
         let (width, height) = dims.unwrap_or((0, 0));
         let fps = self.meta.negotiated.fps.max(30);
-        let bitrate_kbps = if width == 0 || height == 0 {
-            Self::recommend_bitrate_kbps(2560, 1440, fps)
-        } else {
-            Self::recommend_bitrate_kbps(width, height, fps)
-        };
+        let bitrate_kbps = self.meta.negotiated.bitrate_kbps.max(3000);
         if width > 0 && height > 0 {
             self.meta.negotiated.encode_width = width;
             self.meta.negotiated.encode_height = height;
         }
-        self.meta.negotiated.bitrate_kbps = bitrate_kbps;
         self.bridge
             .send_control_cmd(ControlMessage::RequestStreamReconfig {
                 width,
@@ -533,10 +591,40 @@ impl StreamViewport {
     }
 
     fn apply_fps(&mut self, fps: u16) {
-        let width = self.meta.negotiated.encode_width;
-        let height = self.meta.negotiated.encode_height;
-        let bitrate_kbps = Self::recommend_bitrate_kbps(width, height, fps);
+        let width = if self.selected_native_res {
+            0
+        } else {
+            self.meta.negotiated.encode_width
+        };
+        let height = if self.selected_native_res {
+            0
+        } else {
+            self.meta.negotiated.encode_height
+        };
+        let bitrate_kbps = self.meta.negotiated.bitrate_kbps.max(3000);
         self.meta.negotiated.fps = fps;
+        self.bridge
+            .send_control_cmd(ControlMessage::RequestStreamReconfig {
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+            });
+        self.persist_device_preset();
+    }
+
+    fn apply_bitrate(&mut self, bitrate_kbps: u32) {
+        let width = if self.selected_native_res {
+            0
+        } else {
+            self.meta.negotiated.encode_width
+        };
+        let height = if self.selected_native_res {
+            0
+        } else {
+            self.meta.negotiated.encode_height
+        };
+        let fps = self.meta.negotiated.fps.max(30);
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
         self.bridge
             .send_control_cmd(ControlMessage::RequestStreamReconfig {
@@ -586,13 +674,19 @@ impl StreamViewport {
         }
         let (x, y) = self.map_abs_coords(event.position, window);
         self.bridge.send_input(InputEvent::MouseMoveAbs {
-            display_id: 0,
+            display_id: self.active_display_index,
             x,
             y,
         });
     }
 
-    fn handle_mouse_button(&self, button: MouseButton, pressed: bool, pos: Point<Pixels>, window: &Window) {
+    fn handle_mouse_button(
+        &self,
+        button: MouseButton,
+        pressed: bool,
+        pos: Point<Pixels>,
+        window: &Window,
+    ) {
         if self.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
             return;
         }
@@ -600,7 +694,7 @@ impl StreamViewport {
         if !self.bridge.is_pointer_locked() {
             let (x, y) = self.map_abs_coords(pos, window);
             self.bridge.send_input(InputEvent::MouseMoveAbs {
-                display_id: 0,
+                display_id: self.active_display_index,
                 x,
                 y,
             });
@@ -623,8 +717,12 @@ impl StreamViewport {
         self.bridge.flush_mouse_before_action();
         let (dx, dy) = match event.delta {
             ScrollDelta::Lines(pt) => (
-                (pt.x * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                (pt.y * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                (pt.x * 120.0)
+                    .round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+                (pt.y * 120.0)
+                    .round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
             ),
             ScrollDelta::Pixels(pt) => (
                 (f32::from(pt.x) * 4.0)
@@ -640,7 +738,14 @@ impl StreamViewport {
         }
     }
 
-    fn handle_key_event(&mut self, keystroke: &Keystroke, pressed: bool, cx: &mut Context<Self>) {
+    fn handle_key_event(
+        &mut self,
+        keystroke: &Keystroke,
+        pressed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
         let hid_opt = gpui_key_to_hid_usage(keystroke.key.as_str());
         if !pressed && self.suppressed_hotkey_hid.is_some() && hid_opt == self.suppressed_hotkey_hid
         {
@@ -660,6 +765,12 @@ impl StreamViewport {
                 cx.notify();
                 return;
             }
+            if keystroke.key.eq_ignore_ascii_case("f") {
+                self.suppressed_hotkey_hid = hid_opt;
+                self.toggle_fullscreen(window);
+                cx.notify();
+                return;
+            }
         }
 
         if let Some(hid_usage) = hid_opt {
@@ -672,7 +783,12 @@ impl StreamViewport {
         }
     }
 
-    fn handle_modifiers_changed(&mut self, event: &ModifiersChangedEvent) {
+    fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
         let next = event.modifiers;
         let prev = self.last_modifiers;
         self.last_modifiers = next;
@@ -695,6 +811,21 @@ impl StreamViewport {
             }
         }
     }
+
+    fn resolution_options(&self) -> Vec<(String, Option<(u32, u32)>)> {
+        let cap_w = self.meta.negotiated.capture_width.max(640);
+        let cap_h = self.meta.negotiated.capture_height.max(360);
+        let mut opts = vec![(format!("原生 ({cap_w}x{cap_h})"), None)];
+        for &(w, h, label) in STANDARD_RES_PRESETS {
+            // Keep standard 4K/2K/1080p/720p options, skipping presets identical to native
+            // or larger than the host's native display unless virtual display is active.
+            if (w == cap_w && h == cap_h) || (w > cap_w && h > cap_h && cap_w < 3840) {
+                continue;
+            }
+            opts.push((format!("{label} ({w}x{h})"), Some((w, h))));
+        }
+        opts
+    }
 }
 
 impl Drop for StreamViewport {
@@ -707,7 +838,10 @@ impl Drop for StreamViewport {
 }
 
 impl Render for StreamViewport {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Ok(s) = self.backend.snapshot.lock() {
+            theme::sync_theme(s.config.theme_mode, window.appearance());
+        }
         if self.file_drag_over && !cx.has_active_drag() {
             self.file_drag_over = false;
         }
@@ -738,25 +872,18 @@ impl Render for StreamViewport {
             self.meta.negotiated.fps
         };
         let route_label = match self.hud.route {
-            Some(RouteKind::LanDirect) => "LAN".to_string(),
-            Some(RouteKind::EasyTierP2p) => "P2P".to_string(),
-            Some(RouteKind::EasyTierRelay) => "Relay".to_string(),
-            _ => self.meta.route_label.clone(),
+            Some(RouteKind::LanDirect) => "局域网".to_string(),
+            Some(RouteKind::EasyTierP2p) => "直连".to_string(),
+            Some(RouteKind::EasyTierRelay) => "中继".to_string(),
+            _ => "直连".to_string(),
         };
-        let compact_meta = if has_telemetry {
-            format!("{} · {:.0} ms · {} fps", route_label, rtt_ms, fps_display)
+        let bar_meta = if has_telemetry {
+            format!("{:.0} ms · {} fps", rtt_ms, fps_display)
         } else {
-            format!("{} · -- ms · {} fps", route_label, fps_display)
+            format!("-- ms · {} fps", fps_display)
         };
-        let codec_badge = format!(
-            "{}x{} · {}fps ▾",
-            self.meta.negotiated.encode_width,
-            self.meta.negotiated.encode_height,
-            self.meta.negotiated.fps
-        );
-
-        let sum_bar = total_ms.max(0.1);
-        let pct = |v: f32| -> f32 { ((v / sum_bar) * 100.0).clamp(4.0, 96.0) };
+        let bar_visible =
+            !self.is_fullscreen || self.fullscreen_bar_revealed || self.active_popover.is_some();
 
         let mut root = div()
             .id("stream-viewport-root")
@@ -764,7 +891,15 @@ impl Render for StreamViewport {
             .size_full()
             .bg(rgba(0x00000000))
             .track_focus(&self.focus_handle)
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if let Some(start_x) = this.dragging_bar {
+                    let cur_x = f32::from(ev.position.x);
+                    let delta = cur_x - start_x;
+                    this.dragging_bar = Some(cur_x);
+                    this.bar_offset_x = (this.bar_offset_x + delta).clamp(-380.0, 380.0);
+                    cx.notify();
+                    return;
+                }
                 this.handle_mouse_move(ev, window);
             }))
             .on_mouse_down(
@@ -772,10 +907,9 @@ impl Render for StreamViewport {
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle);
                     if !this.bridge.cursor_over_overlay.load(Ordering::Relaxed)
-                        && (this.pill_expanded || this.show_display_menu)
+                        && this.active_popover.is_some()
                     {
-                        this.pill_expanded = false;
-                        this.show_display_menu = false;
+                        this.active_popover = None;
                         cx.notify();
                     }
                     this.handle_mouse_button(ev.button, true, ev.position, window);
@@ -783,7 +917,11 @@ impl Render for StreamViewport {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseUpEvent, window, _cx| {
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    if this.dragging_bar.take().is_some() {
+                        cx.notify();
+                        return;
+                    }
                     this.handle_mouse_button(ev.button, false, ev.position, window);
                 }),
             )
@@ -815,14 +953,14 @@ impl Render for StreamViewport {
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _window, _cx| {
                 this.handle_wheel(ev);
             }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                this.handle_key_event(&ev.keystroke, true, cx);
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_event(&ev.keystroke, true, window, cx);
             }))
-            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _window, cx| {
-                this.handle_key_event(&ev.keystroke, false, cx);
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, cx| {
+                this.handle_key_event(&ev.keystroke, false, window, cx);
             }))
-            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _window, _cx| {
-                this.handle_modifiers_changed(ev);
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _window, cx| {
+                this.handle_modifiers_changed(ev, cx);
             }))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _ev, _window, cx| {
                 if !this.file_drag_over {
@@ -845,9 +983,9 @@ impl Render for StreamViewport {
             root = root.child(
                 div()
                     .absolute()
-                    .inset(px(14.0))
-                    .rounded(px(10.0))
-                    .bg(rgba(0x111317b8))
+                    .inset(px(16.0))
+                    .rounded(px(12.0))
+                    .bg(theme::modal_backdrop())
                     .border_2()
                     .border_dashed()
                     .border_color(theme::accent())
@@ -860,476 +998,330 @@ impl Render for StreamViewport {
                         div()
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child(format!("松开即可发送文件至 {}", title)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme::text_secondary())
-                            .child("通过低优先级 QUIC 控制流后台传输并校验 SHA-256"),
+                            .text_color(theme::text_on_accent())
+                            .child(format!("松开立即发送文件至 {}", title)),
                     ),
             );
         }
 
-        // Top centered unobtrusive floating tab / expanded bar.
-        let top_overlay = if !self.pill_expanded {
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("stream-pill-collapsed")
-                        .cursor_pointer()
-                        .h(px(20.0))
-                        .px(px(10.0))
-                        .rounded_b(px(8.0))
-                        .bg(rgba(0x11141bb8))
-                        .border_b_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(rgba(0xffffff1f))
-                        .hover(|s| s.bg(rgba(0x11141be6)))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                            this.set_overlay_hovered(*hovered);
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pill_expanded = true;
+        // Fullscreen top-edge reveal strip
+        if self.is_fullscreen {
+            root = root.child(
+                div()
+                    .id("fullscreen-top-trigger")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(14.0))
+                    .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                        if *hovered && !this.fullscreen_bar_revealed {
+                            this.fullscreen_bar_revealed = true;
+                            this.set_overlay_hovered(true);
                             cx.notify();
-                        }))
-                        .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(theme::green()))
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme::text_secondary())
-                                .child(compact_meta.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(theme::text_muted())
-                                .child("▾"),
-                        ),
-                )
-        } else {
-            let mut container = div()
-                .absolute()
-                .top(px(6.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id("stream-pill-expanded")
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(12.0))
-                        .bg(rgba(0x11141beb))
-                        .border_1()
-                        .border_color(rgba(0xffffff26))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                            this.set_overlay_hovered(*hovered);
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
-                                .child(title.clone()),
-                        )
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(theme::text_secondary())
-                                .child(compact_meta.clone()),
-                        )
-                        .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
-                        .child(pill_ctl_btn(
-                            "btn-scene",
-                            if self.game_mode { "游戏" } else { "办公" },
-                            self.game_mode,
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_game_mode();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-display-menu",
-                            codec_badge,
-                            self.show_display_menu,
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_display_menu = !this.show_display_menu;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-lock",
-                            if self.manual_pointer_lock {
-                                "锁定: 开"
-                            } else {
-                                "锁定: 自动"
-                            },
-                            self.bridge.is_pointer_locked(),
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_pointer_lock();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-shortcuts",
-                            "热键",
-                            self.intercept_shortcuts,
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_shortcuts();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-audio",
-                            if self.audio_muted { "静音" } else { "声音" },
-                            !self.audio_muted && self.meta.negotiated.audio_opus_frame_ms > 0,
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_audio_muted();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-privacy",
-                            "隐私屏",
-                            self.privacy_screen,
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_privacy_screen();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-cad",
-                            "CAD",
-                            false,
-                            false,
-                            cx.listener(|this, _, _, _cx| {
-                                this.send_ctrl_alt_del();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-hud",
-                            "遥测",
-                            self.show_hud,
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_hud = !this.show_hud;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff1f)))
-                        .child(pill_ctl_btn(
-                            "btn-collapse",
-                            "收起",
-                            false,
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.pill_expanded = false;
-                                this.show_display_menu = false;
-                                this.set_overlay_hovered(false);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(pill_ctl_btn(
-                            "btn-disconnect",
-                            "断开",
-                            false,
-                            true,
-                            cx.listener(|this, _, window, _cx| {
-                                this.disconnect_and_close(window);
-                            }),
-                        )),
-                );
-
-            if self.show_display_menu {
-                let mut res_row = div().flex().items_center().gap(px(5.0)).child(
-                    div()
-                        .w(px(54.0))
-                        .text_size(px(11.0))
-                        .text_color(theme::text_muted())
-                        .child("分辨率"),
-                );
-                for (idx, (label, dims)) in RES_OPTIONS.iter().enumerate() {
-                    let active = match dims {
-                        None => self.selected_native_res,
-                        Some((w, h)) => {
-                            !self.selected_native_res
-                                && self.meta.negotiated.encode_width == *w
-                                && self.meta.negotiated.encode_height == *h
                         }
-                    };
-                    let dims_val = *dims;
-                    res_row = res_row.child(pill_ctl_btn(
-                        ("opt-res", idx),
-                        *label,
-                        active,
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            this.apply_resolution(dims_val);
-                            cx.notify();
-                        }),
-                    ));
-                }
+                    })),
+            );
+        }
 
-                let mut fps_row = div().flex().items_center().gap(px(5.0)).child(
-                    div()
-                        .w(px(54.0))
-                        .text_size(px(11.0))
-                        .text_color(theme::text_muted())
-                        .child("帧率"),
-                );
-                for (idx, &fps_val) in FPS_OPTIONS.iter().enumerate() {
-                    let active = self.meta.negotiated.fps == fps_val;
-                    let label = format!("{fps_val} fps");
-                    fps_row = fps_row.child(pill_ctl_btn(
-                        ("opt-fps", idx),
-                        label,
-                        active,
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            this.apply_fps(fps_val);
-                            cx.notify();
-                        }),
-                    ));
-                }
-
-                let mut scale_row = div().flex().items_center().gap(px(5.0)).child(
-                    div()
-                        .w(px(54.0))
-                        .text_size(px(11.0))
-                        .text_color(theme::text_muted())
-                        .child("画面比例"),
-                );
-                for (idx, (label, mode_val)) in SCALE_OPTIONS.iter().enumerate() {
-                    let active = self.scale_mode == *mode_val;
-                    let m = *mode_val;
-                    scale_row = scale_row.child(pill_ctl_btn(
-                        ("opt-scale", idx),
-                        *label,
-                        active,
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            this.apply_scale_mode(m);
-                            cx.notify();
-                        }),
-                    ));
-                }
-
-                let is_compat = self.ui_state.host_backend == MediaBackend::FfmpegOpenH264
-                    || self.ui_state.client_backend == MediaBackend::FfmpegSw;
-                let mode_row = div()
+        if bar_visible {
+            let overlay = if !self.pill_expanded {
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left_0()
+                    .right_0()
                     .flex()
-                    .items_center()
-                    .gap(px(5.0))
+                    .justify_center()
                     .child(
                         div()
-                            .w(px(54.0))
-                            .text_size(px(11.0))
-                            .text_color(theme::text_muted())
-                            .child("传输模式"),
+                            .id("stream-pill-collapsed")
+                            .ml(px(self.bar_offset_x))
+                            .cursor_pointer()
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .rounded(px(99.0))
+                            .bg(theme::bg_overlay_pill())
+                            .border_1()
+                            .border_color(theme::overlay_border())
+                            .hover(|s| s.bg(theme::bg_overlay()))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                                this.set_overlay_hovered(*hovered);
+                                if this.is_fullscreen && !hovered && this.active_popover.is_none()
+                                {
+                                    this.fullscreen_bar_revealed = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pill_expanded = true;
+                                cx.notify();
+                            }))
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(bar_meta.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_muted())
+                                    .child("展开"),
+                            ),
                     )
-                    .child(pill_ctl_btn(
-                        "opt-mode-hw",
-                        "硬件加速",
-                        !is_compat,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.bridge
-                                .send_control_cmd(ControlMessage::SwitchCompatMode { enable: false });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(pill_ctl_btn(
-                        "opt-mode-compat",
-                        "兼容模式",
-                        is_compat,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.bridge
-                                .send_control_cmd(ControlMessage::SwitchCompatMode { enable: true });
-                            cx.notify();
-                        }),
-                    ));
+            } else {
+                let mut container = div()
+                    .absolute()
+                    .top(px(12.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("stream-pill-expanded")
+                            .ml(px(self.bar_offset_x))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(99.0))
+                            .bg(theme::bg_overlay_pill())
+                            .border_1()
+                            .border_color(theme::overlay_border())
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                                this.set_overlay_hovered(*hovered);
+                                if this.is_fullscreen && !hovered && this.active_popover.is_none()
+                                {
+                                    this.fullscreen_bar_revealed = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            // Grip for horizontal dragging
+                            .child(
+                                div()
+                                    .id("bar-drag-grip")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme::text_muted())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.dragging_bar = Some(f32::from(ev.position.x));
+                                        }),
+                                    )
+                                    .child("::"),
+                            )
+                            // Group 1: Device Status
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(theme::green()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child(title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_muted())
+                                            .child(bar_meta.clone()),
+                                    ),
+                            )
+                            .child(bar_divider())
+                            // Group 2: Display & Quality
+                            .child(bar_ctl_btn(
+                                "btn-pop-display",
+                                Some("icons/devices.svg"),
+                                "显示与画质",
+                                self.active_popover == Some(ActivePopover::Display),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_popover =
+                                        if this.active_popover == Some(ActivePopover::Display) {
+                                            None
+                                        } else {
+                                            Some(ActivePopover::Display)
+                                        };
+                                    cx.notify();
+                                }),
+                            ))
+                            // Group 3: Keyboard & Mouse
+                            .child(bar_ctl_btn(
+                                "btn-pop-input",
+                                Some("icons/keyboard.svg"),
+                                "键鼠",
+                                self.active_popover == Some(ActivePopover::Input),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_popover =
+                                        if this.active_popover == Some(ActivePopover::Input) {
+                                            None
+                                        } else {
+                                            Some(ActivePopover::Input)
+                                        };
+                                    cx.notify();
+                                }),
+                            ))
+                            // Group 4: Audio
+                            .child(bar_ctl_btn(
+                                "btn-audio",
+                                Some("icons/volume.svg"),
+                                if self.audio_muted { "已静音" } else { "声音" },
+                                !self.audio_muted && self.meta.negotiated.audio_opus_frame_ms > 0,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_audio_muted();
+                                    cx.notify();
+                                }),
+                            ))
+                            // Group 5: More
+                            .child(bar_ctl_btn(
+                                "btn-pop-more",
+                                None,
+                                "更多",
+                                self.active_popover == Some(ActivePopover::More),
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_popover =
+                                        if this.active_popover == Some(ActivePopover::More) {
+                                            None
+                                        } else {
+                                            Some(ActivePopover::More)
+                                        };
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(bar_divider())
+                            // Group 6: Fullscreen · Collapse · Disconnect
+                            .child(bar_ctl_btn(
+                                "btn-fullscreen",
+                                Some("icons/fullscreen.svg"),
+                                if self.is_fullscreen { "退出全屏" } else { "全屏" },
+                                self.is_fullscreen,
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_fullscreen(window);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(bar_ctl_btn(
+                                "btn-collapse",
+                                None,
+                                "收起",
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pill_expanded = false;
+                                    this.active_popover = None;
+                                    this.set_overlay_hovered(false);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(bar_ctl_btn(
+                                "btn-disconnect",
+                                None,
+                                "断开",
+                                false,
+                                true,
+                                cx.listener(|this, _, window, _cx| {
+                                    this.disconnect_and_close(window);
+                                }),
+                            )),
+                    );
 
-                container = container.child(
-                    div()
-                        .id("stream-display-popover")
-                        .p(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(rgba(0x11141bf2))
-                        .border_1()
-                        .border_color(rgba(0xffffff26))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                            this.set_overlay_hovered(*hovered);
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(res_row)
-                        .child(fps_row)
-                        .child(scale_row)
-                        .child(mode_row),
-                );
-            }
-            container
-        };
+                if let Some(pop) = self.active_popover {
+                    container = container.child(match pop {
+                        ActivePopover::Display => self.render_display_popover(cx).into_any_element(),
+                        ActivePopover::Input => self.render_input_popover(cx).into_any_element(),
+                        ActivePopover::More => self.render_more_popover(cx).into_any_element(),
+                    });
+                }
+                container
+            };
 
-        root = root.child(top_overlay);
+            root = root.child(overlay);
+        }
 
         if should_show_diagnostic_overlay(&self.ui_state) {
             root = root.child(self.render_diagnostic_overlay(cx));
         }
 
         if self.show_hud {
-            let total_str = if has_telemetry {
-                format!("{:.1} ms", total_ms)
-            } else {
-                "-- ms".to_string()
-            };
-            let fmt_ms = |v: f32| {
-                if has_telemetry {
-                    format!("{:.1} ms", v)
-                } else {
-                    "-- ms".to_string()
-                }
-            };
+            let cap_w = self.meta.negotiated.capture_width;
+            let cap_h = self.meta.negotiated.capture_height;
             let bitrate_str = if self.hud.stats.bitrate_kbps > 0 {
                 format!("{:.1} Mbps", self.hud.stats.bitrate_kbps as f32 / 1000.0)
             } else {
-                "-- Mbps".to_string()
+                format!(
+                    "{:.0} Mbps",
+                    self.meta.negotiated.bitrate_kbps as f32 / 1000.0
+                )
             };
-            let loss_str = format!(
-                "{:.1}% / {:.0}%",
-                self.hud.stats.loss_rate_pct, self.hud.stats.fec_recovery_pct
-            );
-
-            let enc_p95_ms = self.hud.stats.encode_p95_us as f32 / 1000.0;
-            let enc_label = if has_telemetry && self.hud.stats.encode_p95_us > 0 {
-                format!("{:.1}/{:.1} ms", enc_ms, enc_p95_ms)
+            let dec_mode = if self.ui_state.client_backend == MediaBackend::FfmpegSw {
+                "软件解码"
             } else {
-                fmt_ms(enc_ms)
+                "硬件加速"
             };
-            let backend_str = if !self.hud.stats.encoder_backend.is_empty() {
-                self.hud.stats.encoder_backend.clone()
+            let rtt_str = if has_telemetry {
+                format!("{:.0} ms", rtt_ms)
             } else {
-                "--".to_string()
+                "-- ms".to_string()
             };
 
             root = root.child(
                 div()
                     .id("stream-hud-card")
                     .absolute()
-                    .top(px(52.0))
-                    .right(px(12.0))
-                    .w(px(254.0))
-                    .p(px(11.0))
-                    .rounded(px(10.0))
-                    .bg(rgba(0x11141be6))
+                    .top(px(58.0))
+                    .right(px(14.0))
+                    .w(px(228.0))
+                    .p(px(12.0))
+                    .rounded(px(11.0))
+                    .bg(theme::bg_overlay())
                     .border_1()
-                    .border_color(rgba(0xffffff24))
+                    .border_color(theme::overlay_border())
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(6.0))
                     .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
                         this.set_overlay_hovered(*hovered);
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_secondary())
-                                    .child("全链路延迟遥测"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(0x22c55e2e))
-                                    .text_size(px(10.5))
-                                    .text_color(theme::green_text())
-                                    .child(route_label.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::text_secondary())
-                                    .child("玻璃到玻璃"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(20.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_primary())
-                                    .child(total_str),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(6.0))
-                            .w_full()
-                            .rounded(px(3.0))
-                            .overflow_hidden()
-                            .bg(rgba(0x232833ff))
-                            .flex()
-                            .gap(px(2.0))
-                            .child(div().h_full().w(relative(pct(cap_ms) / 100.0)).bg(rgb(0x3b82f6)))
-                            .child(div().h_full().w(relative(pct(enc_ms) / 100.0)).bg(rgb(0x8b5cf6)))
-                            .child(div().h_full().w(relative(pct(one_way_ms) / 100.0)).bg(rgb(0x22c55e)))
-                            .child(div().h_full().w(relative(pct(dec_ms) / 100.0)).bg(rgb(0xf59e0b)))
-                            .child(div().h_full().w(relative(pct(ren_ms) / 100.0)).bg(rgb(0xec4899))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(hud_pair_row("采集", fmt_ms(cap_ms), "编码 P50/95", enc_label))
-                            .child(hud_pair_row("RTT", fmt_ms(rtt_ms), "解码", fmt_ms(dec_ms)))
-                            .child(hud_pair_row("码率", bitrate_str, "丢包/FEC", loss_str))
-                            .child(hud_kv("编码器", backend_str)),
-                    ),
+                    .child(hud_kv("链路", route_label))
+                    .child(hud_kv("延迟", rtt_str))
+                    .child(hud_kv(
+                        "画面",
+                        format!("{cap_w}x{cap_h} @ {fps_display}"),
+                    ))
+                    .child(hud_kv("码率", bitrate_str))
+                    .child(hud_kv("解码", dec_mode.to_string())),
             );
         }
 
@@ -1338,44 +1330,351 @@ impl Render for StreamViewport {
 }
 
 impl StreamViewport {
+    fn render_display_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let displays = self.remote_displays();
+        let has_vdisp = self.supports_remote_virtual_display();
+        let res_opts = self.resolution_options();
+        let is_compat = self.ui_state.host_backend == MediaBackend::FfmpegOpenH264
+            || self.ui_state.client_backend == MediaBackend::FfmpegSw;
+
+        let mut disp_chips = div().flex().flex_wrap().gap(px(6.0));
+        if displays.is_empty() {
+            disp_chips = disp_chips.child(chip_btn(
+                ("pop-disp-default", 0usize),
+                format!(
+                    "主屏 ({}x{})",
+                    self.meta.negotiated.capture_width, self.meta.negotiated.capture_height
+                ),
+                true,
+                cx.listener(|_, _, _, _| {}),
+            ));
+        } else {
+            for (idx, d) in displays.iter().enumerate() {
+                let label = if d.is_virtual {
+                    format!("虚拟屏 ({}x{})", d.width, d.height)
+                } else if d.is_primary {
+                    format!("主屏 ({}x{})", d.width, d.height)
+                } else {
+                    format!("屏幕 {} ({}x{})", idx + 1, d.width, d.height)
+                };
+                let active = self
+                    .active_display_id
+                    .as_deref()
+                    .map(|id| id.eq_ignore_ascii_case(&d.id))
+                    .unwrap_or(idx == 0);
+                let did = d.id.clone();
+                disp_chips = disp_chips.child(chip_btn(
+                    ("pop-disp", idx),
+                    label,
+                    active,
+                    cx.listener(move |this, _, _, cx| {
+                        this.switch_display(idx, did.clone());
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        if has_vdisp {
+            let v_active = self.active_display_id.as_deref() == Some("__virtual__");
+            disp_chips = disp_chips.child(chip_btn(
+                "pop-disp-virtual",
+                "虚拟屏",
+                v_active,
+                cx.listener(|this, _, _, cx| {
+                    this.switch_display(0, "__virtual__".to_string());
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut res_chips = div().flex().flex_wrap().gap(px(6.0));
+        for (idx, (label, dims)) in res_opts.into_iter().enumerate() {
+            let active = match dims {
+                None => self.selected_native_res,
+                Some((w, h)) => {
+                    !self.selected_native_res
+                        && self.meta.negotiated.encode_width == w
+                        && self.meta.negotiated.encode_height == h
+                }
+            };
+            res_chips = res_chips.child(chip_btn(
+                ("pop-res", idx),
+                label,
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    this.apply_resolution(dims);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut fps_chips = div().flex().flex_wrap().gap(px(6.0));
+        for (idx, &fps_val) in FPS_OPTIONS.iter().enumerate() {
+            let active = self.meta.negotiated.fps == fps_val;
+            fps_chips = fps_chips.child(chip_btn(
+                ("pop-fps", idx),
+                format!("{fps_val} fps"),
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    this.apply_fps(fps_val);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut bitrate_chips = div().flex().flex_wrap().gap(px(6.0));
+        for (idx, &(kbps, label)) in BITRATE_OPTIONS_KBPS.iter().enumerate() {
+            let active = (i64::from(self.meta.negotiated.bitrate_kbps) - i64::from(kbps)).abs()
+                <= 2500;
+            bitrate_chips = bitrate_chips.child(chip_btn(
+                ("pop-br", idx),
+                label,
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    this.apply_bitrate(kbps);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut scale_chips = div().flex().flex_wrap().gap(px(6.0));
+        for (idx, (label, mode_val)) in SCALE_OPTIONS.iter().enumerate() {
+            let m = *mode_val;
+            scale_chips = scale_chips.child(chip_btn(
+                ("pop-scale", idx),
+                *label,
+                self.scale_mode == m,
+                cx.listener(move |this, _, _, cx| {
+                    this.apply_scale_mode(m);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        div()
+            .id("pop-display-panel")
+            .w(px(336.0))
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(theme::bg_overlay())
+            .border_1()
+            .border_color(theme::overlay_border())
+            .flex()
+            .flex_col()
+            .gap(px(11.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                this.set_overlay_hovered(*hovered);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(pop_section("显示器", disp_chips))
+            .child(pop_section("分辨率", res_chips))
+            .child(pop_section("帧率", fps_chips))
+            .child(pop_section("码率", bitrate_chips))
+            .child(pop_section("缩放比例", scale_chips))
+            .child(pop_toggle_row(
+                "文字锐利增强",
+                "pop-sharpen",
+                self.sharpen,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_sharpen();
+                    cx.notify();
+                }),
+            ))
+            .child(pop_toggle_row(
+                "兼容模式",
+                "pop-compat",
+                is_compat,
+                cx.listener(move |this, _, _, cx| {
+                    this.bridge
+                        .send_control_cmd(ControlMessage::SwitchCompatMode { enable: !is_compat });
+                    cx.notify();
+                }),
+            ))
+    }
+
+    fn render_input_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let clip_sync = self
+            .backend
+            .snapshot
+            .lock()
+            .map(|s| s.config.stream_defaults.clipboard_sync)
+            .unwrap_or(true);
+        let cmd_ctrl_swap = !self.game_mode;
+
+        div()
+            .id("pop-input-panel")
+            .w(px(276.0))
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(theme::bg_overlay())
+            .border_1()
+            .border_color(theme::overlay_border())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                this.set_overlay_hovered(*hovered);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(pop_toggle_row(
+                "拦截本地系统快捷键",
+                "pop-in-shortcuts",
+                self.intercept_shortcuts,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_shortcuts();
+                    cx.notify();
+                }),
+            ))
+            .child(pop_toggle_row(
+                "同步剪切板",
+                "pop-in-clip",
+                clip_sync,
+                cx.listener(move |this, _, _, cx| {
+                    let mut cfg = this.backend.read_snapshot().config;
+                    cfg.stream_defaults.clipboard_sync = !clip_sync;
+                    this.backend.send(BackendCommand::SaveConfig(cfg));
+                    cx.notify();
+                }),
+            ))
+            .child(pop_toggle_row(
+                "指针锁定（相对鼠标）",
+                "pop-in-lock",
+                self.bridge.is_pointer_locked(),
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_pointer_lock();
+                    cx.notify();
+                }),
+            ))
+            .child(pop_toggle_row(
+                "Mac Cmd 映射为 Win Ctrl",
+                "pop-in-cmdctrl",
+                cmd_ctrl_swap,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_cmd_ctrl_map();
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .id("pop-in-cad")
+                    .cursor_pointer()
+                    .h(px(30.0))
+                    .rounded(px(8.0))
+                    .bg(theme::overlay_btn_bg())
+                    .border_1()
+                    .border_color(theme::overlay_border())
+                    .hover(|s| s.bg(theme::overlay_btn_hover()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(theme::text_primary())
+                    .on_click(cx.listener(|this, _, _, _cx| {
+                        this.send_ctrl_alt_del();
+                    }))
+                    .child("发送 Ctrl + Alt + Del"),
+            )
+    }
+
+    fn render_more_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("pop-more-panel")
+            .w(px(244.0))
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(theme::bg_overlay())
+            .border_1()
+            .border_color(theme::overlay_border())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                this.set_overlay_hovered(*hovered);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("pop-more-sendfile")
+                    .cursor_pointer()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::overlay_btn_bg())
+                    .border_1()
+                    .border_color(theme::overlay_border())
+                    .hover(|s| s.bg(theme::overlay_btn_hover()))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .text_size(px(12.0))
+                    .text_color(theme::text_primary())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_popover = None;
+                        let dev = this.meta.device.clone();
+                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: true,
+                            prompt: Some("选择要发送的文件".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await {
+                                let _ = this.update(cx, |view, cx| {
+                                    for path in paths {
+                                        view.backend.send(BackendCommand::SendFile {
+                                            device: dev.clone(),
+                                            path,
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                        cx.notify();
+                    }))
+                    .child(icon("icons/send.svg", 13.0, theme::text_secondary()))
+                    .child("发送文件到远端"),
+            )
+            .child(pop_toggle_row(
+                "被控端隐私屏",
+                "pop-more-privacy",
+                self.privacy_screen,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_privacy_screen();
+                    cx.notify();
+                }),
+            ))
+            .child(pop_toggle_row(
+                "显示连接信息",
+                "pop-more-hud",
+                self.show_hud,
+                cx.listener(|this, _, _, cx| {
+                    this.show_hud = !this.show_hud;
+                    cx.notify();
+                }),
+            ))
+    }
+
     fn render_diagnostic_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let st = &self.ui_state;
         let (phase_label, dot_color) = match st.phase {
-            StreamPhase::Connecting => ("正在建立连接", theme::amber()),
-            StreamPhase::Negotiating => ("协商编解码参数", theme::amber()),
-            StreamPhase::ProbingFirstFrame => ("等待首帧出图", theme::amber()),
-            StreamPhase::Reconfiguring => ("切换编解码档位", theme::amber()),
+            StreamPhase::Connecting => ("正在连接", theme::amber()),
+            StreamPhase::Negotiating => ("正在协商画质", theme::amber()),
+            StreamPhase::ProbingFirstFrame => ("等待首帧画面", theme::amber()),
+            StreamPhase::Reconfiguring => ("正在调整画面", theme::amber()),
             StreamPhase::Streaming => ("画面暂未更新", theme::amber()),
-            StreamPhase::Error => ("串流异常", theme::red_text()),
+            StreamPhase::Error => ("连接异常", theme::red_text()),
         };
-        let tier_str = format!(
-            "Tier {}/{} (epoch {})",
-            st.tier_index + 1,
-            st.total_tiers,
-            st.session_epoch
-        );
-        let codec_str = format!(
-            "{:?} · {}x{} (采集 {}x{})",
-            st.codec, st.encode_size.0, st.encode_size.1, st.capture_size.0, st.capture_size.1
-        );
-        let backend_str = format!(
-            "{} -> {}",
-            backend_cli_name(st.host_backend),
-            backend_cli_name(st.client_backend)
-        );
-        let fps_str = format!(
-            "接收 {} fps · 渲染 {} fps · 间隔 {} ms",
-            st.rx_fps, st.render_fps, st.last_frame_age_ms
-        );
 
         let mut card = div()
             .id("stream-diagnostic-card")
-            .w(px(380.0))
+            .w(px(360.0))
             .p(px(16.0))
             .rounded(px(12.0))
-            .bg(rgba(0x11141be6))
+            .bg(theme::bg_overlay())
             .border_1()
-            .border_color(rgba(0xffffff28))
+            .border_color(theme::overlay_border())
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1396,7 +1695,7 @@ impl StreamViewport {
                             .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text_primary())
                                     .child(phase_label),
@@ -1404,7 +1703,7 @@ impl StreamViewport {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.0))
                             .text_color(theme::text_secondary())
                             .child(self.meta.device.hostname.clone()),
                     ),
@@ -1414,10 +1713,14 @@ impl StreamViewport {
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .child(hud_kv("档位", tier_str))
-                    .child(hud_kv("编码", codec_str))
-                    .child(hud_kv("后端", backend_str))
-                    .child(hud_kv("状态", fps_str)),
+                    .child(hud_kv(
+                        "画面",
+                        format!("{}x{} @ {} fps", st.encode_size.0, st.encode_size.1, st.fps),
+                    ))
+                    .child(hud_kv(
+                        "状态",
+                        format!("接收 {} fps · 渲染 {} fps", st.rx_fps, st.render_fps),
+                    )),
             );
 
         if let Some(err) = &st.last_error {
@@ -1425,9 +1728,9 @@ impl StreamViewport {
                 div()
                     .px(px(9.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(px(7.0))
                     .bg(theme::red_soft())
-                    .text_size(px(11.5))
+                    .text_size(px(12.0))
                     .text_color(theme::red_text())
                     .child(err.clone()),
             );
@@ -1440,14 +1743,13 @@ impl StreamViewport {
                 .justify_end()
                 .gap(px(8.0))
                 .pt(px(4.0))
-                .child(pill_ctl_btn(
+                .child(chip_btn(
                     "btn-diag-copy",
                     if self.diag_copied {
                         "已复制"
                     } else {
-                        "复制诊断信息"
+                        "复制详情"
                     },
-                    false,
                     false,
                     cx.listener(|this, _, _, cx| {
                         let report = format_diagnostic_report(&this.meta, &this.ui_state);
@@ -1456,11 +1758,10 @@ impl StreamViewport {
                         cx.notify();
                     }),
                 ))
-                .child(pill_ctl_btn(
+                .child(chip_btn(
                     "btn-diag-compat",
                     "切换兼容模式",
                     true,
-                    false,
                     cx.listener(|this, _, _, cx| {
                         this.bridge
                             .send_control_cmd(ControlMessage::SwitchCompatMode { enable: true });
@@ -1480,56 +1781,165 @@ impl StreamViewport {
     }
 }
 
-fn pill_ctl_btn(
+fn bar_divider() -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(16.0))
+        .mx(px(2.0))
+        .bg(theme::overlay_border())
+}
+
+fn bar_ctl_btn(
     id: impl Into<ElementId>,
+    svg_path: Option<&'static str>,
     label: impl Into<SharedString>,
     active: bool,
     danger: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let label_str: SharedString = label.into();
-    let (bg, border, text): (Hsla, Hsla, Hsla) = if danger {
-        (rgba(0xef444424).into(), rgba(0xef444455).into(), theme::red_text())
+    let (bg, text): (Hsla, Hsla) = if danger {
+        (gpui::transparent_black(), theme::red_text())
     } else if active {
-        (rgba(0x3b82f636).into(), rgba(0x60a5fa99).into(), theme::text_primary())
+        (theme::accent_soft(), theme::accent())
     } else {
-        (rgba(0xffffff0d).into(), rgba(0xffffff1a).into(), theme::text_secondary())
+        (gpui::transparent_black(), theme::text_primary())
     };
+    let mut btn = div()
+        .id(id.into())
+        .cursor_pointer()
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(99.0))
+        .bg(bg)
+        .hover(move |s| {
+            if danger {
+                s.bg(theme::red_soft())
+            } else {
+                s.bg(theme::overlay_btn_hover())
+            }
+        })
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text)
+        .on_click(on_click);
+    if let Some(p) = svg_path {
+        btn = btn.child(icon(p, 13.0, text));
+    }
+    btn.child(label_str)
+}
+
+fn chip_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let label_str: SharedString = label.into();
     div()
         .id(id.into())
         .cursor_pointer()
-        .h(px(26.0))
         .px(px(9.0))
-        .rounded(px(6.0))
-        .bg(bg)
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(if active {
+            theme::accent_soft()
+        } else {
+            theme::bg_surface()
+        })
         .border_1()
-        .border_color(border)
-        .hover(|s| s.bg(rgba(0xffffff1c)).text_color(theme::text_primary()))
-        .flex()
-        .items_center()
-        .text_size(px(11.5))
-        .text_color(text)
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .hover(|s| s.border_color(theme::border_strong()))
+        .text_size(px(12.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::accent()
+        } else {
+            theme::text_secondary()
+        })
         .on_click(on_click)
         .child(label_str)
 }
 
-fn hud_pair_row(k1: &str, v1: String, k2: &str, v2: String) -> Div {
+fn pop_section(title: &'static str, body: Div) -> Div {
     div()
         .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(title),
+        )
+        .child(body)
+}
+
+fn pop_toggle_row(
+    label: &'static str,
+    id: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
         .gap(px(10.0))
-        .child(hud_kv(k1, v1))
-        .child(hud_kv(k2, v2))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme::text_primary())
+                .child(label),
+        )
+        .child(
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(99.0))
+                .bg(if enabled {
+                    theme::accent()
+                } else {
+                    theme::border_strong()
+                })
+                .text_size(px(11.0))
+                .text_color(if enabled {
+                    theme::text_on_accent()
+                } else {
+                    theme::text_primary()
+                })
+                .on_click(on_click)
+                .child(if enabled { "开启" } else { "关闭" }),
+        )
 }
 
 fn hud_kv(key: &str, val: String) -> Div {
     div()
-        .flex_1()
         .flex()
         .items_center()
         .justify_between()
-        .text_size(px(11.5))
+        .text_size(px(12.0))
         .child(div().text_color(theme::text_secondary()).child(key.to_string()))
-        .child(div().text_color(theme::text_primary()).child(val))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(val),
+        )
 }
 
 fn modifiers_to_mask(mods: Modifiers) -> u8 {

@@ -73,6 +73,7 @@ pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputEvent) -> Result<()>;
     fn release_all(&mut self) -> Result<()>;
     fn set_mode(&mut self, mode: KeyMappingMode);
+    fn set_active_display(&mut self, _display_id: Option<&str>) {}
 }
 
 pub fn create_default_injector(

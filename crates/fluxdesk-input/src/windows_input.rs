@@ -10,7 +10,8 @@ use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, EnumDisplayMonitors, GetDC, HDC, HMONITOR, ReleaseDC,
+    DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, ReleaseDC,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -32,7 +33,8 @@ pub struct WindowsInputInjector {
     source_os: OsKind,
     mode: KeyMappingMode,
     pressed_scancodes: HashSet<(u16, bool)>,
-    cached_monitors: Vec<RECT>,
+    cached_monitors: Vec<(String, RECT)>,
+    active_display_id: Option<String>,
     monitors_refreshed_at: Instant,
 }
 
@@ -43,11 +45,12 @@ impl WindowsInputInjector {
             mode,
             pressed_scancodes: HashSet::new(),
             cached_monitors: enumerate_monitor_rects(),
+            active_display_id: None,
             monitors_refreshed_at: Instant::now(),
         }
     }
 
-    fn monitors(&mut self) -> &[RECT] {
+    fn monitors(&mut self) -> &[(String, RECT)] {
         if self.monitors_refreshed_at.elapsed() >= Duration::from_secs(2)
             || self.cached_monitors.is_empty()
         {
@@ -112,8 +115,15 @@ impl InputInjector for WindowsInputInjector {
                 }
             }
             InputEvent::MouseMoveAbs { display_id, x, y } => {
+                let active_name = self.active_display_id.clone();
                 let monitors = self.monitors().to_vec();
-                let (vx, vy) = map_normalized_to_virtual_desktop(&monitors, display_id, x, y);
+                let (vx, vy) = map_normalized_to_virtual_desktop(
+                    &monitors,
+                    active_name.as_deref(),
+                    display_id,
+                    x,
+                    y,
+                );
                 self.send_mouse(MOUSEINPUT {
                     dx: vx,
                     dy: vy,
@@ -204,6 +214,12 @@ impl InputInjector for WindowsInputInjector {
     fn set_mode(&mut self, mode: KeyMappingMode) {
         self.mode = mode;
     }
+
+    fn set_active_display(&mut self, display_id: Option<&str>) {
+        self.active_display_id = display_id.map(|s| s.to_string());
+        self.cached_monitors = enumerate_monitor_rects();
+        self.monitors_refreshed_at = Instant::now();
+    }
 }
 
 impl Drop for WindowsInputInjector {
@@ -213,15 +229,21 @@ impl Drop for WindowsInputInjector {
 }
 
 fn map_normalized_to_virtual_desktop(
-    monitors: &[RECT],
+    monitors: &[(String, RECT)],
+    active_display_id: Option<&str>,
     display_id: u32,
     norm_x: u16,
     norm_y: u16,
 ) -> (i32, i32) {
-    let target_rect = monitors
-        .get(display_id as usize)
-        .or_else(|| monitors.first())
-        .copied();
+    let target_rect = active_display_id
+        .and_then(|name| {
+            monitors
+                .iter()
+                .find(|(dev, _)| dev.eq_ignore_ascii_case(name))
+                .map(|(_, r)| *r)
+        })
+        .or_else(|| monitors.get(display_id as usize).map(|(_, r)| *r))
+        .or_else(|| monitors.first().map(|(_, r)| *r));
 
     let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
@@ -241,17 +263,33 @@ fn map_normalized_to_virtual_desktop(
     }
 }
 
-fn enumerate_monitor_rects() -> Vec<RECT> {
-    let mut rects: Vec<RECT> = Vec::new();
+fn enumerate_monitor_rects() -> Vec<(String, RECT)> {
+    let mut rects: Vec<(String, RECT)> = Vec::new();
     unsafe extern "system" fn cb(
-        _hmon: HMONITOR,
+        hmon: HMONITOR,
         _hdc: HDC,
         lprect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
         if !lprect.is_null() {
-            let list = unsafe { &mut *(lparam.0 as *mut Vec<RECT>) };
-            list.push(unsafe { *lprect });
+            let list = unsafe { &mut *(lparam.0 as *mut Vec<(String, RECT)>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            let dev_name = if unsafe {
+                GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO)
+            }
+            .as_bool()
+            {
+                let len = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                String::from_utf16_lossy(&info.szDevice[..len])
+            } else {
+                String::new()
+            };
+            list.push((dev_name, unsafe { *lprect }));
         }
         BOOL(1)
     }
@@ -260,12 +298,12 @@ fn enumerate_monitor_rects() -> Vec<RECT> {
             None,
             None,
             Some(cb),
-            LPARAM(&mut rects as *mut Vec<RECT> as isize),
+            LPARAM(&mut rects as *mut Vec<(String, RECT)> as isize),
         );
     }
     // Always place the primary display (origin 0,0) at index 0 to match DXGI target output 0,
     // and order secondary displays deterministically left-to-right, top-to-bottom.
-    rects.sort_by_key(|r| {
+    rects.sort_by_key(|(_, r)| {
         let is_secondary = if r.left == 0 && r.top == 0 { 0u8 } else { 1u8 };
         (is_secondary, r.left, r.top)
     });

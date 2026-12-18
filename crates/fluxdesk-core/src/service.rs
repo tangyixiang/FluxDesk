@@ -8,7 +8,8 @@ use anyhow::Result;
 use fluxdesk_codec::{create_encoder, load_cached_capabilities_only, load_or_probe_capabilities};
 use fluxdesk_platform::{
     DisplayManager, FluxDeskPaths, PermissionCheck, SecretStore, check_permissions,
-    local_ipv4_addresses, machine_hostname, recover_displays_if_sentinel_present,
+    check_permissions_cached, local_ipv4_addresses, machine_hostname,
+    recover_displays_if_sentinel_present,
 };
 use fluxdesk_proto::{
     CodecCapability, ControlMessage, DeviceIdentity, MediaCapabilities, NodeCapabilities, OsKind,
@@ -65,7 +66,9 @@ pub struct FluxDeskEngine {
     pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
     active_sessions: Arc<Mutex<usize>>,
     host_coordinator: Arc<Mutex<HostSessionCoordinator>>,
+    host_pipeline_lock: Arc<tokio::sync::Mutex<()>>,
     active_host_shutdown: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_host_done: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     active_host_preempt: Arc<Mutex<Option<oneshot::Sender<String>>>>,
     last_host_negotiated: Arc<Mutex<Option<LastHostNegotiation>>>,
 }
@@ -89,7 +92,9 @@ impl FluxDeskEngine {
             pending_pairs: Arc::new(Mutex::new(HashMap::new())),
             active_sessions: Arc::new(Mutex::new(0)),
             host_coordinator: Arc::new(Mutex::new(HostSessionCoordinator::new())),
+            host_pipeline_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_host_shutdown: Arc::new(Mutex::new(None)),
+            active_host_done: Arc::new(Mutex::new(None)),
             active_host_preempt: Arc::new(Mutex::new(None)),
             last_host_negotiated: Arc::new(Mutex::new(None)),
         })
@@ -110,6 +115,10 @@ impl FluxDeskEngine {
 
     pub fn permissions(&self) -> PermissionCheck {
         check_permissions()
+    }
+
+    pub fn permissions_cached(&self) -> PermissionCheck {
+        check_permissions_cached()
     }
 
     pub fn has_active_session(&self) -> bool {
@@ -208,7 +217,9 @@ impl FluxDeskEngine {
             let config_for_quic = Arc::clone(&self.config);
             let versions_for_quic = self.runtime_versions();
             let coord_for_quic = Arc::clone(&self.host_coordinator);
+            let pipeline_lock_for_quic = Arc::clone(&self.host_pipeline_lock);
             let shutdown_slot_for_quic = Arc::clone(&self.active_host_shutdown);
+            let done_slot_for_quic = Arc::clone(&self.active_host_done);
             let preempt_slot_for_quic = Arc::clone(&self.active_host_preempt);
             let last_neg_for_quic = Arc::clone(&self.last_host_negotiated);
             let pending_pairs_for_quic = Arc::clone(&self.pending_pairs);
@@ -234,7 +245,9 @@ impl FluxDeskEngine {
                 caps_builder,
                 Arc::new(move |sess| {
                     let coord = Arc::clone(&coord_for_quic);
+                    let pipeline_lock = Arc::clone(&pipeline_lock_for_quic);
                     let shutdown_slot = Arc::clone(&shutdown_slot_for_quic);
+                    let done_slot = Arc::clone(&done_slot_for_quic);
                     let preempt_slot = Arc::clone(&preempt_slot_for_quic);
                     let last_neg = Arc::clone(&last_neg_for_quic);
                     let pending_pairs = Arc::clone(&pending_pairs_for_quic);
@@ -261,7 +274,9 @@ impl FluxDeskEngine {
                             initial_privacy,
                             host_compat_mode,
                             coord,
+                            pipeline_lock,
                             shutdown_slot,
+                            done_slot,
                             preempt_slot,
                             last_neg,
                             pending_pairs,
@@ -329,6 +344,38 @@ impl FluxDeskEngine {
         let et_peers = self.easytier_peers();
         let devices = merge_discovered_devices(lan_peers, et_peers.clone());
         (et_peers, devices)
+    }
+
+    /// Returns a self-contained blocking closure that polls EasyTier peers/status and merges
+    /// them with the current LAN snapshot without holding any lock on `FluxDeskEngine`.
+    pub fn build_discovery_poller(
+        &self,
+    ) -> impl FnOnce() -> (Vec<EasyTierPeer>, bool, Vec<DeviceSnapshot>) + Send + 'static {
+        let lan_peers = self
+            .lan
+            .as_ref()
+            .map(LanDiscovery::snapshot)
+            .unwrap_or_default();
+        let et = self.easytier.as_ref().map(Arc::clone);
+        move || {
+            let (et_peers, et_running) = match et {
+                Some(ref arc) => match arc.lock() {
+                    Ok(mut sup) => {
+                        let running = sup.is_running();
+                        let peers = if running {
+                            sup.query_peers().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        (peers, running)
+                    }
+                    Err(_) => (Vec::new(), false),
+                },
+                None => (Vec::new(), false),
+            };
+            let devices = merge_discovered_devices(lan_peers, et_peers.clone());
+            (et_peers, et_running, devices)
+        }
     }
 
     pub fn discover_devices(&self) -> Vec<DeviceSnapshot> {
@@ -557,7 +604,9 @@ async fn handle_incoming_quic_session(
     initial_privacy_screen: bool,
     host_compat_mode: bool,
     coord: Arc<Mutex<HostSessionCoordinator>>,
+    pipeline_lock: Arc<tokio::sync::Mutex<()>>,
     shutdown_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    done_slot: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     preempt_slot: Arc<Mutex<Option<oneshot::Sender<String>>>>,
     last_neg: Arc<Mutex<Option<LastHostNegotiation>>>,
     pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
@@ -632,16 +681,66 @@ async fn handle_incoming_quic_session(
                     client_decoders,
                     prefer_compat_mode,
                 } => {
+                    // Serialize host pipeline admission, teardown, and DXGI/encoder startup so two
+                    // simultaneous PrepareStream requests can never race on the GPU capture/encode device.
+                    let _pipeline_guard = pipeline_lock.lock().await;
                     let effective_decoders = if client_decoders.is_empty() {
                         sess.peer_capabilities.media.decoders.clone()
                     } else {
                         client_decoders
                     };
+                    let mut effective_spec = spec.clone();
+                    let mut effective_host_caps = local_caps.clone();
+                    let wants_virtual = effective_spec.display_id.as_deref() == Some("__virtual__")
+                        || (effective_spec.use_virtual_display
+                            && effective_host_caps.displays.is_empty());
+                    let display_guard = if wants_virtual
+                        && fluxdesk_platform::DisplayManager::supports_virtual_display()
+                    {
+                        let req_w = effective_spec.width.unwrap_or(1920);
+                        let req_h = effective_spec.height.unwrap_or(1080);
+                        match fluxdesk_platform::DisplaySessionGuard::prepare(
+                            Some(req_w),
+                            Some(req_h),
+                            effective_spec.fps,
+                            true,
+                        ) {
+                            Ok(guard) => {
+                                if let Some(ref vid) = guard.virtual_display_id {
+                                    effective_spec.display_id = Some(vid.clone());
+                                    if let Ok(refreshed) =
+                                        fluxdesk_platform::DisplayManager::list_displays()
+                                    {
+                                        if !refreshed.is_empty() {
+                                            effective_host_caps.displays = refreshed;
+                                        }
+                                    }
+                                }
+                                Some(guard)
+                            }
+                            Err(err) => {
+                                warn!("virtual display setup failed (continuing on physical display): {err:#}");
+                                if effective_spec.display_id.as_deref() == Some("__virtual__") {
+                                    effective_spec.display_id = None;
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        if effective_spec.display_id.as_deref() == Some("__virtual__") {
+                            effective_spec.display_id = None;
+                        }
+                        None
+                    };
+                    let virtual_display_id = display_guard
+                        .as_ref()
+                        .and_then(|g| g.virtual_display_id.clone());
+
                     let tiers = build_profile_ladder(
-                        &local_caps,
+                        &effective_host_caps,
                         &sess.peer_capabilities,
                         &effective_decoders,
-                        &spec,
+                        &effective_spec,
                         route,
                         prefer_compat_mode || host_compat_mode,
                     );
@@ -676,13 +775,9 @@ async fn handle_incoming_quic_session(
                                 let _ = tx.send(by_name);
                             }
                         }
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
                     }
-                    if let Ok(mut prev) = shutdown_slot.lock() {
-                        if let Some(old_flag) = prev.take() {
-                            old_flag.store(true, Ordering::Relaxed);
-                        }
-                    }
+                    stop_and_wait_previous_host_pipeline(&shutdown_slot, &done_slot).await;
 
                     let client_caps_snapshot = sess.peer_capabilities.clone();
                     if let Ok(mut ln) = last_neg.lock() {
@@ -690,7 +785,7 @@ async fn handle_incoming_quic_session(
                             tiers: tiers.clone(),
                             client_caps: client_caps_snapshot.clone(),
                             client_decoders: effective_decoders.clone(),
-                            spec: spec.clone(),
+                            spec: effective_spec.clone(),
                         });
                     }
 
@@ -699,7 +794,7 @@ async fn handle_incoming_quic_session(
                         session_epoch: 1,
                         active_profile: negotiated.clone(),
                         available_tiers,
-                        virtual_display_id: None,
+                        virtual_display_id: virtual_display_id.clone(),
                     }).await {
                         warn!("failed to send StreamReady to {peer_name} ({peer_id}): {err:#}");
                         if let Ok(mut c) = coord.lock() {
@@ -722,10 +817,11 @@ async fn handle_incoming_quic_session(
                         session_id,
                         coord_sid,
                         tiers,
-                        local_caps,
+                        effective_host_caps,
                         client_caps_snapshot,
                         effective_decoders,
-                        spec,
+                        effective_spec,
+                        display_guard,
                         initial_privacy_screen,
                         1,
                         route,
@@ -733,6 +829,7 @@ async fn handle_incoming_quic_session(
                         peer_name,
                         coord,
                         shutdown_slot,
+                        done_slot,
                         preempt_slot,
                         events_tx,
                         state_dir,
@@ -740,6 +837,7 @@ async fn handle_incoming_quic_session(
                     );
                 }
                 ControlMessage::ResumeSession { session_id, .. } => {
+                    let _pipeline_guard = pipeline_lock.lock().await;
                     let resumed = coord.lock().ok().and_then(|mut c| {
                         c.resume_controller_if_within_grace(&peer_id, route, Instant::now())
                     });
@@ -757,11 +855,7 @@ async fn handle_incoming_quic_session(
                         }).await;
                         return;
                     };
-                    if let Ok(mut prev) = shutdown_slot.lock() {
-                        if let Some(old_flag) = prev.take() {
-                            old_flag.store(true, Ordering::Relaxed);
-                        }
-                    }
+                    stop_and_wait_previous_host_pipeline(&shutdown_slot, &done_slot).await;
                     let active_profile = prev_neg.tiers[0].clone();
                     let available_tiers = prev_neg.tiers.len();
                     if sess.send_control(&ControlMessage::StreamReady {
@@ -785,6 +879,7 @@ async fn handle_incoming_quic_session(
                         prev_neg.client_caps,
                         prev_neg.client_decoders,
                         prev_neg.spec,
+                        None,
                         initial_privacy_screen,
                         next_epoch,
                         route,
@@ -792,6 +887,7 @@ async fn handle_incoming_quic_session(
                         peer_name,
                         coord,
                         shutdown_slot,
+                        done_slot,
                         preempt_slot,
                         events_tx,
                         state_dir,
@@ -800,6 +896,36 @@ async fn handle_incoming_quic_session(
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+struct PipelineDoneSignal(Option<oneshot::Sender<()>>);
+
+impl Drop for PipelineDoneSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn stop_and_wait_previous_host_pipeline(
+    shutdown_slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    done_slot: &Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+) {
+    if let Ok(mut prev) = shutdown_slot.lock() {
+        if let Some(old_flag) = prev.take() {
+            old_flag.store(true, Ordering::Relaxed);
+        }
+    }
+    let prev_done = done_slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(rx) = prev_done {
+        if tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .is_err()
+        {
+            warn!("previous host media pipeline did not exit within 3s before restart");
         }
     }
 }
@@ -814,6 +940,7 @@ fn launch_host_pipeline(
     client_caps: NodeCapabilities,
     client_decoders: Vec<CodecCapability>,
     spec: StreamRequestSpec,
+    display_guard: Option<fluxdesk_platform::DisplaySessionGuard>,
     initial_privacy_screen: bool,
     initial_epoch: u32,
     route: RouteKind,
@@ -821,15 +948,21 @@ fn launch_host_pipeline(
     peer_name: String,
     coord: Arc<Mutex<HostSessionCoordinator>>,
     shutdown_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    done_slot: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     preempt_slot: Arc<Mutex<Option<oneshot::Sender<String>>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     state_dir: std::path::PathBuf,
     transfers_dir: std::path::PathBuf,
 ) {
     let shutdown = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let done_signal = PipelineDoneSignal(Some(done_tx));
     let (p_tx, p_rx) = oneshot::channel::<String>();
     if let Ok(mut slot) = shutdown_slot.lock() {
         *slot = Some(Arc::clone(&shutdown));
+    }
+    if let Ok(mut slot) = done_slot.lock() {
+        *slot = Some(done_rx);
     }
     if let Ok(mut slot) = preempt_slot.lock() {
         *slot = Some(p_tx);
@@ -849,6 +982,7 @@ fn launch_host_pipeline(
             client_caps,
             client_decoders,
             spec,
+            display_guard,
             initial_game_mode,
             initial_privacy_screen,
             initial_epoch,
@@ -862,6 +996,7 @@ fn launch_host_pipeline(
             on_transfer,
             encoder_factory: Arc::new(create_encoder),
             on_exit: Box::new(move |clean_end| {
+                let _done = done_signal;
                 if clean_end {
                     if let Ok(mut c) = coord_exit.lock() {
                         c.close_for(coord_sid, CloseReason::UserRequested);
@@ -1123,6 +1258,7 @@ mod tests {
         }
 
         let shutdown_slot = Arc::new(Mutex::new(None));
+        let done_slot = Arc::new(Mutex::new(None));
         let preempt_slot = Arc::new(Mutex::new(None));
         let temp_dir = std::env::temp_dir().join(format!("fluxdesk-loopback-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
@@ -1137,6 +1273,7 @@ mod tests {
             host_client_caps,
             negotiated_decoders,
             spec,
+            None,
             false,
             session_epoch,
             RouteKind::LanDirect,
@@ -1144,6 +1281,7 @@ mod tests {
             "client-loopback".to_string(),
             coord,
             Arc::clone(&shutdown_slot),
+            Arc::clone(&done_slot),
             Arc::clone(&preempt_slot),
             events_tx,
             temp_dir.clone(),

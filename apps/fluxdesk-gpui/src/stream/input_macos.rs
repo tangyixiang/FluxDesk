@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
+use fluxdesk_core::macos_keycode_to_hid_usage;
 use fluxdesk_proto::InputEvent;
+use objc2::msg_send;
+use objc2::runtime::{AnyObject, Bool};
 use tracing::{info, warn};
 
 use super::bridge::StreamBridge;
@@ -22,14 +25,70 @@ const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_KEY_UP: u32 = 11;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
-// ANSI macOS keycodes for Tab (0x30) and Space (0x31)
-const KVK_TAB: i64 = 0x30;
-const KVK_SPACE: i64 = 0x31;
+fn is_stream_key_window(ns_view_isize: isize) -> bool {
+    if ns_view_isize == 0 {
+        return false;
+    }
+    unsafe {
+        let view = ns_view_isize as *mut AnyObject;
+        let win: *mut AnyObject = msg_send![view, window];
+        if win.is_null() {
+            return false;
+        }
+        let is_key: Bool = msg_send![win, isKeyWindow];
+        is_key.as_bool()
+    }
+}
+
+fn suppress_view_ime(ns_view_isize: isize) {
+    if ns_view_isize == 0 {
+        return;
+    }
+    unsafe {
+        let view = ns_view_isize as *mut AnyObject;
+        let ctx: *mut AnyObject = msg_send![view, inputContext];
+        if !ctx.is_null() {
+            let _: () = msg_send![ctx, discardMarkedText];
+            let _: () = msg_send![ctx, deactivate];
+        }
+    }
+}
+
+fn cg_flags_to_modifiers(flags: u64) -> u8 {
+    let mut mask = 0u8;
+    if (flags & K_CG_EVENT_FLAG_CONTROL) != 0 {
+        mask |= 0x01;
+    }
+    if (flags & K_CG_EVENT_FLAG_SHIFT) != 0 {
+        mask |= 0x02;
+    }
+    if (flags & K_CG_EVENT_FLAG_ALTERNATE) != 0 {
+        mask |= 0x04;
+    }
+    if (flags & K_CG_EVENT_FLAG_COMMAND) != 0 {
+        mask |= 0x08;
+    }
+    mask
+}
+
+fn is_macos_function_key(keycode: i64) -> bool {
+    matches!(
+        keycode,
+        0x7A | 0x78 | 0x63 | 0x76 | 0x60 | 0x61 | 0x62 | 0x64 | 0x65 | 0x6D | 0x67 | 0x6F
+    )
+}
+
+fn is_macos_arrow_key(keycode: i64) -> bool {
+    matches!(keycode, 0x7B..=0x7E)
+}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -98,19 +157,26 @@ extern "C" fn macos_event_tap_cb(
 
     if (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP)
         && ctx.bridge.intercept_shortcuts.load(Ordering::Relaxed)
+        && is_stream_key_window(ctx.bridge.stream_hwnd.load(Ordering::Relaxed))
     {
         let flags = unsafe { CGEventGetFlags(event) };
         let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
-        if (flags & K_CG_EVENT_FLAG_COMMAND) != 0 && (keycode == KVK_TAB || keycode == KVK_SPACE) {
-            let hid = if keycode == KVK_TAB { 0x2B } else { 0x2C };
-            ctx.bridge.flush_mouse_before_action();
-            ctx.bridge.send_input(InputEvent::Key {
-                hid_usage: hid,
-                pressed: event_type == K_CG_EVENT_KEY_DOWN,
-                modifiers: 0x08, // Meta/Cmd mask
-            });
-            // Swallow Cmd+Tab / Cmd+Space locally so macOS host switcher does not steal focus.
-            return std::ptr::null_mut();
+        let cmd_down = (flags & K_CG_EVENT_FLAG_COMMAND) != 0;
+        let ctrl_arrow = (flags & K_CG_EVENT_FLAG_CONTROL) != 0 && is_macos_arrow_key(keycode);
+        let fn_key = is_macos_function_key(keycode);
+        if cmd_down || ctrl_arrow || fn_key {
+            if let Ok(kc_u16) = u16::try_from(keycode) {
+                if let Some(hid) = macos_keycode_to_hid_usage(kc_u16) {
+                    ctx.bridge.flush_mouse_before_action();
+                    ctx.bridge.send_input(InputEvent::Key {
+                        hid_usage: hid,
+                        pressed: event_type == K_CG_EVENT_KEY_DOWN,
+                        modifiers: cg_flags_to_modifiers(flags),
+                    });
+                    // Swallow macOS host system shortcuts while stream window is key window.
+                    return std::ptr::null_mut();
+                }
+            }
         }
     }
 
@@ -132,6 +198,7 @@ pub struct MacOsInputAttachment {
 impl MacOsInputAttachment {
     pub fn attach(ns_view_isize: isize, bridge: Arc<StreamBridge>) -> Result<Self> {
         bridge.stream_hwnd.store(ns_view_isize, Ordering::Relaxed);
+        suppress_view_ime(ns_view_isize);
         let ctx = Box::new(TapContext {
             bridge: Arc::clone(&bridge),
         });
@@ -175,6 +242,10 @@ impl MacOsInputAttachment {
     }
 
     pub fn refresh_pointer_lock(&mut self) {
+        let hwnd = self.bridge.stream_hwnd.load(Ordering::Relaxed);
+        if is_stream_key_window(hwnd) {
+            suppress_view_ime(hwnd);
+        }
         let should_lock =
             self.bridge.is_pointer_locked() && !self.bridge.cursor_over_overlay.load(Ordering::Relaxed);
         if should_lock != self.pointer_disassociated {

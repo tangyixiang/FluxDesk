@@ -18,7 +18,10 @@ pub use desktop::{
 pub use display::{DisplayManager, DisplaySessionGuard, VirtualDisplayHandle};
 pub use network::local_ipv4_addresses;
 pub use paths::FluxDeskPaths;
-pub use permissions::{PermissionCheck, PermissionState, check_permissions, open_permission_pane};
+pub use permissions::{
+    PermissionCheck, PermissionState, check_permissions, check_permissions_cached,
+    open_permission_pane, refresh_permissions_cache,
+};
 pub use power::HostPowerGuard;
 pub use privacy::{
     PRIVACY_HEARTBEAT_TIMEOUT, PrivacyScreenGuard, PrivacyScreenTier,

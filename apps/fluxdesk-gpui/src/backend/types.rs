@@ -21,6 +21,7 @@ pub struct UiSnapshot {
     pub last_error: Option<String>,
     pub active_stream_device: Option<String>,
     pub active_stream_session_id: Option<String>,
+    pub connecting_device_id: Option<String>,
 }
 
 #[derive(Debug)]

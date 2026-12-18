@@ -11,7 +11,8 @@ pub mod session;
 pub mod transport;
 
 pub use config::{
-    AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, TransportMode, VideoScaleMode,
+    AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, ThemeMode, TransportMode,
+    VideoScaleMode,
 };
 pub use control::{TransferDirection, TransferRecord, TransferStatus};
 pub use discovery::DeviceSnapshot;
@@ -23,7 +24,9 @@ pub use fluxdesk_codec::{
     probe_available_encoder_backends, probe_hardware_decoders,
     run_probe_cli as run_codec_probe_cli,
 };
-pub use fluxdesk_input::hid_map::{gpui_key_to_hid_usage, win_scancode_to_hid_usage};
+pub use fluxdesk_input::hid_map::{
+    gpui_key_to_hid_usage, macos_keycode_to_hid_usage, win_scancode_to_hid_usage,
+};
 #[cfg(target_os = "windows")]
 pub use fluxdesk_input::windows_input::{CursorLookup, WindowsCursorCache};
 pub use fluxdesk_input::{KeyMappingMode, MouseCoalescer};

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use fluxdesk_proto::{
-    ControlMessage, DeviceIdentity, InputEvent, NodeCapabilities, StreamProfile, StreamRequestSpec,
-    VideoCodec,
+    ControlMessage, DeviceIdentity, DisplayInfo, InputEvent, NodeCapabilities, StreamProfile,
+    StreamRequestSpec, VideoCodec,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -41,6 +41,8 @@ pub struct ActiveStreamSession {
     pub session_id: String,
     pub endpoint: StreamEndpoint,
     pub negotiated: StreamProfile,
+    pub remote_displays: Vec<DisplayInfo>,
+    pub remote_virtual_display_supported: bool,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
@@ -252,7 +254,7 @@ pub async fn start_stream_session(
         .send_control(&ControlMessage::PrepareStream {
             session_id: session_id.clone(),
             spec: StreamRequestSpec {
-                display_id: None,
+                display_id: preset.display_id.clone(),
                 width: preset.width,
                 height: preset.height,
                 fps: Some(preset.fps),
@@ -309,6 +311,8 @@ pub async fn start_stream_session(
         available_tiers,
         &negotiated,
     ));
+    let remote_displays = quic_session.peer_capabilities.displays.clone();
+    let remote_virtual_display_supported = quic_session.peer_capabilities.virtual_display_supported;
     let quic_connection = quic_session.connection.clone();
     let media_task = spawn_client_media_pipeline(
         quic_session,
@@ -347,6 +351,8 @@ pub async fn start_stream_session(
         session_id,
         endpoint,
         negotiated,
+        remote_displays,
+        remote_virtual_display_supported,
         input_tx,
         ctrl_cmd_tx,
         hud_stats,
@@ -408,7 +414,7 @@ pub async fn promote_stream_to_lan(
         .send_control(&ControlMessage::PrepareStream {
             session_id: session_id.to_string(),
             spec: StreamRequestSpec {
-                display_id: None,
+                display_id: preset.display_id.clone(),
                 width: preset.width,
                 height: preset.height,
                 fps: Some(preset.fps),
@@ -470,6 +476,8 @@ pub async fn promote_stream_to_lan(
         available_tiers,
         &negotiated,
     ));
+    let remote_displays = quic_session.peer_capabilities.displays.clone();
+    let remote_virtual_display_supported = quic_session.peer_capabilities.virtual_display_supported;
     let quic_connection = quic_session.connection.clone();
     let media_task = spawn_client_media_pipeline(
         quic_session,
@@ -503,6 +511,8 @@ pub async fn promote_stream_to_lan(
         session_id: session_id.to_string(),
         endpoint,
         negotiated,
+        remote_displays,
+        remote_virtual_display_supported,
         input_tx,
         ctrl_cmd_tx,
         hud_stats,

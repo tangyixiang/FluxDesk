@@ -110,6 +110,7 @@ pub struct MacOsInputInjector {
     pressed_buttons: HashSet<u8>,
     last_pos: CGPoint,
     active_flags: u64,
+    active_display_id: Option<CGDirectDisplayID>,
 }
 
 unsafe impl Send for MacOsInputInjector {}
@@ -129,11 +130,18 @@ impl MacOsInputInjector {
                 y: main_bounds.origin.y + main_bounds.size.height * 0.5,
             },
             active_flags: 0,
+            active_display_id: None,
         }
     }
 
-    fn display_bounds(display_id: u32) -> CGRect {
+    fn display_bounds(&self, display_id: u32) -> CGRect {
         unsafe {
+            if let Some(cg_id) = self.active_display_id {
+                let bounds = CGDisplayBounds(cg_id);
+                if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                    return bounds;
+                }
+            }
             let mut displays = [0u32; 16];
             let mut count = 0u32;
             if CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) == 0 && count > 0 {
@@ -213,7 +221,7 @@ impl InputInjector for MacOsInputInjector {
                 self.post_key(mapped, pressed);
             }
             InputEvent::MouseMoveAbs { display_id, x, y } => {
-                let bounds = Self::display_bounds(display_id);
+                let bounds = self.display_bounds(display_id);
                 let pt = CGPoint {
                     x: bounds.origin.x + (f64::from(x) / 65535.0) * bounds.size.width,
                     y: bounds.origin.y + (f64::from(y) / 65535.0) * bounds.size.height,
@@ -320,5 +328,9 @@ impl InputInjector for MacOsInputInjector {
 
     fn set_mode(&mut self, mode: KeyMappingMode) {
         self.mode = mode;
+    }
+
+    fn set_active_display(&mut self, display_id: Option<&str>) {
+        self.active_display_id = display_id.and_then(|s| s.trim().parse::<u32>().ok());
     }
 }

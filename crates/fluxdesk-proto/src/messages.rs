@@ -313,6 +313,9 @@ pub enum ControlMessage {
         fps: u16,
         bitrate_kbps: u32,
     },
+    SwitchDisplay {
+        display_id: String,
+    },
     ResumeSession {
         session_id: String,
         last_frame_id: u32,

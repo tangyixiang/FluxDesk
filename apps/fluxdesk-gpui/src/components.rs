@@ -85,7 +85,11 @@ pub fn toggle_pill(
             theme::border_strong()
         })
         .text_size(px(11.5))
-        .text_color(theme::text_primary())
+        .text_color(if enabled {
+            theme::text_on_accent()
+        } else {
+            theme::text_primary()
+        })
         .flex_shrink_0()
         .on_click(cx.listener(on_toggle))
         .child(if enabled { on_label } else { off_label })
