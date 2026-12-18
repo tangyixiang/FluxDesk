@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use fluxdesk_codec::{create_encoder, load_or_probe_capabilities};
+use fluxdesk_codec::{create_encoder, load_cached_capabilities_only, load_or_probe_capabilities};
 use fluxdesk_platform::{
     DisplayManager, FluxDeskPaths, PermissionCheck, SecretStore, check_permissions,
     local_ipv4_addresses, machine_hostname, recover_displays_if_sentinel_present,
@@ -147,6 +147,16 @@ impl FluxDeskEngine {
             self.identity.device_id(),
             &self.config,
             self.runtime_versions(),
+        )
+    }
+
+    /// Fast non-blocking capability snapshot for UI startup/polling (uses disk/memory cache only).
+    pub fn build_local_capabilities_fast(&self) -> NodeCapabilities {
+        build_capabilities_with_probe(
+            self.identity.device_id(),
+            &self.config,
+            self.runtime_versions(),
+            false,
         )
     }
 
@@ -492,16 +502,32 @@ fn build_capabilities_live(
     config: &Arc<RwLock<AppConfig>>,
     versions: RuntimeVersions,
 ) -> NodeCapabilities {
+    build_capabilities_with_probe(device_id, config, versions, true)
+}
+
+fn build_capabilities_with_probe(
+    device_id: &str,
+    config: &Arc<RwLock<AppConfig>>,
+    versions: RuntimeVersions,
+    allow_blocking_probe: bool,
+) -> NodeCapabilities {
     let cfg = config.read().unwrap().clone();
     let hostname = cfg
         .device_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(machine_hostname);
 
-    let codec_cache = load_or_probe_capabilities(None);
+    let (encoders, decoders) = if allow_blocking_probe {
+        let codec_cache = load_or_probe_capabilities(None);
+        (codec_cache.encoders, codec_cache.decoders)
+    } else {
+        load_cached_capabilities_only(None)
+            .map(|c| (c.encoders, c.decoders))
+            .unwrap_or_default()
+    };
     let media = MediaCapabilities {
-        encoders: codec_cache.encoders,
-        decoders: codec_cache.decoders,
+        encoders,
+        decoders,
         hdr_supported: false,
         audio_opus_frame_ms: 5,
         take_over_if_busy: cfg.host.take_over_if_busy,
@@ -1131,12 +1157,14 @@ mod tests {
         let preempted = Arc::new(AtomicBool::new(false));
         let hud_stats = Arc::new(Mutex::new(crate::pipeline::LiveStreamHudStats::default()));
         let audio_muted = Arc::new(AtomicBool::new(false));
-        let (ui_state_tx, _ui_state_rx) = watch::channel(StreamUiState::initial(
+        let (ui_state_tx, ui_state_rx) = watch::channel(StreamUiState::initial(
             StreamPhase::Negotiating,
             session_epoch,
             available_tiers,
             &negotiated,
         ));
+        let rendered_frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let rendered_frames_cb = Arc::clone(&rendered_frames);
 
         let client_task = crate::pipeline::spawn_client_media_pipeline(
             client_sess,
@@ -1146,7 +1174,10 @@ mod tests {
                 available_tiers,
                 RouteKind::LanDirect,
                 session_id.clone(),
-                Arc::new(|_frame| Ok(())),
+                Arc::new(move |_frame| {
+                    rendered_frames_cb.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }),
                 Arc::new(|_cursor| {}),
                 hud_stats,
                 audio_muted,
@@ -1159,11 +1190,25 @@ mod tests {
             clip_rx,
         );
 
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if rendered_frames.load(Ordering::Relaxed) > 0
+                && ui_state_rx.borrow().phase == StreamPhase::Streaming
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(
             !ended.load(Ordering::Relaxed),
-            "loopback media pipeline exited prematurely within 600ms"
+            "loopback media pipeline exited prematurely"
         );
+        assert!(
+            rendered_frames.load(Ordering::Relaxed) > 0,
+            "loopback media pipeline rendered 0 frames (phase={:?})",
+            ui_state_rx.borrow().phase
+        );
+        assert_eq!(ui_state_rx.borrow().phase, StreamPhase::Streaming);
 
         let _ = ctrl_cmd_tx.send(ControlMessage::EndStream { session_id });
         let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;

@@ -38,7 +38,7 @@ impl BackendHandle {
                     let engine = FluxDeskEngine::init(paths)?;
                     let initial = UiSnapshot {
                         revision: 1,
-                        capabilities: engine.build_local_capabilities(),
+                        capabilities: engine.build_local_capabilities_fast(),
                         permissions: engine.permissions(),
                         config: engine.config.read().unwrap().clone(),
                         devices: Vec::new(),
@@ -97,6 +97,20 @@ impl BackendHandle {
 
                     refresh_snapshot(&engine, &snapshot_bg).await;
 
+                    // Warm codec capability cache off the UI & Tokio threads so cold-start
+                    // window creation is immediate while hardware codecs are probed in background.
+                    {
+                        let eng_warm = Arc::clone(&engine);
+                        let snap_warm = Arc::clone(&snapshot_bg);
+                        tokio::spawn(async move {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                fluxdesk_core::load_or_probe_capabilities(None);
+                            })
+                            .await;
+                            refresh_snapshot(&eng_warm, &snap_warm).await;
+                        });
+                    }
+
                     let active_stream: Arc<Mutex<Option<ActiveStreamSession>>> =
                         Arc::new(Mutex::new(None));
                     let promoting_lan = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -107,6 +121,20 @@ impl BackendHandle {
                             _ = poll_tick.tick() => {
                                 poll_active_stream(&active_stream, &snapshot_bg, &stream_bridge_bg);
                                 refresh_snapshot(&engine, &snapshot_bg).await;
+
+                    // Warm codec capability cache off the UI & Tokio threads so cold-start
+                    // window creation is immediate while hardware codecs are probed in background.
+                    {
+                        let eng_warm = Arc::clone(&engine);
+                        let snap_warm = Arc::clone(&snapshot_bg);
+                        tokio::spawn(async move {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                fluxdesk_core::load_or_probe_capabilities(None);
+                            })
+                            .await;
+                            refresh_snapshot(&eng_warm, &snap_warm).await;
+                        });
+                    }
                                 reconcile_active_stream_route(
                                     &engine,
                                     &active_stream,
@@ -569,7 +597,7 @@ async fn refresh_snapshot(
         let eng = engine.read().await;
         let (et_peers, devices) = eng.snapshot_discovery();
         (
-            eng.build_local_capabilities(),
+            eng.build_local_capabilities_fast(),
             eng.permissions(),
             eng.config.read().unwrap().clone(),
             et_peers,
