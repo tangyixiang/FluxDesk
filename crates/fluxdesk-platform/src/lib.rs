@@ -20,7 +20,7 @@ pub use network::local_ipv4_addresses;
 pub use paths::FluxDeskPaths;
 pub use permissions::{
     PermissionCheck, PermissionState, check_permissions, check_permissions_cached,
-    open_permission_pane, refresh_permissions_cache,
+    open_permission_pane, refresh_permissions_cache, relaunch_current_app,
 };
 pub use power::HostPowerGuard;
 pub use privacy::{

@@ -350,14 +350,33 @@ fn render_system_checks(snap: &UiSnapshot, cx: &mut Context<FluxDeskApp>) -> imp
     let (fw_label, fw_bg, fw_fg, fw_missing) = match fw_state {
         PermissionState::Granted => ("已放行", theme::green_soft(), theme::green_text(), false),
         PermissionState::Missing => ("未放行", theme::amber_soft(), theme::amber_text(), true),
+        PermissionState::RestartRequired => {
+            ("需重启", theme::amber_soft(), theme::amber_text(), false)
+        }
         PermissionState::NotRequired => ("正常", theme::green_soft(), theme::green_text(), false),
     };
     let os_perm_missing = matches!(screen_state, PermissionState::Missing)
         || matches!(ax_state, PermissionState::Missing);
-    let (os_label, os_bg, os_fg) = if os_perm_missing {
-        ("待授权", theme::amber_soft(), theme::amber_text())
+    let os_perm_restart = matches!(screen_state, PermissionState::RestartRequired)
+        || matches!(ax_state, PermissionState::RestartRequired);
+    let (os_label, os_bg, os_fg, os_btn_label, os_needs_restart) = if os_perm_missing {
+        (
+            "待授权",
+            theme::amber_soft(),
+            theme::amber_text(),
+            "前往开启",
+            false,
+        )
+    } else if os_perm_restart {
+        (
+            "需重启",
+            theme::amber_soft(),
+            theme::amber_text(),
+            "立即重启",
+            true,
+        )
     } else {
-        ("已就绪", theme::green_soft(), theme::green_text())
+        ("已就绪", theme::green_soft(), theme::green_text(), "", false)
     };
     let missing_kind = if matches!(screen_state, PermissionState::Missing) {
         "screen_recording"
@@ -430,7 +449,7 @@ fn render_system_checks(snap: &UiSnapshot, cx: &mut Context<FluxDeskApp>) -> imp
                         .items_center()
                         .gap(px(8.0))
                         .child(badge(os_label, os_bg, os_fg))
-                        .when(os_perm_missing, |el| {
+                        .when(os_perm_missing || os_perm_restart, |el| {
                             el.child(
                                 div()
                                     .id("settings-fix-perm")
@@ -442,12 +461,16 @@ fn render_system_checks(snap: &UiSnapshot, cx: &mut Context<FluxDeskApp>) -> imp
                                     .text_size(px(11.5))
                                     .text_color(theme::text_on_accent())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.backend.send(BackendCommand::OpenPermission(
-                                            missing_kind.to_string(),
-                                        ));
-                                        cx.notify();
+                                        if os_needs_restart {
+                                            this.relaunch(cx);
+                                        } else {
+                                            this.backend.send(BackendCommand::OpenPermission(
+                                                missing_kind.to_string(),
+                                            ));
+                                            cx.notify();
+                                        }
                                     }))
-                                    .child("前往开启"),
+                                    .child(os_btn_label),
                             )
                         }),
                 ),

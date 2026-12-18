@@ -48,4 +48,5 @@ pub enum BackendCommand {
         path: PathBuf,
     },
     OpenPermission(String),
+    Shutdown(tokio::sync::oneshot::Sender<()>),
 }

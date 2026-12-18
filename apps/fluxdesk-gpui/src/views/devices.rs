@@ -19,24 +19,37 @@ pub fn render_devices(
 
     // Contextual alert banner: only shown when firewall or OS permission actually needs user action
     if !app.drafts.alert_dismissed && snap.permissions.any_missing() {
-        let (msg, btn_label, perm_kind) =
+        let (msg, btn_label, perm_kind, needs_restart) =
             if matches!(snap.permissions.firewall_ready, PermissionState::Missing) {
                 (
                     "Windows 防火墙尚未放行连接端口，可能导致直连失败。",
                     "立即放行",
                     "firewall",
+                    false,
+                )
+            } else if matches!(
+                snap.permissions.screen_recording,
+                PermissionState::RestartRequired
+            ) {
+                (
+                    "「屏幕录制」权限已开启，重启 FluxDesk 后即可生效。",
+                    "立即重启",
+                    "screen_recording",
+                    true,
                 )
             } else if matches!(snap.permissions.screen_recording, PermissionState::Missing) {
                 (
                     "需要开启「屏幕录制」权限，其他设备才能查看本机画面。",
                     "前往开启",
                     "screen_recording",
+                    false,
                 )
             } else {
                 (
                     "需要开启「辅助功能」权限，才能允许远端控制鼠标与键盘。",
                     "前往开启",
                     "accessibility",
+                    false,
                 )
             };
 
@@ -77,9 +90,13 @@ pub fn render_devices(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_on_accent())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.backend
-                                        .send(BackendCommand::OpenPermission(perm_kind.to_string()));
-                                    cx.notify();
+                                    if needs_restart {
+                                        this.relaunch(cx);
+                                    } else {
+                                        this.backend
+                                            .send(BackendCommand::OpenPermission(perm_kind.to_string()));
+                                        cx.notify();
+                                    }
                                 }))
                                 .child(btn_label),
                         )

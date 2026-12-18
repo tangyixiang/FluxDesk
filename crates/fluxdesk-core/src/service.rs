@@ -53,6 +53,17 @@ struct LastHostNegotiation {
     spec: StreamRequestSpec,
 }
 
+pub type EasyTierSlot = Arc<Mutex<Option<Arc<Mutex<EasyTierSupervisor>>>>>;
+
+pub fn stop_easytier_slot(slot: &EasyTierSlot) {
+    let existing = slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(old_et) = existing {
+        if let Ok(mut sup) = old_et.lock() {
+            sup.stop();
+        }
+    }
+}
+
 /// Core orchestration facade coordinating config, discovery, EasyTier sidecar,
 /// unified QUIC control/media endpoints, and active streaming sessions.
 pub struct FluxDeskEngine {
@@ -60,7 +71,7 @@ pub struct FluxDeskEngine {
     pub identity: DeviceIdentity,
     pub config: Arc<RwLock<AppConfig>>,
     lan: Option<LanDiscovery>,
-    easytier: Option<Arc<Mutex<EasyTierSupervisor>>>,
+    easytier: EasyTierSlot,
     quic_server: Option<QuicServer>,
     events_tx: broadcast::Sender<EngineEvent>,
     pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
@@ -86,7 +97,7 @@ impl FluxDeskEngine {
             identity,
             config: Arc::new(RwLock::new(config)),
             lan: None,
-            easytier: None,
+            easytier: Arc::new(Mutex::new(None)),
             quic_server: None,
             events_tx,
             pending_pairs: Arc::new(Mutex::new(HashMap::new())),
@@ -311,28 +322,36 @@ impl FluxDeskEngine {
         }
     }
 
+    fn current_easytier(&self) -> Option<Arc<Mutex<EasyTierSupervisor>>> {
+        self.easytier.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn easytier_slot(&self) -> EasyTierSlot {
+        Arc::clone(&self.easytier)
+    }
+
+    pub async fn shutdown(&mut self) {
+        self.disconnect_easytier();
+        self.lan = None;
+        if let Some(quic) = self.quic_server.take() {
+            quic.shutdown().await;
+        }
+    }
+
     pub fn easytier_peers(&self) -> Vec<EasyTierPeer> {
-        self.easytier
-            .as_ref()
-            .and_then(|et| et.lock().ok())
-            .and_then(|sup| sup.query_peers().ok())
+        self.current_easytier()
+            .and_then(|et| et.lock().ok().and_then(|sup| sup.query_peers().ok()))
             .unwrap_or_default()
     }
 
     pub fn easytier_running(&self) -> bool {
-        self.easytier
-            .as_ref()
-            .and_then(|et| et.lock().ok())
-            .map(|mut sup| sup.is_running())
+        self.current_easytier()
+            .and_then(|et| et.lock().ok().map(|mut sup| sup.is_running()))
             .unwrap_or(false)
     }
 
-    pub fn disconnect_easytier(&mut self) {
-        if let Some(old_et) = self.easytier.take() {
-            if let Ok(mut sup) = old_et.lock() {
-                sup.stop();
-            }
-        }
+    pub fn disconnect_easytier(&self) {
+        stop_easytier_slot(&self.easytier);
     }
 
     pub fn snapshot_discovery(&self) -> (Vec<EasyTierPeer>, Vec<DeviceSnapshot>) {
@@ -356,7 +375,7 @@ impl FluxDeskEngine {
             .as_ref()
             .map(LanDiscovery::snapshot)
             .unwrap_or_default();
-        let et = self.easytier.as_ref().map(Arc::clone);
+        let et = self.current_easytier();
         move || {
             let (et_peers, et_running) = match et {
                 Some(ref arc) => match arc.lock() {
@@ -385,9 +404,8 @@ impl FluxDeskEngine {
     pub async fn pair_device(&self, device: &DeviceSnapshot) -> Result<()> {
         let cfg = self.config.read().unwrap().clone();
         let forward_backend = self
-            .easytier
-            .as_ref()
-            .map(|et| Arc::clone(et) as Arc<Mutex<dyn PortForwardBackend>>);
+            .current_easytier()
+            .map(|et| et as Arc<Mutex<dyn PortForwardBackend>>);
         pair_with_peer(
             &self.identity,
             device,
@@ -401,9 +419,8 @@ impl FluxDeskEngine {
     pub async fn send_file(&self, device: &DeviceSnapshot, path: &Path) -> Result<TransferRecord> {
         let cfg = self.config.read().unwrap().clone();
         let forward_backend = self
-            .easytier
-            .as_ref()
-            .map(|et| Arc::clone(et) as Arc<Mutex<dyn PortForwardBackend>>);
+            .current_easytier()
+            .map(|et| et as Arc<Mutex<dyn PortForwardBackend>>);
         let events_tx = self.events_tx.clone();
         send_file_to_peer(
             &self.identity,
@@ -489,9 +506,8 @@ impl FluxDeskEngine {
     ) -> Result<ActiveStreamSession> {
         let cfg = self.config.read().unwrap().clone();
         let forward_backend = self
-            .easytier
-            .as_ref()
-            .map(|et| Arc::clone(et) as Arc<Mutex<dyn PortForwardBackend>>);
+            .current_easytier()
+            .map(|et| et as Arc<Mutex<dyn PortForwardBackend>>);
         start_stream_session(
             &self.identity,
             device,
@@ -513,11 +529,7 @@ impl FluxDeskEngine {
     }
 
     fn reconcile_easytier(&mut self, cfg: &AppConfig, hostname: &str) -> Result<()> {
-        if let Some(old_et) = self.easytier.take() {
-            if let Ok(mut sup) = old_et.lock() {
-                sup.stop();
-            }
-        }
+        stop_easytier_slot(&self.easytier);
         if !cfg.easytier.is_configured() {
             return Ok(());
         }
@@ -539,8 +551,16 @@ impl FluxDeskEngine {
         };
         let mut sup = EasyTierSupervisor::new(core_bin, cli_bin, cfg.easytier.rpc_portal_port);
         sup.start(&cfg.easytier, hostname)?;
-        self.easytier = Some(Arc::new(Mutex::new(sup)));
+        if let Ok(mut g) = self.easytier.lock() {
+            *g = Some(Arc::new(Mutex::new(sup)));
+        }
         Ok(())
+    }
+}
+
+impl Drop for FluxDeskEngine {
+    fn drop(&mut self) {
+        self.disconnect_easytier();
     }
 }
 

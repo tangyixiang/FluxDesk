@@ -36,6 +36,6 @@ pub use pipeline::{
     HostPipelineParams, LiveStreamHudStats, StreamPhase, StreamUiState,
 };
 pub use runtime::EasyTierPeer;
-pub use service::{EngineEvent, FluxDeskEngine};
+pub use service::{EasyTierSlot, EngineEvent, FluxDeskEngine, stop_easytier_slot};
 pub use session::{ActiveStreamSession, PendingPairRequest};
 pub use transport::{PortForwardBackend, RouteKind, StreamEndpoint};

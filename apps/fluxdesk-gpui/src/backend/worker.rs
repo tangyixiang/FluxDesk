@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdesk_core::{
-    ActiveStreamSession, EngineEvent, FluxDeskEngine, RouteKind, TransferRecord, TransportMode,
+    ActiveStreamSession, EasyTierSlot, EngineEvent, FluxDeskEngine, RouteKind, TransferRecord,
+    TransportMode, stop_easytier_slot,
 };
 use fluxdesk_platform::{FluxDeskPaths, open_permission_pane, refresh_permissions_cache};
 use tokio::sync::{RwLock, mpsc};
@@ -17,6 +18,7 @@ pub struct BackendHandle {
     pub snapshot: Arc<Mutex<UiSnapshot>>,
     pub tx: mpsc::UnboundedSender<BackendCommand>,
     pub stream_bridge: Arc<StreamBridge>,
+    easytier_slot: EasyTierSlot,
 }
 
 impl BackendHandle {
@@ -28,6 +30,8 @@ impl BackendHandle {
         let snapshot_holder: Arc<Mutex<Option<Arc<Mutex<UiSnapshot>>>>> =
             Arc::new(Mutex::new(None));
         let snapshot_holder_bg = Arc::clone(&snapshot_holder);
+        let easytier_holder: Arc<Mutex<Option<EasyTierSlot>>> = Arc::new(Mutex::new(None));
+        let easytier_holder_bg = Arc::clone(&easytier_holder);
 
         std::thread::Builder::new()
             .name("fluxdesk-backend".to_string())
@@ -37,6 +41,9 @@ impl BackendHandle {
                 let init_res = (|| -> anyhow::Result<(FluxDeskEngine, Arc<Mutex<UiSnapshot>>)> {
                     let paths = FluxDeskPaths::discover()?;
                     let engine = FluxDeskEngine::init(paths)?;
+                    if let Ok(mut slot) = easytier_holder_bg.lock() {
+                        *slot = Some(engine.easytier_slot());
+                    }
                     let initial = UiSnapshot {
                         revision: 1,
                         capabilities: engine.build_local_capabilities_fast(),
@@ -138,6 +145,19 @@ impl BackendHandle {
                                     let promo_poll = Arc::clone(&promoting_lan);
                                     let flag_poll = Arc::clone(&refreshing);
                                     tokio::spawn(async move {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            let needs_perm_probe = snap_poll
+                                                .lock()
+                                                .map(|s| s.permissions.any_missing())
+                                                .unwrap_or(false);
+                                            if needs_perm_probe {
+                                                let _ = tokio::task::spawn_blocking(
+                                                    refresh_permissions_cache,
+                                                )
+                                                .await;
+                                            }
+                                        }
                                         refresh_snapshot(&eng_poll, &snap_poll).await;
                                         reconcile_active_stream_route(
                                             &eng_poll,
@@ -151,6 +171,20 @@ impl BackendHandle {
                                 }
                             }
                             Some(cmd) = rx.recv() => {
+                                if let BackendCommand::Shutdown(done_tx) = cmd {
+                                    stream_bridge_bg.set_active_meta(None);
+                                    if let Some(mut session) = active_stream.lock().ok().and_then(|mut g| g.take()) {
+                                        session.close().await;
+                                    }
+                                    if let Ok(mut eng) = engine.try_write() {
+                                        eng.shutdown().await;
+                                    } else {
+                                        let slot = engine.read().await.easytier_slot();
+                                        stop_easytier_slot(&slot);
+                                    }
+                                    let _ = done_tx.send(());
+                                    break;
+                                }
                                 dispatch_command(
                                     cmd,
                                     &engine,
@@ -176,12 +210,37 @@ impl BackendHandle {
             .unwrap()
             .take()
             .ok_or_else(|| anyhow::anyhow!("missing backend initial snapshot"))?;
+        let easytier_slot = easytier_holder
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing backend easytier slot"))?;
 
         Ok(Self {
             snapshot,
             tx,
             stream_bridge,
+            easytier_slot,
         })
+    }
+
+    pub async fn shutdown(&self) {
+        let (cmd_tx, cmd_rx) = tokio::sync::oneshot::channel();
+        let _ = self.tx.send(BackendCommand::Shutdown(cmd_tx));
+
+        let slot = Arc::clone(&self.easytier_slot);
+        let (et_tx, et_rx) = tokio::sync::oneshot::channel();
+        if std::thread::Builder::new()
+            .name("fluxdesk-shutdown".to_string())
+            .spawn(move || {
+                stop_easytier_slot(&slot);
+                let _ = et_tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = et_rx.await;
+        }
+        let _ = cmd_rx.await;
     }
 
     pub fn send(&self, cmd: BackendCommand) {
@@ -248,7 +307,7 @@ async fn dispatch_command(
             refresh_snapshot(engine, snapshot).await;
         }
         BackendCommand::DisconnectEasyTier => {
-            let mut eng = engine.write().await;
+            let eng = engine.read().await;
             eng.disconnect_easytier();
             drop(eng);
             set_status(snapshot, "已断开 EasyTier 隧道");
@@ -471,18 +530,24 @@ async fn dispatch_command(
             });
         }
         BackendCommand::OpenPermission(kind) => {
-            if let Err(e) = open_permission_pane(&kind) {
-                set_error(snapshot, format!("打开系统设置失败: {e}"));
-            } else {
-                set_status(snapshot, "已发起系统设置检查");
-                let delay = if kind == "firewall" {
-                    Duration::from_millis(2500)
-                } else {
-                    Duration::from_millis(500)
-                };
-                spawn_permission_refresh(Arc::clone(snapshot), delay);
+            let snap_err = Arc::clone(snapshot);
+            let kind_bg = kind.clone();
+            let res = tokio::task::spawn_blocking(move || open_permission_pane(&kind_bg)).await;
+            match res {
+                Ok(Ok(())) => {
+                    set_status(snapshot, "已发起系统设置检查");
+                    let delay = if kind == "firewall" {
+                        Duration::from_millis(2500)
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    spawn_permission_refresh(Arc::clone(snapshot), delay);
+                }
+                Ok(Err(e)) => set_error(&snap_err, format!("打开系统设置失败: {e}")),
+                Err(e) => set_error(&snap_err, format!("打开系统设置失败: {e}")),
             }
         }
+        BackendCommand::Shutdown(_) => {}
     }
 }
 

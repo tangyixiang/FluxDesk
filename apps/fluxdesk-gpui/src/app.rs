@@ -55,6 +55,21 @@ impl FluxDeskApp {
         }
     }
 
+    pub fn relaunch(&self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |_, cx| {
+            backend.shutdown().await;
+            if let Err(err) = fluxdesk_platform::relaunch_current_app() {
+                backend.send(BackendCommand::ReportError(format!(
+                    "重启应用失败: {err}"
+                )));
+                return;
+            }
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
     fn maybe_open_stream_window(&mut self, cx: &mut Context<Self>) {
         let meta = self.backend.stream_bridge.active_meta();
         let current_id = meta.as_ref().map(|m| m.session_id.clone());

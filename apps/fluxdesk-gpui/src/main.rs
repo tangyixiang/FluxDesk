@@ -71,6 +71,15 @@ fn open_or_focus_main_window(backend: BackendHandle, keep_alive_in_tray: bool, c
 
 fn maybe_run_probe_subprocess() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--check-macos-permissions") {
+        let perms = fluxdesk_platform::check_permissions();
+        let granted = matches!(
+            perms.screen_recording,
+            fluxdesk_platform::PermissionState::Granted
+                | fluxdesk_platform::PermissionState::NotRequired
+        );
+        return Some(if granted { 0 } else { 1 });
+    }
     if !args.iter().any(|a| a == "--probe-codecs") {
         return None;
     }
@@ -124,6 +133,15 @@ fn main() {
     });
 
     application.run(move |cx: &mut App| {
+        let backend_quit = backend.clone();
+        cx.on_app_quit(move |_cx| {
+            let backend = backend_quit.clone();
+            async move {
+                backend.shutdown().await;
+            }
+        })
+        .detach();
+
         let tray = match TrayController::init() {
             Ok(t) => Some(t),
             Err(e) => {

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use fluxdesk_platform::{ManagedChild, configure_background_command};
 use fluxdesk_proto::PortProtocol;
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::EasyTierConfig;
 use crate::runtime::fs_util::{find_binary_recursive, find_near_executable};
@@ -87,6 +87,7 @@ impl EasyTierSupervisor {
             bail!("EasyTier network_name and network_secret must be configured before starting");
         }
         self.stop();
+        cleanup_stale_easytier_processes(&self.rpc_portal, cfg.listener_port);
 
         let mut cmd = Command::new(&self.core_bin);
         cmd.args([
@@ -335,5 +336,173 @@ pub fn locate_easytier_binaries(
     match (core, cli) {
         (Some(c), Some(l)) => Some((c, l)),
         _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_stale_easytier_processes(rpc_portal: &str, listener_port: u16) {
+    let Ok(output) = Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid=,command="])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let self_pid = std::process::id();
+    for line in stdout.lines() {
+        let Some(pid) = parse_stale_easytier_pid(line, self_pid, rpc_portal, listener_port)
+        else {
+            continue;
+        };
+        warn!(
+            "terminating stale orphaned easytier-core pid={pid} (rpc={rpc_portal}, port={listener_port})"
+        );
+        terminate_unix_process(pid);
+    }
+}
+
+#[cfg(not(unix))]
+fn cleanup_stale_easytier_processes(_rpc_portal: &str, _listener_port: u16) {}
+
+#[cfg(any(unix, test))]
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => Some((&s[..idx], s[idx..].trim_start())),
+        None => Some((s, "")),
+    }
+}
+
+#[cfg(any(unix, test))]
+fn parse_stale_easytier_pid(
+    line: &str,
+    self_pid: u32,
+    rpc_portal: &str,
+    listener_port: u16,
+) -> Option<u32> {
+    let (pid_str, rest) = split_first_token(line)?;
+    let pid: u32 = pid_str.parse().ok()?;
+    if pid == 0 || pid == self_pid {
+        return None;
+    }
+
+    let (ppid_str, cmd) = split_first_token(rest)?;
+    let ppid: u32 = ppid_str.parse().ok()?;
+    if ppid != 1 {
+        return None;
+    }
+
+    let exe_part = cmd.split(" --").next()?.trim();
+    let exe_name = Path::new(exe_part).file_name()?.to_str()?;
+    if exe_name != "easytier-core" {
+        return None;
+    }
+
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let has_no_tun = tokens.iter().any(|&t| t == "--no-tun");
+    let matches_rpc = tokens
+        .windows(2)
+        .any(|w| w[0] == "-r" && w[1] == rpc_portal);
+    let listener_tcp = format!("tcp://0.0.0.0:{listener_port}");
+    let listener_udp = format!("udp://0.0.0.0:{listener_port}");
+    let matches_listener = tokens
+        .iter()
+        .any(|&t| t == listener_tcp || t == listener_udp);
+
+    if has_no_tun && (matches_rpc || matches_listener) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn is_unix_process_alive(pid_str: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn terminate_unix_process(pid: u32) {
+    let pid_str = pid.to_string();
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !is_unix_process_alive(&pid_str) {
+            return;
+        }
+    }
+
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !is_unix_process_alive(&pid_str) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_stale_easytier_pid;
+
+    #[test]
+    fn matches_orphaned_fluxdesk_easytier_process() {
+        let line = "19186     1 /Users/imac11/code/FluxDesk/dist/macos/FluxDesk.app/Contents/MacOS/runtime/easytier/easytier-core --network-name sky --network-secret sec --no-tun --latency-first -r 127.0.0.1:15888 -l tcp://0.0.0.0:11010 -l udp://0.0.0.0:11010";
+        assert_eq!(
+            parse_stale_easytier_pid(line, 99999, "127.0.0.1:15888", 11010),
+            Some(19186)
+        );
+    }
+
+    #[test]
+    fn matches_path_with_spaces() {
+        let line = "  421 1 /Applications/FluxDesk App/FluxDesk.app/Contents/MacOS/runtime/easytier/easytier-core --network-name sky --no-tun -r 127.0.0.1:15888";
+        assert_eq!(
+            parse_stale_easytier_pid(line, 99999, "127.0.0.1:15888", 11010),
+            Some(421)
+        );
+    }
+
+    #[test]
+    fn ignores_non_orphan_or_unrelated_processes() {
+        let non_orphan = "19186 19000 /Applications/FluxDesk.app/Contents/MacOS/runtime/easytier/easytier-core --no-tun -r 127.0.0.1:15888";
+        assert_eq!(
+            parse_stale_easytier_pid(non_orphan, 99999, "127.0.0.1:15888", 11010),
+            None
+        );
+
+        let other_ports = "19186 1 /usr/local/bin/easytier-core --no-tun -r 127.0.0.1:16888 -l tcp://0.0.0.0:110100";
+        assert_eq!(
+            parse_stale_easytier_pid(other_ports, 99999, "127.0.0.1:15888", 11010),
+            None
+        );
+
+        let grep_line = "20073 1 grep easytier-core --no-tun -r 127.0.0.1:15888";
+        assert_eq!(
+            parse_stale_easytier_pid(grep_line, 99999, "127.0.0.1:15888", 11010),
+            None
+        );
     }
 }
