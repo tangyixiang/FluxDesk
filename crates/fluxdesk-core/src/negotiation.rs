@@ -1,0 +1,450 @@
+use std::collections::HashSet;
+
+use fluxdesk_proto::{
+    CodecCapability, MediaBackend, NodeCapabilities, StreamProfile, StreamRequestSpec, VideoCodec,
+};
+
+use crate::transport::RouteKind;
+
+const H264_SAFE_MAX_WIDTH: u32 = 2560;
+const H264_SAFE_MAX_HEIGHT: u32 = 1600;
+const TIER3_HEVC_MAX_WIDTH: u32 = 2560;
+const TIER3_HEVC_MAX_HEIGHT: u32 = 1440;
+const TIER3_H264_MAX_WIDTH: u32 = 1920;
+const TIER3_H264_MAX_HEIGHT: u32 = 1200;
+const TIER4_MAX_WIDTH: u32 = 1920;
+const TIER4_MAX_HEIGHT: u32 = 1080;
+const TIER4_MAX_FPS: u16 = 30;
+const TIER4_MAX_BITRATE_KBPS: u32 = 15_000;
+
+/// Compute the proportionally fitted even-aligned dimensions bounded by `(max_w, max_h)`.
+pub fn fit_within_bounds(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let min_w = 320u32;
+    let min_h = 180u32;
+    let bound_w = (max_w.max(min_w)) & !1;
+    let bound_h = (max_h.max(min_h)) & !1;
+    let src_w = (w.max(min_w) + 1) & !1;
+    let src_h = (h.max(min_h) + 1) & !1;
+    if src_w <= bound_w && src_h <= bound_h {
+        return (src_w, src_h);
+    }
+    let scale = (f64::from(bound_w) / f64::from(src_w))
+        .min(f64::from(bound_h) / f64::from(src_h));
+    let out_w = (((f64::from(src_w) * scale).floor() as u32) & !1).clamp(min_w, bound_w);
+    let out_h = (((f64::from(src_h) * scale).floor() as u32) & !1).clamp(min_h, bound_h);
+    (out_w, out_h)
+}
+
+/// Generate the single authoritative ordered negotiation ladder (Tier 1..Tier 4)
+/// from host encoder capabilities and client decoder capabilities.
+pub fn build_profile_ladder(
+    host_caps: &NodeCapabilities,
+    client_caps: &NodeCapabilities,
+    client_decoders: &[CodecCapability],
+    spec: &StreamRequestSpec,
+    route: RouteKind,
+    prefer_compat_mode: bool,
+) -> Vec<StreamProfile> {
+    let effective_decoders = if client_decoders.is_empty() {
+        &client_caps.media.decoders
+    } else {
+        client_decoders
+    };
+
+    let primary = host_caps
+        .displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| host_caps.displays.first());
+    let raw_cap_w = spec
+        .width
+        .unwrap_or_else(|| primary.map(|d| d.width).unwrap_or(1920));
+    let raw_cap_h = spec
+        .height
+        .unwrap_or_else(|| primary.map(|d| d.height).unwrap_or(1080));
+    let capture_width = (raw_cap_w.max(320) + 1) & !1;
+    let capture_height = (raw_cap_h.max(180) + 1) & !1;
+
+    let req_fps = u16::try_from(spec.fps.unwrap_or(60))
+        .unwrap_or(60)
+        .clamp(15, 240);
+    let bitrate_kbps = spec.bitrate_kbps.clamp(1_000, 150_000);
+    let hdr_supported = spec.hdr && host_caps.media.hdr_supported && client_caps.media.hdr_supported;
+    let mtu = match route {
+        RouteKind::LanDirect => 1452,
+        RouteKind::EasyTierP2p | RouteKind::EasyTierRelay | RouteKind::Offline => 1260,
+    };
+    let audio_opus_frame_ms = if !spec.enable_audio {
+        0
+    } else if matches!(route, RouteKind::LanDirect) {
+        5
+    } else {
+        10
+    };
+
+    let mut hw_encoders: Vec<&CodecCapability> = host_caps
+        .media
+        .encoders
+        .iter()
+        .filter(|e| e.is_hardware)
+        .collect();
+    hw_encoders.sort_by_key(|e| e.priority);
+
+    let mut sw_encoders: Vec<&CodecCapability> = host_caps
+        .media
+        .encoders
+        .iter()
+        .filter(|e| !e.is_hardware)
+        .collect();
+    sw_encoders.sort_by_key(|e| (if e.codec == VideoCodec::H264 { 0u8 } else { 1u8 }, e.priority));
+
+    let mut decs_sorted: Vec<&CodecCapability> = effective_decoders.iter().collect();
+    decs_sorted.sort_by_key(|d| d.priority);
+
+    let mut tiers = Vec::new();
+
+    if !prefer_compat_mode {
+        // Respect explicit user preference for HW codecs in Tier 1/2 order.
+        let hw_codec_order: Vec<VideoCodec> = match spec.preferred_codec {
+            Some(VideoCodec::H264) => vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Vp9],
+            Some(VideoCodec::Vp9) => vec![VideoCodec::Vp9, VideoCodec::Hevc, VideoCodec::H264],
+            _ => vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Vp9],
+        };
+
+        for codec in hw_codec_order {
+            for enc in hw_encoders.iter().copied().filter(|e| e.codec == codec) {
+                for dec in decs_sorted
+                    .iter()
+                    .copied()
+                    .filter(|d| d.codec == codec && d.is_hardware)
+                {
+                    let (bound_w, bound_h) = match codec {
+                        VideoCodec::H264 => (
+                            enc.max_width.min(dec.max_width).min(H264_SAFE_MAX_WIDTH),
+                            enc.max_height.min(dec.max_height).min(H264_SAFE_MAX_HEIGHT),
+                        ),
+                        VideoCodec::Hevc | VideoCodec::Vp9 => {
+                            (enc.max_width.min(dec.max_width), enc.max_height.min(dec.max_height))
+                        }
+                    };
+                    let (encode_width, encode_height) =
+                        fit_within_bounds(capture_width, capture_height, bound_w, bound_h);
+                    let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
+                    tiers.push(StreamProfile {
+                        tier_index: 0,
+                        codec,
+                        host_backend: enc.backend,
+                        client_backend: dec.backend,
+                        capture_width,
+                        capture_height,
+                        encode_width,
+                        encode_height,
+                        fps,
+                        bitrate_kbps,
+                        hdr: hdr_supported,
+                        audio_opus_frame_ms,
+                        mtu,
+                    });
+                }
+            }
+        }
+    }
+
+    // Tier 3: Hardware encode -> Software decode (FfmpegSw), or macOS VT H.264/HEVC scaled step-down.
+    // Order H.264 before HEVC here for maximum cross-device decode stability & lower CPU usage.
+    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+        for enc in hw_encoders.iter().copied().filter(|e| e.codec == codec) {
+            for dec in decs_sorted.iter().copied().filter(|d| {
+                d.codec == codec && (!d.is_hardware || d.backend == MediaBackend::MacosVt)
+            }) {
+                let (tier3_cap_w, tier3_cap_h) = match codec {
+                    VideoCodec::H264 => (TIER3_H264_MAX_WIDTH, TIER3_H264_MAX_HEIGHT),
+                    VideoCodec::Hevc | VideoCodec::Vp9 => {
+                        (TIER3_HEVC_MAX_WIDTH, TIER3_HEVC_MAX_HEIGHT)
+                    }
+                };
+                let (encode_width, encode_height) = fit_within_bounds(
+                    capture_width,
+                    capture_height,
+                    enc.max_width.min(dec.max_width).min(tier3_cap_w),
+                    enc.max_height.min(dec.max_height).min(tier3_cap_h),
+                );
+                let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
+                tiers.push(StreamProfile {
+                    tier_index: 0,
+                    codec,
+                    host_backend: enc.backend,
+                    client_backend: dec.backend,
+                    capture_width,
+                    capture_height,
+                    encode_width,
+                    encode_height,
+                    fps,
+                    bitrate_kbps: bitrate_kbps.min(40_000),
+                    hdr: false,
+                    audio_opus_frame_ms,
+                    mtu,
+                });
+            }
+        }
+    }
+
+    // Tier 4: Software encode (OpenH264 first, then VP9) -> Software / macOS VT decode, capped to 1080p@30.
+    for enc in sw_encoders {
+        for dec in decs_sorted.iter().copied().filter(|d| {
+            d.codec == enc.codec && (!d.is_hardware || d.backend == MediaBackend::MacosVt)
+        }) {
+            let (encode_width, encode_height) = fit_within_bounds(
+                capture_width,
+                capture_height,
+                enc.max_width.min(dec.max_width).min(TIER4_MAX_WIDTH),
+                enc.max_height.min(dec.max_height).min(TIER4_MAX_HEIGHT),
+            );
+            let fps = req_fps
+                .min(enc.max_fps)
+                .min(dec.max_fps)
+                .min(TIER4_MAX_FPS)
+                .max(15);
+            tiers.push(StreamProfile {
+                tier_index: 0,
+                codec: enc.codec,
+                host_backend: enc.backend,
+                client_backend: dec.backend,
+                capture_width,
+                capture_height,
+                encode_width,
+                encode_height,
+                fps,
+                bitrate_kbps: bitrate_kbps.min(TIER4_MAX_BITRATE_KBPS),
+                hdr: false,
+                audio_opus_frame_ms,
+                mtu,
+            });
+        }
+    }
+
+    // Remove exact duplicate profiles while preserving priority order.
+    let mut seen = HashSet::new();
+    tiers.retain(|p| {
+        seen.insert((
+            p.codec,
+            p.host_backend,
+            p.client_backend,
+            p.encode_width,
+            p.encode_height,
+            p.fps,
+            p.hdr,
+        ))
+    });
+
+    for (idx, profile) in tiers.iter_mut().enumerate() {
+        profile.tier_index = idx;
+    }
+    tiers
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxdesk_proto::{DisplayInfo, MediaCapabilities, OsKind, RuntimeVersions};
+
+    use super::*;
+
+    fn cap(
+        codec: VideoCodec,
+        backend: MediaBackend,
+        is_hardware: bool,
+        max_width: u32,
+        max_height: u32,
+        max_fps: u16,
+        priority: u8,
+    ) -> CodecCapability {
+        CodecCapability {
+            codec,
+            backend,
+            is_hardware,
+            max_width,
+            max_height,
+            max_fps,
+            priority,
+        }
+    }
+
+    fn node(
+        encoders: Vec<CodecCapability>,
+        decoders: Vec<CodecCapability>,
+        display: Option<(u32, u32)>,
+    ) -> NodeCapabilities {
+        NodeCapabilities {
+            device_id: "node".to_string(),
+            hostname: "node".to_string(),
+            os: OsKind::Windows,
+            arch: "x86_64".to_string(),
+            quic_port: 17900,
+            host_enabled: true,
+            virtual_display_supported: false,
+            displays: display
+                .map(|(w, h)| {
+                    vec![DisplayInfo {
+                        id: "0".to_string(),
+                        name: "Primary".to_string(),
+                        width: w,
+                        height: h,
+                        refresh_hz: 60,
+                        scale_factor: 1.0,
+                        is_primary: true,
+                        is_virtual: false,
+                    }]
+                })
+                .unwrap_or_default(),
+            media: MediaCapabilities {
+                encoders,
+                decoders,
+                hdr_supported: false,
+                audio_opus_frame_ms: 5,
+                take_over_if_busy: true,
+            },
+            lan_addrs: Vec::new(),
+            versions: RuntimeVersions::default(),
+        }
+    }
+
+    fn default_spec() -> StreamRequestSpec {
+        StreamRequestSpec {
+            display_id: None,
+            width: None,
+            height: None,
+            fps: None,
+            bitrate_kbps: 25_000,
+            preferred_codec: None,
+            hdr: false,
+            yuv444: false,
+            game_mode: false,
+            use_virtual_display: false,
+            enable_clipboard_sync: true,
+            enable_audio: true,
+        }
+    }
+
+    #[test]
+    fn builds_four_tier_ladder_with_h264_scaling_for_3200x2000() {
+        let host = node(
+            vec![
+                cap(VideoCodec::Hevc, MediaBackend::FfmpegAmf, true, 3200, 2000, 60, 10),
+                cap(VideoCodec::H264, MediaBackend::FfmpegAmf, true, 3200, 2000, 60, 20),
+                cap(VideoCodec::H264, MediaBackend::FfmpegOpenH264, false, 1920, 1080, 60, 80),
+                cap(VideoCodec::Vp9, MediaBackend::FfmpegVpx, false, 1920, 1080, 30, 90),
+            ],
+            Vec::new(),
+            Some((3200, 2000)),
+        );
+        let client = node(
+            Vec::new(),
+            vec![
+                cap(VideoCodec::Hevc, MediaBackend::FfmpegD3d11va, true, 3840, 2160, 60, 10),
+                cap(VideoCodec::H264, MediaBackend::FfmpegD3d11va, true, 3840, 2160, 60, 20),
+                cap(VideoCodec::H264, MediaBackend::FfmpegSw, false, 3840, 2160, 60, 80),
+                cap(VideoCodec::Hevc, MediaBackend::FfmpegSw, false, 3840, 2160, 60, 85),
+                cap(VideoCodec::Vp9, MediaBackend::FfmpegSw, false, 3840, 2160, 60, 90),
+            ],
+            None,
+        );
+
+        let ladder = build_profile_ladder(
+            &host,
+            &client,
+            &client.media.decoders,
+            &default_spec(),
+            RouteKind::LanDirect,
+            false,
+        );
+
+        assert!(ladder.len() >= 5);
+        // Tier 1: HEVC HW at native 3200x2000
+        assert_eq!(ladder[0].codec, VideoCodec::Hevc);
+        assert_eq!(ladder[0].host_backend, MediaBackend::FfmpegAmf);
+        assert_eq!(ladder[0].client_backend, MediaBackend::FfmpegD3d11va);
+        assert_eq!((ladder[0].capture_width, ladder[0].capture_height), (3200, 2000));
+        assert_eq!((ladder[0].encode_width, ladder[0].encode_height), (3200, 2000));
+
+        // Tier 2: H.264 HW scaled to <= 2560x1600 while preserving capture_width/height
+        assert_eq!(ladder[1].codec, VideoCodec::H264);
+        assert_eq!(ladder[1].client_backend, MediaBackend::FfmpegD3d11va);
+        assert_eq!((ladder[1].capture_width, ladder[1].capture_height), (3200, 2000));
+        assert_eq!((ladder[1].encode_width, ladder[1].encode_height), (2560, 1600));
+
+        // Tier 3: HW encode -> FfmpegSw decode
+        assert!(ladder[2].client_backend == MediaBackend::FfmpegSw);
+
+        // Tier 4: OpenH264 & VP9 software fallback capped at <= 1920x1080@30
+        let openh264 = ladder
+            .iter()
+            .find(|p| p.host_backend == MediaBackend::FfmpegOpenH264)
+            .expect("OpenH264 tier present");
+        assert!(openh264.encode_width <= 1920 && openh264.encode_height <= 1080);
+        assert!(openh264.fps <= 30);
+    }
+
+    #[test]
+    fn compat_mode_skips_hardware_decode_tiers() {
+        let host = node(
+            vec![
+                cap(VideoCodec::Hevc, MediaBackend::FfmpegNvenc, true, 3840, 2160, 60, 10),
+                cap(VideoCodec::H264, MediaBackend::FfmpegNvenc, true, 3840, 2160, 60, 20),
+                cap(VideoCodec::H264, MediaBackend::FfmpegOpenH264, false, 1920, 1080, 30, 80),
+            ],
+            Vec::new(),
+            Some((1920, 1080)),
+        );
+        let client = node(
+            Vec::new(),
+            vec![
+                cap(VideoCodec::Hevc, MediaBackend::FfmpegD3d11va, true, 3840, 2160, 60, 10),
+                cap(VideoCodec::H264, MediaBackend::FfmpegD3d11va, true, 3840, 2160, 60, 20),
+                cap(VideoCodec::H264, MediaBackend::FfmpegSw, false, 3840, 2160, 60, 80),
+            ],
+            None,
+        );
+
+        let ladder = build_profile_ladder(
+            &host,
+            &client,
+            &client.media.decoders,
+            &default_spec(),
+            RouteKind::LanDirect,
+            true,
+        );
+        assert!(!ladder.is_empty());
+        assert!(
+            ladder
+                .iter()
+                .all(|p| p.client_backend != MediaBackend::FfmpegD3d11va)
+        );
+        assert_eq!(ladder[0].client_backend, MediaBackend::FfmpegSw);
+    }
+
+    #[test]
+    fn negotiates_intersection_and_avoids_undecodable_hevc() {
+        let host = node(
+            vec![
+                cap(VideoCodec::Hevc, MediaBackend::FfmpegNvenc, true, 3840, 2160, 60, 10),
+                cap(VideoCodec::H264, MediaBackend::FfmpegNvenc, true, 3840, 2160, 60, 20),
+            ],
+            Vec::new(),
+            None,
+        );
+        let client = node(
+            Vec::new(),
+            vec![cap(VideoCodec::H264, MediaBackend::FfmpegD3d11va, true, 3840, 2160, 60, 20)],
+            None,
+        );
+        let ladder = build_profile_ladder(
+            &host,
+            &client,
+            &client.media.decoders,
+            &default_spec(),
+            RouteKind::EasyTierP2p,
+            false,
+        );
+        assert_eq!(ladder[0].codec, VideoCodec::H264);
+    }
+}

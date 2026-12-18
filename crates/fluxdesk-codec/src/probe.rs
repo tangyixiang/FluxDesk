@@ -1,0 +1,632 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use fluxdesk_capture::{CapturePixelFormat, CaptureRotation, CapturedFrame};
+use fluxdesk_platform::{DisplayManager, FluxDeskPaths};
+use fluxdesk_proto::{CodecCapability, MediaBackend, VideoCodec};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+use crate::bitstream::{
+    PROBE_CLIP_H264_1080P, PROBE_CLIP_HEVC_4K, PROBE_CLIP_HEVC_1080P, validate_keyframe_bitstream,
+};
+use crate::{DecoderConfig, EncoderConfig, create_decoder, create_encoder};
+
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(8);
+const SMOKE_ENCODE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodecCapabilityCache {
+    pub schema_version: u32,
+    pub fingerprint: String,
+    pub gpu_description: String,
+    pub gpu_vendor_id: String,
+    pub gpu_device_id: String,
+    pub driver_version: String,
+    pub encoders: Vec<CodecCapability>,
+    pub decoders: Vec<CodecCapability>,
+}
+
+struct EnvFingerprint {
+    fingerprint: String,
+    gpu_description: String,
+    gpu_vendor_id: String,
+    gpu_device_id: String,
+    driver_version: String,
+    primary_width: u32,
+    primary_height: u32,
+}
+
+static MEM_CACHE: OnceLock<Mutex<Option<CodecCapabilityCache>>> = OnceLock::new();
+
+pub fn default_cache_path() -> Option<PathBuf> {
+    FluxDeskPaths::discover()
+        .ok()
+        .map(|p| p.data_dir.join("codec_capability_cache.json"))
+}
+
+pub fn parse_backend_name(raw: &str) -> Option<MediaBackend> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nvenc" | "ffmpeg_nvenc" => Some(MediaBackend::FfmpegNvenc),
+        "amf" | "ffmpeg_amf" => Some(MediaBackend::FfmpegAmf),
+        "qsv" | "ffmpeg_qsv" => Some(MediaBackend::FfmpegQsv),
+        "openh264" | "ffmpeg_openh264" => Some(MediaBackend::FfmpegOpenH264),
+        "vpx" | "vp9" | "ffmpeg_vpx" => Some(MediaBackend::FfmpegVpx),
+        "d3d11va" | "ffmpeg_d3d11va" => Some(MediaBackend::FfmpegD3d11va),
+        "sw" | "ffmpeg_sw" => Some(MediaBackend::FfmpegSw),
+        "vt" | "macos_vt" => Some(MediaBackend::MacosVt),
+        _ => None,
+    }
+}
+
+pub fn backend_cli_name(backend: MediaBackend) -> &'static str {
+    match backend {
+        MediaBackend::FfmpegNvenc => "ffmpeg_nvenc",
+        MediaBackend::FfmpegAmf => "ffmpeg_amf",
+        MediaBackend::FfmpegQsv => "ffmpeg_qsv",
+        MediaBackend::FfmpegOpenH264 => "ffmpeg_openh264",
+        MediaBackend::FfmpegVpx => "ffmpeg_vpx",
+        MediaBackend::FfmpegD3d11va => "ffmpeg_d3d11va",
+        MediaBackend::FfmpegSw => "ffmpeg_sw",
+        MediaBackend::MacosVt => "macos_vt",
+    }
+}
+
+/// Load capability matrix from disk cache when fingerprint matches, otherwise run
+/// real 1-frame smoke probes inside an isolated child process (`--probe-codecs`).
+pub fn load_or_probe_capabilities(cache_path_override: Option<&Path>) -> CodecCapabilityCache {
+    let resolved_path = cache_path_override
+        .map(Path::to_path_buf)
+        .or_else(default_cache_path);
+    let env_fp = gather_env_fingerprint();
+
+    let mem_lock = MEM_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mem_lock.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if is_cache_usable(cached, &env_fp.fingerprint) {
+                return cached.clone();
+            }
+        }
+    }
+
+    if let Some(path) = resolved_path.as_ref() {
+        if let Some(disk) = read_cache_file(path) {
+            if is_cache_usable(&disk, &env_fp.fingerprint) {
+                if let Ok(mut guard) = mem_lock.lock() {
+                    *guard = Some(disk.clone());
+                }
+                return disk;
+            }
+        }
+    }
+
+    let fresh = probe_with_isolation(&env_fp);
+    if let Some(path) = resolved_path.as_ref() {
+        if let Err(err) = write_cache_atomic(path, &fresh) {
+            warn!(
+                "failed to persist codec capability cache to {}: {err:#}",
+                path.display()
+            );
+        }
+    }
+    if let Ok(mut guard) = mem_lock.lock() {
+        *guard = Some(fresh.clone());
+    }
+    fresh
+}
+
+/// Run real 1-frame smoke tests in the current process without reading or writing cache.
+pub fn run_probe_in_process_no_cache(backend_filter: Option<MediaBackend>) -> CodecCapabilityCache {
+    let env_fp = gather_env_fingerprint();
+    let encoders = probe_encoders_live(&env_fp, backend_filter);
+    let decoders = probe_decoders_live(backend_filter);
+    CodecCapabilityCache {
+        schema_version: CACHE_SCHEMA_VERSION,
+        fingerprint: env_fp.fingerprint,
+        gpu_description: env_fp.gpu_description,
+        gpu_vendor_id: env_fp.gpu_vendor_id,
+        gpu_device_id: env_fp.gpu_device_id,
+        driver_version: env_fp.driver_version,
+        encoders,
+        decoders,
+    }
+}
+
+/// Entry point invoked by `--probe-codecs --out <path> [--backend <name>]` subprocesses.
+pub fn run_probe_cli(out_path: &Path, backend_filter: Option<MediaBackend>) -> Result<()> {
+    let result = run_probe_in_process_no_cache(backend_filter);
+    write_cache_atomic(out_path, &result)
+}
+
+fn is_cache_usable(cache: &CodecCapabilityCache, current_fp: &str) -> bool {
+    cache.schema_version == CACHE_SCHEMA_VERSION
+        && cache.fingerprint == current_fp
+        && !cache.encoders.is_empty()
+        && !cache.decoders.is_empty()
+}
+
+fn read_cache_file(path: &Path) -> Option<CodecCapabilityCache> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CodecCapabilityCache>(&raw).ok()
+}
+
+fn write_cache_atomic(path: &Path, cache: &CodecCapabilityCache) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create cache dir {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let json = serde_json::to_string_pretty(cache)?;
+    std::fs::write(&tmp, json).with_context(|| format!("write temp cache {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename cache to {}", path.display()))?;
+    Ok(())
+}
+
+fn is_probe_host_executable(exe: &Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "fluxdesk-gpui" | "fluxdesk-cli" | "fluxdesk" | "media_cli"
+    )
+}
+
+fn probe_with_isolation(env_fp: &EnvFingerprint) -> CodecCapabilityCache {
+    let Ok(exe) = std::env::current_exe() else {
+        return run_probe_in_process_no_cache(None);
+    };
+    if !is_probe_host_executable(&exe) {
+        return run_probe_in_process_no_cache(None);
+    }
+
+    let tmp_dir = std::env::temp_dir();
+    let out_file = tmp_dir.join(format!("fluxdesk-probe-{}.json", std::process::id()));
+    if let Ok(cache) = invoke_probe_child(&exe, &out_file, None) {
+        let _ = std::fs::remove_file(&out_file);
+        return cache;
+    }
+    let _ = std::fs::remove_file(&out_file);
+
+    warn!("full codec probe subprocess failed/crashed; isolating backends individually");
+    let mut encoders = Vec::new();
+    let mut decoders = Vec::new();
+    for &backend in all_platform_backends() {
+        let part_file = tmp_dir.join(format!(
+            "fluxdesk-probe-{}-{}.json",
+            std::process::id(),
+            backend_cli_name(backend)
+        ));
+        match invoke_probe_child(&exe, &part_file, Some(backend)) {
+            Ok(part) => {
+                encoders.extend(part.encoders);
+                decoders.extend(part.decoders);
+            }
+            Err(err) => {
+                warn!(
+                    "isolated probe for {:?} crashed or failed ({err:#}); marking unavailable",
+                    backend
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&part_file);
+    }
+
+    encoders.sort_by_key(|c| c.priority);
+    decoders.sort_by_key(|c| c.priority);
+
+    CodecCapabilityCache {
+        schema_version: CACHE_SCHEMA_VERSION,
+        fingerprint: env_fp.fingerprint.clone(),
+        gpu_description: env_fp.gpu_description.clone(),
+        gpu_vendor_id: env_fp.gpu_vendor_id.clone(),
+        gpu_device_id: env_fp.gpu_device_id.clone(),
+        driver_version: env_fp.driver_version.clone(),
+        encoders,
+        decoders,
+    }
+}
+
+fn invoke_probe_child(
+    exe: &Path,
+    out_file: &Path,
+    backend: Option<MediaBackend>,
+) -> Result<CodecCapabilityCache> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--probe-codecs").arg("--out").arg(out_file);
+    if let Some(b) = backend {
+        cmd.arg("--backend").arg(backend_cli_name(b));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn probe subprocess {}", exe.display()))?;
+    let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("probe subprocess exited with {status}");
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("probe subprocess timed out after {:?}", SUBPROCESS_TIMEOUT);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    read_cache_file(out_file).context("probe subprocess produced no readable output JSON")
+}
+
+fn all_platform_backends() -> &'static [MediaBackend] {
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            MediaBackend::FfmpegNvenc,
+            MediaBackend::FfmpegAmf,
+            MediaBackend::FfmpegQsv,
+            MediaBackend::FfmpegOpenH264,
+            MediaBackend::FfmpegVpx,
+            MediaBackend::FfmpegD3d11va,
+            MediaBackend::FfmpegSw,
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[MediaBackend::MacosVt]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[]
+    }
+}
+
+fn gather_env_fingerprint() -> EnvFingerprint {
+    let displays = DisplayManager::list_displays().unwrap_or_default();
+    let primary = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first());
+    let (primary_width, primary_height) = primary
+        .map(|d| (d.width.max(1920), d.height.max(1080)))
+        .unwrap_or((1920, 1080));
+
+    #[cfg(target_os = "windows")]
+    let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) =
+        match crate::windows::query_primary_gpu_info() {
+            Some(info) => (
+                info.description,
+                info.vendor_id,
+                info.device_id,
+                info.driver_version,
+            ),
+            None => (
+                "Unknown Windows GPU".to_string(),
+                "0x0000".to_string(),
+                "0x0000".to_string(),
+                "0.0.0.0".to_string(),
+            ),
+        };
+
+    #[cfg(target_os = "macos")]
+    let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = {
+        let model = run_short_cmd("sysctl", &["-n", "hw.model"])
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+        let os_ver = run_short_cmd("sw_vers", &["-productVersion"])
+            .unwrap_or_else(|| "macos".to_string());
+        (
+            format!("Apple {model}"),
+            "0x106B".to_string(),
+            model,
+            os_ver,
+        )
+    };
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = (
+        "Unknown GPU".to_string(),
+        "0x0000".to_string(),
+        "0x0000".to_string(),
+        "0".to_string(),
+    );
+
+    let raw_fp = format!(
+        "{}|{}|{}|{}|{}x{}",
+        env!("CARGO_PKG_VERSION"),
+        gpu_vendor_id,
+        gpu_device_id,
+        driver_version,
+        primary_width,
+        primary_height
+    );
+    let digest = Sha256::digest(raw_fp.as_bytes());
+    let fingerprint = hex::encode(digest);
+
+    EnvFingerprint {
+        fingerprint,
+        gpu_description,
+        gpu_vendor_id,
+        gpu_device_id,
+        driver_version,
+        primary_width,
+        primary_height,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_short_cmd(bin: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(bin).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn encoder_candidates() -> &'static [(VideoCodec, MediaBackend, bool, u8)] {
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            (VideoCodec::Hevc, MediaBackend::FfmpegNvenc, true, 10),
+            (VideoCodec::Hevc, MediaBackend::FfmpegAmf, true, 12),
+            (VideoCodec::Hevc, MediaBackend::FfmpegQsv, true, 14),
+            (VideoCodec::H264, MediaBackend::FfmpegNvenc, true, 20),
+            (VideoCodec::H264, MediaBackend::FfmpegAmf, true, 22),
+            (VideoCodec::H264, MediaBackend::FfmpegQsv, true, 24),
+            (VideoCodec::H264, MediaBackend::FfmpegOpenH264, false, 90),
+            (VideoCodec::Vp9, MediaBackend::FfmpegVpx, false, 95),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            (VideoCodec::Hevc, MediaBackend::MacosVt, true, 10),
+            (VideoCodec::H264, MediaBackend::MacosVt, true, 20),
+        ]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[]
+    }
+}
+
+fn decoder_candidates() -> &'static [(VideoCodec, MediaBackend, bool, u8)] {
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            (VideoCodec::Hevc, MediaBackend::FfmpegD3d11va, true, 10),
+            (VideoCodec::H264, MediaBackend::FfmpegD3d11va, true, 20),
+            (VideoCodec::Hevc, MediaBackend::FfmpegSw, false, 80),
+            (VideoCodec::H264, MediaBackend::FfmpegSw, false, 85),
+            (VideoCodec::Vp9, MediaBackend::FfmpegSw, false, 90),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            (VideoCodec::Hevc, MediaBackend::MacosVt, true, 10),
+            (VideoCodec::H264, MediaBackend::MacosVt, true, 20),
+        ]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[]
+    }
+}
+
+fn probe_encoders_live(
+    env_fp: &EnvFingerprint,
+    backend_filter: Option<MediaBackend>,
+) -> Vec<CodecCapability> {
+    let mut caps = Vec::new();
+    let pw = (env_fp.primary_width & !1).max(2);
+    let ph = (env_fp.primary_height & !1).max(2);
+
+    for &(codec, backend, is_hardware, priority) in encoder_candidates() {
+        if backend_filter.is_some_and(|f| f != backend) {
+            continue;
+        }
+        if !smoke_test_encoder(codec, backend, 1920, 1080) {
+            continue;
+        }
+
+        let mut max_w = 1920u32;
+        let mut max_h = 1080u32;
+        let mut extra_res = Vec::new();
+        if is_hardware {
+            if pw > 1920 || ph > 1080 {
+                extra_res.push((pw, ph));
+            }
+            extra_res.push((2560, 1600));
+            extra_res.push((3840, 2160));
+        } else if pw > 1920 || ph > 1080 {
+            extra_res.push((1920, 1200));
+        }
+
+        for (tw, th) in extra_res {
+            if tw <= max_w && th <= max_h {
+                continue;
+            }
+            if smoke_test_encoder(codec, backend, tw, th)
+                && (u64::from(tw) * u64::from(th)) >= (u64::from(max_w) * u64::from(max_h))
+            {
+                max_w = tw;
+                max_h = th;
+            }
+        }
+
+        let max_fps = if is_hardware { 60 } else { 30 };
+        info!(
+            "probe encoder passed: {:?} ({:?}) max={}x{}@{}fps",
+            codec, backend, max_w, max_h, max_fps
+        );
+        caps.push(CodecCapability {
+            codec,
+            backend,
+            is_hardware,
+            max_width: max_w,
+            max_height: max_h,
+            max_fps,
+            priority,
+        });
+    }
+    caps
+}
+
+fn probe_decoders_live(backend_filter: Option<MediaBackend>) -> Vec<CodecCapability> {
+    let mut caps = Vec::new();
+    for &(codec, backend, is_hardware, priority) in decoder_candidates() {
+        if backend_filter.is_some_and(|f| f != backend) {
+            continue;
+        }
+        let (max_w, max_h) = match codec {
+            VideoCodec::H264 => {
+                if smoke_test_decoder_clip(codec, backend, 1920, 1080, PROBE_CLIP_H264_1080P) {
+                    (3840, 2160)
+                } else {
+                    continue;
+                }
+            }
+            VideoCodec::Hevc => {
+                if !smoke_test_decoder_clip(codec, backend, 1920, 1080, PROBE_CLIP_HEVC_1080P) {
+                    continue;
+                }
+                if smoke_test_decoder_clip(codec, backend, 3840, 2160, PROBE_CLIP_HEVC_4K) {
+                    (3840, 2160)
+                } else {
+                    (1920, 1080)
+                }
+            }
+            VideoCodec::Vp9 => {
+                if smoke_test_vp9_decoder(backend) {
+                    (1920, 1200)
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        let max_fps = if is_hardware { 60 } else { 30 };
+        info!(
+            "probe decoder passed: {:?} ({:?}) max={}x{}",
+            codec, backend, max_w, max_h
+        );
+        caps.push(CodecCapability {
+            codec,
+            backend,
+            is_hardware,
+            max_width: max_w,
+            max_height: max_h,
+            max_fps,
+            priority,
+        });
+    }
+    caps
+}
+
+fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, height: u32) -> bool {
+    let Ok(mut enc) = create_encoder(EncoderConfig {
+        codec,
+        backend,
+        width,
+        height,
+        fps: 60,
+        bitrate_kbps: 8_000,
+        hdr: false,
+    }) else {
+        return false;
+    };
+
+    let frame = make_solid_bgra_frame(width, height, 0);
+    let start = Instant::now();
+    let mut packet = match enc.encode(&frame, true) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    while packet.is_none() && start.elapsed() < SMOKE_ENCODE_TIMEOUT {
+        std::thread::sleep(Duration::from_millis(5));
+        match enc.drain_pending() {
+            Ok(Some(p)) => {
+                packet = Some(p);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    let Some(pkt) = packet else {
+        return false;
+    };
+    pkt.is_keyframe && validate_keyframe_bitstream(codec, &pkt.data)
+}
+
+fn smoke_test_decoder_clip(
+    codec: VideoCodec,
+    backend: MediaBackend,
+    width: u32,
+    height: u32,
+    clip: &[u8],
+) -> bool {
+    let Ok(mut dec) = create_decoder(DecoderConfig {
+        codec,
+        backend,
+        width,
+        height,
+        hdr: false,
+    }) else {
+        return false;
+    };
+    matches!(dec.decode(clip, 1_000), Ok(Some(_)))
+}
+
+fn smoke_test_vp9_decoder(backend: MediaBackend) -> bool {
+    let Ok(mut enc) = create_encoder(EncoderConfig {
+        codec: VideoCodec::Vp9,
+        backend: MediaBackend::FfmpegVpx,
+        width: 320,
+        height: 180,
+        fps: 30,
+        bitrate_kbps: 1_500,
+        hdr: false,
+    }) else {
+        return false;
+    };
+    let frame = make_solid_bgra_frame(320, 180, 0);
+    let Ok(Some(pkt)) = enc.encode(&frame, true) else {
+        return false;
+    };
+    smoke_test_decoder_clip(VideoCodec::Vp9, backend, 320, 180, &pkt.data)
+}
+
+pub fn make_solid_bgra_frame(width: u32, height: u32, pts_us: u64) -> CapturedFrame {
+    let stride = width * 4;
+    let mut data = vec![0u8; (stride as usize) * (height as usize)];
+    for px in data.chunks_exact_mut(4) {
+        px[0] = 0x40;
+        px[1] = 0x20;
+        px[2] = 0x10;
+        px[3] = 0xFF;
+    }
+    CapturedFrame::CpuBuffer {
+        width,
+        height,
+        stride,
+        format: CapturePixelFormat::Bgra8Unorm,
+        rotation: CaptureRotation::Identity,
+        pts_us,
+        data,
+    }
+}

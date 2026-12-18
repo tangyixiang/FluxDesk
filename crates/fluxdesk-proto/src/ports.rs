@@ -3,9 +3,6 @@ use serde::{Deserialize, Serialize};
 /// Default UDP port for unified QUIC control + media transport.
 pub const DEFAULT_QUIC_PORT: u16 = 17900;
 
-/// Default TCP port for legacy/control bootstrap handshake if needed alongside QUIC.
-pub const DEFAULT_CONTROL_PORT: u16 = 39800;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PortProtocol {

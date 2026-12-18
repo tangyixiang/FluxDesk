@@ -17,9 +17,9 @@ pub use identity::{
     DeviceIdentity, TlsIdentityMaterial, device_id_from_cert_der, device_id_from_public_key,
 };
 pub use messages::{
-    ChromaSubsampling, ClipboardPayload, ControlMessage, CursorShapeUpdate, DisplayInfo,
-    InputEvent, MediaCapabilityAnswer, MediaCapabilityOffer, NodeCapabilities, OsKind,
-    PROTOCOL_VERSION, RuntimeVersions, StreamReconfig, StreamRequestSpec, TelemetryStats,
-    VideoCodec, VideoCodecCap,
+    ClipboardPayload, CodecCapability, ControlMessage, CursorShapeUpdate, DisplayInfo,
+    FallbackReason, InputEvent, MediaBackend, MediaCapabilities, NodeCapabilities, OsKind,
+    PROTOCOL_VERSION, RuntimeVersions, StreamProfile, StreamRequestSpec, TelemetryStats,
+    VideoCodec,
 };
-pub use ports::{DEFAULT_CONTROL_PORT, DEFAULT_QUIC_PORT, PortProtocol, PortRule};
+pub use ports::{DEFAULT_QUIC_PORT, PortProtocol, PortRule};

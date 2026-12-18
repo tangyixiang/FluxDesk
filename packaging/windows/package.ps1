@@ -15,6 +15,21 @@ New-Item -ItemType Directory -Force -Path (Join-Path $DistDir "runtime\easytier"
 Copy-Item (Join-Path $RootDir "target\release\fluxdesk-gpui.exe") $DistDir
 Copy-Item (Join-Path $RootDir "target\release\fluxdesk-cli.exe") $DistDir
 
+$FfmpegDir = if ($env:FFMPEG_DIR) { $env:FFMPEG_DIR } else { Join-Path $RootDir "third_party\ffmpeg-lgpl-win64" }
+$FfmpegBinDir = Join-Path $FfmpegDir "bin"
+if (-not (Test-Path $FfmpegBinDir)) {
+    throw "FFmpeg LGPL bin directory missing: $FfmpegBinDir. Set FFMPEG_DIR or run scripts/windows/build-ffmpeg-lgpl.ps1."
+}
+$FfmpegDlls = Get-ChildItem -Path $FfmpegBinDir -Filter "*.dll" -File
+$HasAvcodec = $FfmpegDlls | Where-Object { $_.Name -like "avcodec-*.dll" }
+$HasAvutil = $FfmpegDlls | Where-Object { $_.Name -like "avutil-*.dll" }
+if (-not $HasAvcodec -or -not $HasAvutil) {
+    throw "Required FFmpeg LGPL DLLs (avcodec-*.dll / avutil-*.dll) missing in $FfmpegBinDir"
+}
+foreach ($Dll in $FfmpegDlls) {
+    Copy-Item $Dll.FullName $DistDir -Force
+}
+
 $EasyTierVersion = "v2.6.4"
 $EasyTierUrl = "https://github.com/EasyTier/EasyTier/releases/download/$EasyTierVersion/easytier-windows-x86_64-$EasyTierVersion.zip"
 $EasyTierOut = Join-Path $DistDir "runtime\easytier"

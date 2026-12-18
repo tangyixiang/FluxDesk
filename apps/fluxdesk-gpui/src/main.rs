@@ -69,7 +69,43 @@ fn open_or_focus_main_window(backend: BackendHandle, keep_alive_in_tray: bool, c
     cx.activate(true);
 }
 
+fn maybe_run_probe_subprocess() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == "--probe-codecs") {
+        return None;
+    }
+    let mut out_path: Option<std::path::PathBuf> = None;
+    let mut backend_filter = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--out" if idx + 1 < args.len() => {
+                out_path = Some(std::path::PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--backend" if idx + 1 < args.len() => {
+                backend_filter = fluxdesk_core::parse_codec_backend_name(&args[idx + 1]);
+                idx += 2;
+            }
+            _ => idx += 1,
+        }
+    }
+    let Some(out) = out_path else {
+        return Some(2);
+    };
+    match fluxdesk_core::run_codec_probe_cli(&out, backend_filter) {
+        Ok(()) => Some(0),
+        Err(err) => {
+            eprintln!("codec probe failed: {err:#}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
+    if let Some(code) = maybe_run_probe_subprocess() {
+        std::process::exit(code);
+    }
     let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
 
     let backend = BackendHandle::spawn().expect("failed to initialize FluxDesk backend engine");

@@ -5,26 +5,27 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use fluxdesk_codec::probe_supported_codecs;
+use fluxdesk_codec::{create_encoder, load_or_probe_capabilities};
 use fluxdesk_platform::{
     DisplayManager, FluxDeskPaths, PermissionCheck, SecretStore, check_permissions,
     local_ipv4_addresses, machine_hostname, recover_displays_if_sentinel_present,
 };
 use fluxdesk_proto::{
-    ChromaSubsampling, ControlMessage, DeviceIdentity, MediaCapabilityAnswer, MediaCapabilityOffer,
-    NodeCapabilities, OsKind, RuntimeVersions, StreamRequestSpec, VideoCodec, VideoCodecCap,
+    CodecCapability, ControlMessage, DeviceIdentity, MediaCapabilities, NodeCapabilities, OsKind,
+    RuntimeVersions, StreamProfile, StreamRequestSpec,
 };
 use tokio::sync::{broadcast, oneshot};
 use tracing::{info, warn};
 
 use crate::config::{AppConfig, StreamPreset};
-use crate::control::{ControlServer, ControlServerHooks, TransferRecord};
+use crate::control::TransferRecord;
 use crate::discovery::{DeviceSnapshot, LanDiscovery, merge_discovered_devices};
 use crate::identity_store::{load_existing_identity, load_or_create_identity};
 use crate::mux::{
     CloseReason, DEFAULT_RECONNECT_GRACE, HostSessionCoordinator, QuicServer, ReliableChannelKind,
     UnifiedQuicSession, receive_file_over_quic, send_file_on_quic_conn,
 };
+use crate::negotiation::build_profile_ladder;
 use crate::pipeline::{
     CursorShapeSink, DecodedFrameSink, HostPipelineParams, spawn_host_media_pipeline,
 };
@@ -43,6 +44,14 @@ pub enum EngineEvent {
     StatusMessage(String),
 }
 
+#[derive(Clone)]
+struct LastHostNegotiation {
+    tiers: Vec<StreamProfile>,
+    client_caps: NodeCapabilities,
+    client_decoders: Vec<CodecCapability>,
+    spec: StreamRequestSpec,
+}
+
 /// Core orchestration facade coordinating config, discovery, EasyTier sidecar,
 /// unified QUIC control/media endpoints, and active streaming sessions.
 pub struct FluxDeskEngine {
@@ -51,16 +60,14 @@ pub struct FluxDeskEngine {
     pub config: Arc<RwLock<AppConfig>>,
     lan: Option<LanDiscovery>,
     easytier: Option<Arc<Mutex<EasyTierSupervisor>>>,
-    control_server: Option<ControlServer>,
     quic_server: Option<QuicServer>,
     events_tx: broadcast::Sender<EngineEvent>,
     pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
     active_sessions: Arc<Mutex<usize>>,
-    prepared_streams: Arc<Mutex<HashMap<String, MediaCapabilityAnswer>>>,
     host_coordinator: Arc<Mutex<HostSessionCoordinator>>,
     active_host_shutdown: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_host_preempt: Arc<Mutex<Option<oneshot::Sender<String>>>>,
-    last_host_negotiated: Arc<Mutex<Option<(MediaCapabilityAnswer, bool)>>>,
+    last_host_negotiated: Arc<Mutex<Option<LastHostNegotiation>>>,
 }
 
 impl FluxDeskEngine {
@@ -77,12 +84,10 @@ impl FluxDeskEngine {
             config: Arc::new(RwLock::new(config)),
             lan: None,
             easytier: None,
-            control_server: None,
             quic_server: None,
             events_tx,
             pending_pairs: Arc::new(Mutex::new(HashMap::new())),
             active_sessions: Arc::new(Mutex::new(0)),
-            prepared_streams: Arc::new(Mutex::new(HashMap::new())),
             host_coordinator: Arc::new(Mutex::new(HostSessionCoordinator::new())),
             active_host_shutdown: Arc::new(Mutex::new(None)),
             active_host_preempt: Arc::new(Mutex::new(None)),
@@ -173,9 +178,6 @@ impl FluxDeskEngine {
         let cfg = self.config.read().unwrap().clone();
         let hostname = self.local_hostname();
 
-        if let Some(old_server) = self.control_server.take() {
-            old_server.shutdown().await;
-        }
         if let Some(old_quic) = self.quic_server.take() {
             old_quic.shutdown().await;
         }
@@ -186,13 +188,11 @@ impl FluxDeskEngine {
             self.identity.device_id(),
             &hostname,
             OsKind::current(),
-            cfg.host.control_port,
             cfg.host.quic_port,
             cfg.host.enabled,
         )?;
         self.lan = Some(lan);
 
-        self.start_control_server(&cfg, &hostname).await?;
         if cfg.host.enabled {
             let device_id_for_quic = self.identity.device_id().to_string();
             let config_for_quic = Arc::clone(&self.config);
@@ -205,9 +205,7 @@ impl FluxDeskEngine {
             let events_for_quic = self.events_tx.clone();
             let state_dir_for_quic = self.paths.config_dir.clone();
             let transfers_dir_for_quic = self.paths.transfers_dir.clone();
-            let take_over = cfg.host.take_over_if_busy;
-            let initial_privacy = cfg.host.enable_privacy_screen;
-            let prefer_direct_hw = cfg.host.prefer_direct_hw_encoders;
+            let take_over_cfg = Arc::clone(&self.config);
             let quic_port_cfg = cfg.host.quic_port;
             let caps_builder = Arc::new({
                 let dev_id = device_id_for_quic.clone();
@@ -234,6 +232,16 @@ impl FluxDeskEngine {
                     let state_dir = state_dir_for_quic.clone();
                     let transfers_dir = transfers_dir_for_quic.clone();
                     let local_caps = caps_for_handler();
+                    let (take_over, initial_privacy, host_compat_mode) = take_over_cfg
+                        .read()
+                        .map(|c| {
+                            (
+                                c.host.take_over_if_busy,
+                                c.host.enable_privacy_screen,
+                                c.host.compat_mode,
+                            )
+                        })
+                        .unwrap_or((true, false, false));
                     tokio::spawn(async move {
                         handle_incoming_quic_session(
                             sess,
@@ -241,7 +249,7 @@ impl FluxDeskEngine {
                             quic_port_cfg,
                             take_over,
                             initial_privacy,
-                            prefer_direct_hw,
+                            host_compat_mode,
                             coord,
                             shutdown_slot,
                             preempt_slot,
@@ -309,12 +317,7 @@ impl FluxDeskEngine {
             .map(LanDiscovery::snapshot)
             .unwrap_or_default();
         let et_peers = self.easytier_peers();
-        let default_ctrl_port = self
-            .config
-            .read()
-            .map(|c| c.host.control_port)
-            .unwrap_or(39800);
-        let devices = merge_discovered_devices(lan_peers, et_peers.clone(), default_ctrl_port);
+        let devices = merge_discovered_devices(lan_peers, et_peers.clone());
         (et_peers, devices)
     }
 
@@ -446,55 +449,6 @@ impl FluxDeskEngine {
         .await
     }
 
-    async fn start_control_server(&mut self, cfg: &AppConfig, hostname: &str) -> Result<()> {
-        let pending_pairs = Arc::clone(&self.pending_pairs);
-        let events_tx = self.events_tx.clone();
-        let transfer_events_tx = self.events_tx.clone();
-        let config_for_caps = Arc::clone(&self.config);
-        let device_id_for_caps = self.identity.device_id().to_string();
-        let versions_snapshot = self.runtime_versions();
-
-        let prepared_streams = Arc::clone(&self.prepared_streams);
-        let hooks = Arc::new(ControlServerHooks {
-            network_name: cfg.easytier.network_name.clone(),
-            network_secret: cfg.easytier.network_secret.clone(),
-            transfers_dir: self.paths.transfers_dir.clone(),
-            auto_virtual_display: cfg.host.auto_virtual_display,
-            capabilities: Arc::new(move || {
-                build_capabilities_live(
-                    &device_id_for_caps,
-                    &config_for_caps,
-                    versions_snapshot.clone(),
-                )
-            }),
-            on_pair_approval: Arc::new(move |request_id, controller_name, pin| {
-                let (tx, rx) = oneshot::channel();
-                if let Ok(mut map) = pending_pairs.lock() {
-                    map.insert(request_id.clone(), tx);
-                }
-                let _ = events_tx.send(EngineEvent::PairApprovalNeeded(PendingPairRequest {
-                    request_id,
-                    controller_name,
-                    pin,
-                }));
-                rx
-            }),
-            on_transfer_event: Arc::new(move |rec| {
-                let _ = transfer_events_tx.send(EngineEvent::TransferUpdated(rec));
-            }),
-            on_stream_prepared: Arc::new(move |peer_id, negotiated| {
-                if let Ok(mut map) = prepared_streams.lock() {
-                    map.insert(peer_id, negotiated);
-                }
-            }),
-        });
-
-        let server =
-            ControlServer::start(&self.identity, hostname, cfg.host.control_port, hooks).await?;
-        self.control_server = Some(server);
-        Ok(())
-    }
-
     pub fn reconnect_easytier(&mut self) -> Result<()> {
         let cfg = self.config.read().unwrap().clone();
         let hostname = self.local_hostname();
@@ -544,10 +498,13 @@ fn build_capabilities_live(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(machine_hostname);
 
-    let media = MediaCapabilityOffer {
-        supported_codecs: probe_supported_codecs(),
+    let codec_cache = load_or_probe_capabilities(None);
+    let media = MediaCapabilities {
+        encoders: codec_cache.encoders,
+        decoders: codec_cache.decoders,
+        hdr_supported: false,
+        audio_opus_frame_ms: 5,
         take_over_if_busy: cfg.host.take_over_if_busy,
-        ..Default::default()
     };
 
     NodeCapabilities {
@@ -555,7 +512,6 @@ fn build_capabilities_live(
         hostname,
         os: OsKind::current(),
         arch: std::env::consts::ARCH.to_string(),
-        control_port: cfg.host.control_port,
         quic_port: cfg.host.quic_port,
         host_enabled: cfg.host.enabled,
         virtual_display_supported: DisplayManager::supports_virtual_display(),
@@ -570,14 +526,14 @@ fn build_capabilities_live(
 async fn handle_incoming_quic_session(
     mut sess: UnifiedQuicSession,
     local_caps: NodeCapabilities,
-    quic_port: u16,
+    _quic_port: u16,
     take_over: bool,
     initial_privacy_screen: bool,
-    prefer_direct_hw_encoders: bool,
+    host_compat_mode: bool,
     coord: Arc<Mutex<HostSessionCoordinator>>,
     shutdown_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     preempt_slot: Arc<Mutex<Option<oneshot::Sender<String>>>>,
-    last_neg: Arc<Mutex<Option<(MediaCapabilityAnswer, bool)>>>,
+    last_neg: Arc<Mutex<Option<LastHostNegotiation>>>,
     pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     state_dir: std::path::PathBuf,
@@ -644,13 +600,42 @@ async fn handle_incoming_quic_session(
                         reason,
                     }).await;
                 }
-                ControlMessage::PrepareStream { session_id, spec } => {
-                    let negotiated = negotiate_media_intersection(&local_caps, &sess.peer_capabilities, &spec, route);
+                ControlMessage::PrepareStream {
+                    session_id,
+                    spec,
+                    client_decoders,
+                    prefer_compat_mode,
+                } => {
+                    let effective_decoders = if client_decoders.is_empty() {
+                        sess.peer_capabilities.media.decoders.clone()
+                    } else {
+                        client_decoders
+                    };
+                    let tiers = build_profile_ladder(
+                        &local_caps,
+                        &sess.peer_capabilities,
+                        &effective_decoders,
+                        &spec,
+                        route,
+                        prefer_compat_mode || host_compat_mode,
+                    );
+                    if tiers.is_empty() {
+                        warn!("rejecting PrepareStream from {peer_name} ({peer_id}): no compatible codec intersection");
+                        let _ = sess
+                            .send_control(&ControlMessage::StreamFailed {
+                                session_id,
+                                reason: "no mutually supported video codec profile".to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                    let negotiated = tiers[0].clone();
+                    let available_tiers = tiers.len();
                     let admit_res = coord.lock().ok().map(|mut c| {
                         let _ = c.tick_grace_expiry(Instant::now());
                         c.admit_controller(&peer_id, &peer_name, route, take_over, Instant::now())
                     });
-                    let Some(Ok((_sid, preempted_by))) = admit_res else {
+                    let Some(Ok((coord_sid, preempted_by))) = admit_res else {
                         warn!("rejecting PrepareStream from {peer_name} ({peer_id}): active session refuses preemption");
                         let _ = sess.send_control(&ControlMessage::StreamFailed {
                             session_id,
@@ -665,7 +650,6 @@ async fn handle_incoming_quic_session(
                                 let _ = tx.send(by_name);
                             }
                         }
-                        // Allow up to 150ms for old pipeline to deliver SessionPreempted cleanly.
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
                     if let Ok(mut prev) = shutdown_slot.lock() {
@@ -674,38 +658,49 @@ async fn handle_incoming_quic_session(
                         }
                     }
 
+                    let client_caps_snapshot = sess.peer_capabilities.clone();
                     if let Ok(mut ln) = last_neg.lock() {
-                        *ln = Some((negotiated.clone(), spec.game_mode));
+                        *ln = Some(LastHostNegotiation {
+                            tiers: tiers.clone(),
+                            client_caps: client_caps_snapshot.clone(),
+                            client_decoders: effective_decoders.clone(),
+                            spec: spec.clone(),
+                        });
                     }
 
                     if let Err(err) = sess.send_control(&ControlMessage::StreamReady {
                         session_id: session_id.clone(),
-                        quic_port,
-                        negotiated: negotiated.clone(),
+                        session_epoch: 1,
+                        active_profile: negotiated.clone(),
+                        available_tiers,
                         virtual_display_id: None,
                     }).await {
                         warn!("failed to send StreamReady to {peer_name} ({peer_id}): {err:#}");
                         if let Ok(mut c) = coord.lock() {
-                            c.close(CloseReason::PeerClosed);
+                            c.close_for(coord_sid, CloseReason::PeerClosed);
                         }
                         return;
                     }
                     info!(
-                        "host launching streaming pipeline for {peer_name} ({peer_id}): session_id={} {:?} {}x{}@{}fps",
+                        "host launching streaming pipeline for {peer_name} ({peer_id}): session_id={} tiers={} {:?} {}x{}@{}fps",
                         session_id,
-                        negotiated.selected_codec.codec,
-                        negotiated.width,
-                        negotiated.height,
+                        available_tiers,
+                        negotiated.codec,
+                        negotiated.encode_width,
+                        negotiated.encode_height,
                         negotiated.fps
                     );
 
                     launch_host_pipeline(
                         sess,
                         session_id,
-                        negotiated,
-                        spec.game_mode,
+                        coord_sid,
+                        tiers,
+                        local_caps,
+                        client_caps_snapshot,
+                        effective_decoders,
+                        spec,
                         initial_privacy_screen,
-                        prefer_direct_hw_encoders,
                         1,
                         route,
                         peer_os,
@@ -722,33 +717,49 @@ async fn handle_incoming_quic_session(
                     let resumed = coord.lock().ok().and_then(|mut c| {
                         c.resume_controller_if_within_grace(&peer_id, route, Instant::now())
                     });
-                    let Some((_sid, next_epoch)) = resumed else {
+                    let Some((coord_sid, next_epoch)) = resumed else {
                         let _ = sess.send_control(&ControlMessage::StreamFailed {
                             session_id,
                             reason: "8s reconnect grace window expired".to_string(),
                         }).await;
                         return;
                     };
-                    let (negotiated, game_mode) = last_neg
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone())
-                        .unwrap_or_else(|| (default_fallback_answer(route), false));
+                    let Some(prev_neg) = last_neg.lock().ok().and_then(|g| g.clone()) else {
+                        let _ = sess.send_control(&ControlMessage::StreamFailed {
+                            session_id,
+                            reason: "no prior negotiated session profile to resume".to_string(),
+                        }).await;
+                        return;
+                    };
+                    if let Ok(mut prev) = shutdown_slot.lock() {
+                        if let Some(old_flag) = prev.take() {
+                            old_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    let active_profile = prev_neg.tiers[0].clone();
+                    let available_tiers = prev_neg.tiers.len();
                     if sess.send_control(&ControlMessage::StreamReady {
                         session_id: session_id.clone(),
-                        quic_port,
-                        negotiated: negotiated.clone(),
+                        session_epoch: next_epoch,
+                        active_profile,
+                        available_tiers,
                         virtual_display_id: None,
                     }).await.is_err() {
+                        if let Ok(mut c) = coord.lock() {
+                            c.close_for(coord_sid, CloseReason::PeerClosed);
+                        }
                         return;
                     }
                     launch_host_pipeline(
                         sess,
                         session_id,
-                        negotiated,
-                        game_mode,
+                        coord_sid,
+                        prev_neg.tiers,
+                        local_caps,
+                        prev_neg.client_caps,
+                        prev_neg.client_decoders,
+                        prev_neg.spec,
                         initial_privacy_screen,
-                        prefer_direct_hw_encoders,
                         next_epoch,
                         route,
                         peer_os,
@@ -771,10 +782,13 @@ async fn handle_incoming_quic_session(
 fn launch_host_pipeline(
     sess: UnifiedQuicSession,
     session_id: String,
-    negotiated: MediaCapabilityAnswer,
-    game_mode: bool,
+    coord_sid: u64,
+    tiers: Vec<StreamProfile>,
+    host_caps: NodeCapabilities,
+    client_caps: NodeCapabilities,
+    client_decoders: Vec<CodecCapability>,
+    spec: StreamRequestSpec,
     initial_privacy_screen: bool,
-    prefer_direct_hw_encoders: bool,
     initial_epoch: u32,
     route: RouteKind,
     peer_os: OsKind,
@@ -798,15 +812,19 @@ fn launch_host_pipeline(
     let on_transfer: Arc<dyn Fn(TransferRecord) + Send + Sync> = Arc::new(move |rec| {
         let _ = events_tx.send(EngineEvent::TransferUpdated(rec));
     });
+    let initial_game_mode = spec.game_mode;
 
     spawn_host_media_pipeline(
         sess,
         HostPipelineParams {
             session_id,
-            negotiated,
-            initial_game_mode: game_mode,
+            tiers,
+            host_caps,
+            client_caps,
+            client_decoders,
+            spec,
+            initial_game_mode,
             initial_privacy_screen,
-            prefer_direct_hw_encoders,
             initial_epoch,
             route,
             peer_os,
@@ -816,16 +834,17 @@ fn launch_host_pipeline(
             preempt_rx: p_rx,
             shutdown,
             on_transfer,
+            encoder_factory: Arc::new(create_encoder),
             on_exit: Box::new(move |clean_end| {
                 if clean_end {
                     if let Ok(mut c) = coord_exit.lock() {
-                        c.close(CloseReason::UserRequested);
+                        c.close_for(coord_sid, CloseReason::UserRequested);
                     }
                 } else {
                     let entered = coord_exit
                         .lock()
                         .ok()
-                        .map(|mut c| c.enter_reconnecting(0, Instant::now()))
+                        .map(|mut c| c.enter_reconnecting_for(coord_sid, 0, Instant::now()))
                         .unwrap_or(false);
                     if entered {
                         let coord_timer = Arc::clone(&coord_exit);
@@ -842,111 +861,14 @@ fn launch_host_pipeline(
     );
 }
 
-fn negotiate_media_intersection(
-    host_caps: &NodeCapabilities,
-    client_caps: &NodeCapabilities,
-    spec: &StreamRequestSpec,
-    route: RouteKind,
-) -> MediaCapabilityAnswer {
-    let want_chroma = if spec.yuv444 {
-        ChromaSubsampling::Yuv444
-    } else {
-        ChromaSubsampling::Yuv420
-    };
-    let client_codecs = &client_caps.media.supported_codecs;
-    let client_supports = |codec: VideoCodec| {
-        client_codecs.is_empty() || client_codecs.iter().any(|c| c.codec == codec)
-    };
-
-    let selected_codec = host_caps
-        .media
-        .supported_codecs
-        .iter()
-        .find(|c| {
-            spec.preferred_codec.is_none_or(|pref| c.codec == pref)
-                && c.chroma == want_chroma
-                && client_supports(c.codec)
-        })
-        .or_else(|| {
-            host_caps
-                .media
-                .supported_codecs
-                .iter()
-                .find(|c| client_supports(c.codec))
-        })
-        .cloned()
-        .unwrap_or(VideoCodecCap {
-            codec: VideoCodec::H264,
-            bit_depth: 8,
-            chroma: ChromaSubsampling::Yuv420,
-            hardware: true,
-        });
-
-    let primary = host_caps
-        .displays
-        .iter()
-        .find(|d| d.is_primary)
-        .or_else(|| host_caps.displays.first());
-    let width = spec
-        .width
-        .unwrap_or_else(|| primary.map(|d| d.width).unwrap_or(1920))
-        .min(host_caps.media.max_width.max(1920));
-    let height = spec
-        .height
-        .unwrap_or_else(|| primary.map(|d| d.height).unwrap_or(1080))
-        .min(host_caps.media.max_height.max(1080));
-    let fps = (spec.fps.unwrap_or(60) as u16).min(host_caps.media.max_fps.max(60));
-    let mtu = match route {
-        RouteKind::LanDirect => 1452,
-        RouteKind::EasyTierP2p | RouteKind::EasyTierRelay | RouteKind::Offline => 1260,
-    };
-
-    let audio_opus_frame_ms = if !spec.enable_audio {
-        0
-    } else if matches!(route, RouteKind::LanDirect) {
-        5
-    } else {
-        10
-    };
-
-    MediaCapabilityAnswer {
-        selected_codec,
-        width,
-        height,
-        fps,
-        bitrate_kbps: spec.bitrate_kbps.clamp(1_000, 150_000),
-        hdr: spec.hdr && host_caps.media.hdr_supported && client_caps.media.hdr_supported,
-        audio_opus_frame_ms,
-        mtu,
-    }
-}
-
-fn default_fallback_answer(route: RouteKind) -> MediaCapabilityAnswer {
-    MediaCapabilityAnswer {
-        selected_codec: VideoCodecCap {
-            codec: VideoCodec::H264,
-            bit_depth: 8,
-            chroma: ChromaSubsampling::Yuv420,
-            hardware: true,
-        },
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        bitrate_kbps: 25_000,
-        hdr: false,
-        audio_opus_frame_ms: 5,
-        mtu: match route {
-            RouteKind::LanDirect => 1452,
-            RouteKind::EasyTierP2p | RouteKind::EasyTierRelay | RouteKind::Offline => 1260,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mux::{QuicPathProfile, connect_quic_session};
+    use crate::pipeline::{ClientPipelineParams, StreamPhase, StreamUiState};
+    use fluxdesk_proto::{MediaBackend, VideoCodec};
     use std::net::SocketAddr;
+    use tokio::sync::watch;
 
     fn test_capabilities(device_id: &str, name: &str) -> NodeCapabilities {
         NodeCapabilities {
@@ -954,22 +876,50 @@ mod tests {
             hostname: name.to_string(),
             os: OsKind::current(),
             arch: std::env::consts::ARCH.to_string(),
-            control_port: 0,
             quic_port: 0,
             host_enabled: true,
             virtual_display_supported: false,
             displays: Vec::new(),
-            media: MediaCapabilityOffer {
-                supported_codecs: vec![VideoCodecCap {
+            media: MediaCapabilities {
+                encoders: vec![CodecCapability {
                     codec: VideoCodec::H264,
-                    bit_depth: 8,
-                    chroma: ChromaSubsampling::Yuv420,
-                    hardware: true,
+                    backend: MediaBackend::FfmpegNvenc,
+                    is_hardware: true,
+                    max_width: 3840,
+                    max_height: 2160,
+                    max_fps: 60,
+                    priority: 20,
+                }],
+                decoders: vec![CodecCapability {
+                    codec: VideoCodec::H264,
+                    backend: MediaBackend::FfmpegD3d11va,
+                    is_hardware: true,
+                    max_width: 3840,
+                    max_height: 2160,
+                    max_fps: 60,
+                    priority: 20,
                 }],
                 ..Default::default()
             },
             lan_addrs: vec!["127.0.0.1".to_string()],
             versions: RuntimeVersions::default(),
+        }
+    }
+
+    fn test_spec() -> StreamRequestSpec {
+        StreamRequestSpec {
+            display_id: None,
+            width: Some(1280),
+            height: Some(720),
+            fps: Some(60),
+            bitrate_kbps: 15_000,
+            preferred_codec: Some(VideoCodec::H264),
+            hdr: false,
+            yuv444: false,
+            game_mode: false,
+            use_virtual_display: false,
+            enable_clipboard_sync: false,
+            enable_audio: false,
         }
     }
 
@@ -1005,37 +955,49 @@ mod tests {
         .expect("start loopback QuicServer");
         let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), srv.listen_addr().port());
 
+        let host_caps_handle = host_caps.clone();
         let server_task = tokio::spawn(async move {
             let mut sess = sess_rx
                 .await
                 .expect("authenticate client mTLS + HMAC without prior pairing");
             let msg = sess.recv_control().await.expect("recv PrepareStream");
-            let ControlMessage::PrepareStream { session_id, spec } = msg else {
+            let ControlMessage::PrepareStream {
+                session_id,
+                spec,
+                client_decoders,
+                prefer_compat_mode,
+            } = msg
+            else {
                 panic!("unexpected first message: {msg:?}");
             };
-            let negotiated = negotiate_media_intersection(
-                &host_caps,
+            let tiers = build_profile_ladder(
+                &host_caps_handle,
                 &sess.peer_capabilities,
+                &client_decoders,
                 &spec,
                 RouteKind::LanDirect,
+                prefer_compat_mode,
             );
+            let negotiated = tiers[0].clone();
             sess.send_control(&ControlMessage::StreamReady {
                 session_id,
-                quic_port: addr.port(),
-                negotiated,
+                session_epoch: 1,
+                active_profile: negotiated,
+                available_tiers: tiers.len(),
                 virtual_display_id: None,
             })
             .await
             .expect("send StreamReady");
-            sess
+            (sess, tiers, spec, client_decoders)
         });
 
+        let client_decoders = client_caps.media.decoders.clone();
         let (_ep, mut client_sess) = connect_quic_session(
             &client_id,
             Some(host_id.device_id().to_string()),
             addr,
             QuicPathProfile::LanDirect,
-            client_caps,
+            client_caps.clone(),
             "loopback-net",
             "loopback-secret",
         )
@@ -1046,35 +1008,30 @@ mod tests {
         client_sess
             .send_control(&ControlMessage::PrepareStream {
                 session_id: session_id.clone(),
-                spec: StreamRequestSpec {
-                    display_id: None,
-                    width: Some(1280),
-                    height: Some(720),
-                    fps: Some(60),
-                    bitrate_kbps: 15_000,
-                    preferred_codec: Some(VideoCodec::H264),
-                    hdr: false,
-                    yuv444: false,
-                    game_mode: false,
-                    use_virtual_display: false,
-                    enable_clipboard_sync: false,
-                    enable_audio: false,
-                },
+                spec: test_spec(),
+                client_decoders,
+                prefer_compat_mode: false,
             })
             .await
             .expect("send PrepareStream");
 
         let ready = client_sess.recv_control().await.expect("recv StreamReady");
-        let ControlMessage::StreamReady { negotiated, .. } = ready else {
+        let ControlMessage::StreamReady {
+            session_epoch,
+            active_profile: negotiated,
+            available_tiers,
+            ..
+        } = ready
+        else {
             panic!("unexpected response to PrepareStream: {ready:?}");
         };
 
-        let host_sess = server_task.await.expect("server handshake task");
+        let (host_sess, tiers, spec, negotiated_decoders) =
+            server_task.await.expect("server handshake task");
 
-        // Verify bidirectional Stream 0/1 keepalive without prior pairing unconditionally.
         let (events_tx, _) = broadcast::channel(8);
         let coord = Arc::new(Mutex::new(HostSessionCoordinator::new()));
-        coord
+        let (coord_sid, _) = coord
             .lock()
             .unwrap()
             .admit_controller(
@@ -1096,8 +1053,6 @@ mod tests {
         )
         .is_ok();
         if !capture_permitted {
-            // In restricted/sandboxed sessions without desktop capture rights (0x80070005),
-            // still verify the QUIC session stays live across Stream 0/1 message exchange until EndStream.
             let mut host_sess = host_sess;
             let mut client_sess = client_sess;
             client_sess
@@ -1123,15 +1078,19 @@ mod tests {
         let preempt_slot = Arc::new(Mutex::new(None));
         let temp_dir = std::env::temp_dir().join(format!("fluxdesk-loopback-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
+        let host_client_caps = host_sess.peer_capabilities.clone();
 
         launch_host_pipeline(
             host_sess,
             session_id.clone(),
-            negotiated.clone(),
+            coord_sid,
+            tiers,
+            host_caps,
+            host_client_caps,
+            negotiated_decoders,
+            spec,
             false,
-            false,
-            true,
-            1,
+            session_epoch,
             RouteKind::LanDirect,
             OsKind::current(),
             "client-loopback".to_string(),
@@ -1150,21 +1109,32 @@ mod tests {
         let preempted = Arc::new(AtomicBool::new(false));
         let hud_stats = Arc::new(Mutex::new(crate::pipeline::LiveStreamHudStats::default()));
         let audio_muted = Arc::new(AtomicBool::new(false));
+        let (ui_state_tx, _ui_state_rx) = watch::channel(StreamUiState::initial(
+            StreamPhase::Negotiating,
+            session_epoch,
+            available_tiers,
+            &negotiated,
+        ));
 
         let client_task = crate::pipeline::spawn_client_media_pipeline(
             client_sess,
-            negotiated,
-            RouteKind::LanDirect,
+            ClientPipelineParams::new(
+                negotiated,
+                session_epoch,
+                available_tiers,
+                RouteKind::LanDirect,
+                session_id.clone(),
+                Arc::new(|_frame| Ok(())),
+                Arc::new(|_cursor| {}),
+                hud_stats,
+                audio_muted,
+                Arc::clone(&ended),
+                Arc::clone(&preempted),
+                ui_state_tx,
+            ),
             input_rx,
             ctrl_cmd_rx,
             clip_rx,
-            session_id.clone(),
-            Arc::new(|_frame| {}),
-            Arc::new(|_cursor| {}),
-            hud_stats,
-            audio_muted,
-            Arc::clone(&ended),
-            Arc::clone(&preempted),
         );
 
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1215,7 +1185,7 @@ mod tests {
             Some(host_id.device_id().to_string()),
             addr,
             QuicPathProfile::LanDirect,
-            client_caps,
+            client_caps.clone(),
             "cursor-net",
             "cursor-secret",
         )
@@ -1233,23 +1203,42 @@ mod tests {
         let cursor_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let cursor_count_sink = Arc::clone(&cursor_count);
 
-        let negotiated = default_fallback_answer(RouteKind::LanDirect);
+        let tiers = build_profile_ladder(
+            &host_caps,
+            &client_caps,
+            &client_caps.media.decoders,
+            &test_spec(),
+            RouteKind::LanDirect,
+            false,
+        );
+        let negotiated = tiers[0].clone();
+        let (ui_state_tx, _ui_state_rx) = watch::channel(StreamUiState::initial(
+            StreamPhase::Negotiating,
+            1,
+            tiers.len(),
+            &negotiated,
+        ));
         let client_task = crate::pipeline::spawn_client_media_pipeline(
             client_sess,
-            negotiated,
-            RouteKind::LanDirect,
+            ClientPipelineParams::new(
+                negotiated,
+                1,
+                tiers.len(),
+                RouteKind::LanDirect,
+                "cursor-cancel-safety".to_string(),
+                Arc::new(|_| Ok(())),
+                Arc::new(move |_| {
+                    cursor_count_sink.fetch_add(1, Ordering::Relaxed);
+                }),
+                hud_stats,
+                audio_muted,
+                Arc::clone(&ended),
+                Arc::clone(&preempted),
+                ui_state_tx,
+            ),
             input_rx,
             ctrl_cmd_rx,
             clip_rx,
-            "cursor-cancel-safety".to_string(),
-            Arc::new(|_| {}),
-            Arc::new(move |_| {
-                cursor_count_sink.fetch_add(1, Ordering::Relaxed);
-            }),
-            hud_stats,
-            audio_muted,
-            Arc::clone(&ended),
-            Arc::clone(&preempted),
         );
 
         // Hammer client select loop concurrently with datagrams + 64x64 zero-padded RGBA cursors.
@@ -1291,41 +1280,5 @@ mod tests {
         });
         let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
         drop(srv);
-    }
-
-    #[test]
-    fn negotiate_media_intersection_avoids_undecodable_hevc() {
-        let mut host_caps = test_capabilities("host-1", "host");
-        host_caps.media.supported_codecs = vec![
-            VideoCodecCap {
-                codec: VideoCodec::Hevc,
-                bit_depth: 8,
-                chroma: ChromaSubsampling::Yuv420,
-                hardware: true,
-            },
-            VideoCodecCap {
-                codec: VideoCodec::H264,
-                bit_depth: 8,
-                chroma: ChromaSubsampling::Yuv420,
-                hardware: true,
-            },
-        ];
-        let client_caps = test_capabilities("client-1", "client");
-        let spec = StreamRequestSpec {
-            display_id: None,
-            width: None,
-            height: None,
-            fps: None,
-            bitrate_kbps: 25_000,
-            preferred_codec: None,
-            hdr: false,
-            yuv444: false,
-            game_mode: false,
-            use_virtual_display: true,
-            enable_clipboard_sync: true,
-            enable_audio: true,
-        };
-        let answer = negotiate_media_intersection(&host_caps, &client_caps, &spec, RouteKind::EasyTierP2p);
-        assert_eq!(answer.selected_codec.codec, VideoCodec::H264);
     }
 }

@@ -17,7 +17,6 @@ pub struct DeviceSnapshot {
     pub virtual_ipv4: Option<String>,
     pub lat_ms: Option<f64>,
     pub loss_rate: Option<String>,
-    pub control_port: u16,
     pub quic_port: u16,
     pub host_enabled: bool,
 }
@@ -27,7 +26,6 @@ pub struct DeviceSnapshot {
 pub fn merge_discovered_devices(
     lan_peers: Vec<LanPeerRecord>,
     et_peers: Vec<EasyTierPeer>,
-    default_ctrl_port: u16,
 ) -> Vec<DeviceSnapshot> {
     let mut merged: HashMap<String, DeviceSnapshot> = HashMap::new();
 
@@ -43,7 +41,6 @@ pub fn merge_discovered_devices(
                 virtual_ipv4: None,
                 lat_ms: None,
                 loss_rate: None,
-                control_port: lp.control_port,
                 quic_port: lp.quic_port,
                 host_enabled: lp.host_enabled,
             },
@@ -81,7 +78,6 @@ pub fn merge_discovered_devices(
                     virtual_ipv4: Some(virtual_ip),
                     lat_ms: ep.lat_ms,
                     loss_rate: Some(ep.loss_rate),
-                    control_port: default_ctrl_port,
                     quic_port: DEFAULT_QUIC_PORT,
                     host_enabled: true,
                 },
@@ -140,7 +136,7 @@ mod tests {
             },
         ];
 
-        let merged = merge_discovered_devices(Vec::new(), et, 39800);
+        let merged = merge_discovered_devices(Vec::new(), et);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].hostname, "PeerB");
         assert_eq!(merged[0].virtual_ipv4.as_deref(), Some("10.126.126.2"));
@@ -154,7 +150,6 @@ mod tests {
             hostname: "Win11".to_string(),
             os: OsKind::Windows,
             ipv4: "192.168.1.42".to_string(),
-            control_port: 39800,
             quic_port: 17900,
             host_enabled: true,
         }];
@@ -173,7 +168,7 @@ mod tests {
             version: "2.6.4".to_string(),
         }];
 
-        let merged = merge_discovered_devices(lan, et, 39800);
+        let merged = merge_discovered_devices(lan, et);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].route, RouteKind::LanDirect);
         assert_eq!(merged[0].lan_ipv4.as_deref(), Some("192.168.1.42"));
@@ -213,7 +208,7 @@ mod tests {
                 version: "2.6.4".to_string(),
             },
         ];
-        let merged = merge_discovered_devices(Vec::new(), et, 39800);
+        let merged = merge_discovered_devices(Vec::new(), et);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].hostname, "DESKTOP-N9568O6");
     }

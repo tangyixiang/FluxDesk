@@ -28,7 +28,7 @@ impl FluxDeskApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(120))
                     .await;
                 let keep_going = this.update(cx, |app, cx| {
                     app.maybe_open_stream_window(cx);
@@ -69,8 +69,8 @@ impl FluxDeskApp {
         self.opened_stream_session_id = Some(meta.session_id.clone());
 
         let backend = self.backend.clone();
-        let win_w = meta.negotiated.width.clamp(960, 1440) as f32;
-        let win_h = meta.negotiated.height.clamp(600, 900) as f32;
+        let win_w = meta.negotiated.capture_width.clamp(960, 1440) as f32;
+        let win_h = meta.negotiated.capture_height.clamp(600, 900) as f32;
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

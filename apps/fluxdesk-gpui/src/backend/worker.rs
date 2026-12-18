@@ -233,12 +233,15 @@ async fn dispatch_command(
             let stream_slot = Arc::clone(active_stream);
             let bridge = Arc::clone(stream_bridge);
             tokio::spawn(async move {
+                if let Some(mut prev) = stream_slot.lock().ok().and_then(|mut g| g.take()) {
+                    bridge.set_active_meta(None);
+                    prev.close().await;
+                }
                 let name = device.hostname.clone();
                 set_status(&snap, format!("正在协商并连接 {name}..."));
                 let bridge_frame = Arc::clone(&bridge);
-                let frame_sink: fluxdesk_core::DecodedFrameSink = Arc::new(move |frame| {
-                    bridge_frame.emit_frame(&frame);
-                });
+                let frame_sink: fluxdesk_core::DecodedFrameSink =
+                    Arc::new(move |frame| bridge_frame.emit_frame(&frame));
                 let bridge_cursor = Arc::clone(&bridge);
                 let cursor_sink: fluxdesk_core::CursorShapeSink = Arc::new(move |shape| {
                     bridge_cursor.emit_cursor(shape);
@@ -265,9 +268,9 @@ async fn dispatch_command(
                 };
                 match res {
                     Ok((session, game_mode, scale_mode)) => {
-                        let codec = session.negotiated.selected_codec.codec;
-                        let w = session.negotiated.width;
-                        let h = session.negotiated.height;
+                        let codec = session.negotiated.codec;
+                        let w = session.negotiated.encode_width;
+                        let h = session.negotiated.encode_height;
                         let fps = session.negotiated.fps;
                         let session_id = session.session_id.clone();
                         let route_label = route_kind_label(session.endpoint.route);
@@ -281,6 +284,7 @@ async fn dispatch_command(
                             input_tx: session.input_tx.clone(),
                             ctrl_cmd_tx: session.ctrl_cmd_tx.clone(),
                             hud_stats: Arc::clone(&session.hud_stats),
+                            ui_state: session.ui_state.clone(),
                             audio_muted: Arc::clone(&session.audio_muted),
                         }));
                         if let Ok(mut g) = stream_slot.lock() {
@@ -304,15 +308,18 @@ async fn dispatch_command(
             });
         }
         BackendCommand::DisconnectStream => {
-            if let Ok(mut g) = active_stream.lock() {
-                *g = None;
-            }
+            let prev = active_stream.lock().ok().and_then(|mut g| g.take());
             stream_bridge.set_active_meta(None);
             if let Ok(mut s) = snapshot.lock() {
                 s.active_stream_device = None;
                 s.active_stream_session_id = None;
                 s.status_message = Some("已断开远程串流会话".to_string());
                 s.revision = s.revision.wrapping_add(1);
+            }
+            if let Some(mut session) = prev {
+                tokio::spawn(async move {
+                    session.close().await;
+                });
             }
         }
         BackendCommand::PairDevice(device) => {
@@ -480,9 +487,8 @@ fn reconcile_active_stream_route(
     let flag = Arc::clone(promoting_lan);
     tokio::spawn(async move {
         let bridge_frame = Arc::clone(&bridge);
-        let frame_sink: fluxdesk_core::DecodedFrameSink = Arc::new(move |frame| {
-            bridge_frame.emit_frame(&frame);
-        });
+        let frame_sink: fluxdesk_core::DecodedFrameSink =
+            Arc::new(move |frame| bridge_frame.emit_frame(&frame));
         let bridge_cursor = Arc::clone(&bridge);
         let cursor_sink: fluxdesk_core::CursorShapeSink = Arc::new(move |shape| {
             bridge_cursor.emit_cursor(shape);
@@ -508,6 +514,7 @@ fn reconcile_active_stream_route(
                 input_tx: new_session.input_tx.clone(),
                 ctrl_cmd_tx: new_session.ctrl_cmd_tx.clone(),
                 hud_stats: Arc::clone(&new_session.hud_stats),
+                ui_state: new_session.ui_state.clone(),
                 audio_muted: Arc::clone(&new_session.audio_muted),
             }));
             // Atomic swap drops the old EasyTier session & tears down its UDP port-forward.

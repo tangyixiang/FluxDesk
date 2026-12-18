@@ -7,9 +7,20 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 fluxdesk-capture = { path = "../fluxdesk-capture" }
+fluxdesk-platform = { path = "../fluxdesk-platform" }
 fluxdesk-proto = { path = "../fluxdesk-proto" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+clap.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = [
@@ -19,9 +30,4 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_Media_MediaFoundation",
-    "Win32_System_Com",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Ole",
-    "Win32_System_Variant",
 ] }

@@ -66,14 +66,6 @@ impl ForwardSessionGuard {
         }
     }
 
-    pub fn open_single_tcp(
-        backend: Arc<Mutex<dyn PortForwardBackend>>,
-        remote_virtual_ip: &str,
-        remote_port: u16,
-    ) -> Result<(Self, String)> {
-        Self::open_single(backend, PortProtocol::Tcp, remote_virtual_ip, remote_port)
-    }
-
     /// Opens a single UDP forward rule (`udp://127.0.0.1:<local>/<peer_vip>:<quic_port>`)
     /// carrying the unified QUIC control + media connection over EasyTier `--no-tun`.
     pub fn open_single_udp(

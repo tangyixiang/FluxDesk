@@ -2,8 +2,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fluxdesk_core::{LiveStreamHudStats, RouteKind, VideoScaleMode, gpui_key_to_hid_usage};
-use fluxdesk_proto::{ControlMessage, InputEvent};
+use fluxdesk_core::{
+    LiveStreamHudStats, RouteKind, StreamPhase, StreamUiState, VideoScaleMode, backend_cli_name,
+    gpui_key_to_hid_usage,
+};
+use fluxdesk_proto::{ControlMessage, InputEvent, MediaBackend, VideoCodec};
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{info, warn};
@@ -42,6 +45,28 @@ pub struct StreamViewport {
     last_modifiers: Modifiers,
     last_hud_fingerprint: (u32, u32, u32, u32, u32, u32, u16, u32),
     hud: LiveStreamHudStats,
+    last_ui_fingerprint: UiFingerprint,
+    ui_state: StreamUiState,
+    diag_overlay_visible: bool,
+    diag_copied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UiFingerprint {
+    phase: u8,
+    session_epoch: u32,
+    tier_index: usize,
+    total_tiers: usize,
+    codec: u8,
+    capture_size: (u32, u32),
+    encode_size: (u32, u32),
+    fps: u16,
+    host_backend: u8,
+    client_backend: u8,
+    overlay_visible: bool,
+    last_error: Option<String>,
+    rx_fps: u16,
+    render_fps: u16,
 }
 
 const RES_OPTIONS: &[(&str, Option<(u32, u32)>)] = &[
@@ -58,6 +83,84 @@ const SCALE_OPTIONS: &[(&str, VideoScaleMode)] = &[
     ("铺满画面", VideoScaleMode::Cover),
     ("拉伸填充", VideoScaleMode::Stretch),
 ];
+
+fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
+    let phase = match st.phase {
+        StreamPhase::Connecting => 0,
+        StreamPhase::Negotiating => 1,
+        StreamPhase::ProbingFirstFrame => 2,
+        StreamPhase::Streaming => 3,
+        StreamPhase::Reconfiguring => 4,
+        StreamPhase::Error => 5,
+    };
+    let codec = match st.codec {
+        VideoCodec::Hevc => 0,
+        VideoCodec::H264 => 1,
+        VideoCodec::Vp9 => 2,
+    };
+    let backend_code = |b: MediaBackend| -> u8 {
+        match b {
+            MediaBackend::FfmpegNvenc => 0,
+            MediaBackend::FfmpegAmf => 1,
+            MediaBackend::FfmpegQsv => 2,
+            MediaBackend::FfmpegOpenH264 => 3,
+            MediaBackend::FfmpegVpx => 4,
+            MediaBackend::FfmpegD3d11va => 5,
+            MediaBackend::FfmpegSw => 6,
+            MediaBackend::MacosVt => 7,
+        }
+    };
+    let (rx_fps, render_fps) = if overlay_visible {
+        (st.rx_fps, st.render_fps)
+    } else {
+        (0, 0)
+    };
+    UiFingerprint {
+        phase,
+        session_epoch: st.session_epoch,
+        tier_index: st.tier_index,
+        total_tiers: st.total_tiers,
+        codec,
+        capture_size: st.capture_size,
+        encode_size: st.encode_size,
+        fps: st.fps,
+        host_backend: backend_code(st.host_backend),
+        client_backend: backend_code(st.client_backend),
+        overlay_visible,
+        last_error: st.last_error.clone(),
+        rx_fps,
+        render_fps,
+    }
+}
+
+fn should_show_diagnostic_overlay(st: &StreamUiState) -> bool {
+    st.phase != StreamPhase::Streaming || st.last_frame_age_ms > 1500
+}
+
+fn format_diagnostic_report(meta: &ActiveStreamMeta, st: &StreamUiState) -> String {
+    let err = st.last_error.as_deref().unwrap_or("-");
+    format!(
+        "session={} device={} route={}\nphase={:?} epoch={} tier={}/{}\ncodec={:?} capture={}x{} encode={}x{}\nhost_backend={} client_backend={}\nrx_fps={} render_fps={} frame_age_ms={}\nlast_error={}",
+        meta.session_id,
+        meta.device.hostname,
+        meta.route_label,
+        st.phase,
+        st.session_epoch,
+        st.tier_index + 1,
+        st.total_tiers,
+        st.codec,
+        st.capture_size.0,
+        st.capture_size.1,
+        st.encode_size.0,
+        st.encode_size.1,
+        backend_cli_name(st.host_backend),
+        backend_cli_name(st.client_backend),
+        st.rx_fps,
+        st.render_fps,
+        st.last_frame_age_ms,
+        err
+    )
+}
 
 fn hud_fingerprint(hud: &LiveStreamHudStats) -> (u32, u32, u32, u32, u32, u32, u16, u32) {
     (
@@ -89,8 +192,13 @@ impl StreamViewport {
         if hwnd_isize != 0 {
             match NativeVideoRenderer::from_raw_hwnd(hwnd_isize, phys_w, phys_h) {
                 Ok(renderer) => bridge.attach_renderer(renderer),
-                Err(err) => warn!("failed to initialize native video renderer: {err:#}"),
+                Err(err) => {
+                    warn!("failed to initialize native video renderer: {err:#}");
+                    bridge.set_renderer_error(format!("{err:#}"));
+                }
             }
+        } else {
+            bridge.set_renderer_error("native stream window handle unavailable".to_string());
         }
 
         let attachment = if hwnd_isize != 0 {
@@ -134,12 +242,16 @@ impl StreamViewport {
             true
         });
 
+        let initial_ui_state = meta.ui_state.borrow().clone();
+        let initial_diag_visible = should_show_diagnostic_overlay(&initial_ui_state);
+        let initial_ui_fp = ui_fingerprint(&initial_ui_state, initial_diag_visible);
+
         let weak_win = Window::window_handle(window);
         let timer_closing = Arc::clone(&window_closing);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(500))
+                    .timer(Duration::from_millis(150))
                     .await;
                 if timer_closing.load(Ordering::Relaxed) {
                     break;
@@ -155,6 +267,29 @@ impl StreamViewport {
                         }
                         return;
                     }
+                    let mut should_notify = false;
+                    if let Some(st) = view.bridge.snapshot_ui_state() {
+                        let visible = should_show_diagnostic_overlay(&st);
+                        if view.diag_overlay_visible && !visible {
+                            view.set_overlay_hovered(false);
+                            view.diag_copied = false;
+                        }
+                        view.diag_overlay_visible = visible;
+                        view.meta.negotiated.codec = st.codec;
+                        view.meta.negotiated.capture_width = st.capture_size.0;
+                        view.meta.negotiated.capture_height = st.capture_size.1;
+                        view.meta.negotiated.encode_width = st.encode_size.0;
+                        view.meta.negotiated.encode_height = st.encode_size.1;
+                        view.meta.negotiated.fps = st.fps;
+                        view.meta.negotiated.host_backend = st.host_backend;
+                        view.meta.negotiated.client_backend = st.client_backend;
+                        let fp = ui_fingerprint(&st, visible);
+                        if fp != view.last_ui_fingerprint {
+                            view.last_ui_fingerprint = fp;
+                            view.ui_state = st;
+                            should_notify = true;
+                        }
+                    }
                     // Redraw GPUI overlay ONLY when live telemetry UI is visible AND values changed.
                     let telemetry_visible = view.show_hud || !view.pill_expanded;
                     if telemetry_visible {
@@ -163,9 +298,12 @@ impl StreamViewport {
                             if fp != view.last_hud_fingerprint {
                                 view.last_hud_fingerprint = fp;
                                 view.hud = hud;
-                                cx.notify();
+                                should_notify = true;
                             }
                         }
+                    }
+                    if should_notify {
+                        cx.notify();
                     }
                 });
                 if closed || keep_going.is_err() {
@@ -216,6 +354,10 @@ impl StreamViewport {
             last_modifiers: Modifiers::default(),
             last_hud_fingerprint: (0, 0, 0, 0, 0, 0, 0, 0),
             hud: LiveStreamHudStats::default(),
+            last_ui_fingerprint: initial_ui_fp,
+            ui_state: initial_ui_state,
+            diag_overlay_visible: initial_diag_visible,
+            diag_copied: false,
         }
     }
 
@@ -355,8 +497,8 @@ impl StreamViewport {
             preset.width = None;
             preset.height = None;
         } else {
-            preset.width = Some(self.meta.negotiated.width);
-            preset.height = Some(self.meta.negotiated.height);
+            preset.width = Some(self.meta.negotiated.encode_width);
+            preset.height = Some(self.meta.negotiated.encode_height);
         }
         preset.fps = u32::from(self.meta.negotiated.fps);
         preset.bitrate_kbps = self.meta.negotiated.bitrate_kbps;
@@ -376,8 +518,8 @@ impl StreamViewport {
             Self::recommend_bitrate_kbps(width, height, fps)
         };
         if width > 0 && height > 0 {
-            self.meta.negotiated.width = width;
-            self.meta.negotiated.height = height;
+            self.meta.negotiated.encode_width = width;
+            self.meta.negotiated.encode_height = height;
         }
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
         self.bridge
@@ -391,8 +533,8 @@ impl StreamViewport {
     }
 
     fn apply_fps(&mut self, fps: u16) {
-        let width = self.meta.negotiated.width;
-        let height = self.meta.negotiated.height;
+        let width = self.meta.negotiated.encode_width;
+        let height = self.meta.negotiated.encode_height;
         let bitrate_kbps = Self::recommend_bitrate_kbps(width, height, fps);
         self.meta.negotiated.fps = fps;
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
@@ -608,8 +750,8 @@ impl Render for StreamViewport {
         };
         let codec_badge = format!(
             "{}x{} · {}fps ▾",
-            self.meta.negotiated.width,
-            self.meta.negotiated.height,
+            self.meta.negotiated.encode_width,
+            self.meta.negotiated.encode_height,
             self.meta.negotiated.fps
         );
 
@@ -940,8 +1082,8 @@ impl Render for StreamViewport {
                         None => self.selected_native_res,
                         Some((w, h)) => {
                             !self.selected_native_res
-                                && self.meta.negotiated.width == *w
-                                && self.meta.negotiated.height == *h
+                                && self.meta.negotiated.encode_width == *w
+                                && self.meta.negotiated.encode_height == *h
                         }
                     };
                     let dims_val = *dims;
@@ -1001,6 +1143,42 @@ impl Render for StreamViewport {
                     ));
                 }
 
+                let is_compat = self.ui_state.host_backend == MediaBackend::FfmpegOpenH264
+                    || self.ui_state.client_backend == MediaBackend::FfmpegSw;
+                let mode_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w(px(54.0))
+                            .text_size(px(11.0))
+                            .text_color(theme::text_muted())
+                            .child("传输模式"),
+                    )
+                    .child(pill_ctl_btn(
+                        "opt-mode-hw",
+                        "硬件加速",
+                        !is_compat,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .send_control_cmd(ControlMessage::SwitchCompatMode { enable: false });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(pill_ctl_btn(
+                        "opt-mode-compat",
+                        "兼容模式",
+                        is_compat,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .send_control_cmd(ControlMessage::SwitchCompatMode { enable: true });
+                            cx.notify();
+                        }),
+                    ));
+
                 container = container.child(
                     div()
                         .id("stream-display-popover")
@@ -1018,13 +1196,18 @@ impl Render for StreamViewport {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(res_row)
                         .child(fps_row)
-                        .child(scale_row),
+                        .child(scale_row)
+                        .child(mode_row),
                 );
             }
             container
         };
 
         root = root.child(top_overlay);
+
+        if should_show_diagnostic_overlay(&self.ui_state) {
+            root = root.child(self.render_diagnostic_overlay(cx));
+        }
 
         if self.show_hud {
             let total_str = if has_telemetry {
@@ -1151,6 +1334,149 @@ impl Render for StreamViewport {
         }
 
         root
+    }
+}
+
+impl StreamViewport {
+    fn render_diagnostic_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let st = &self.ui_state;
+        let (phase_label, dot_color) = match st.phase {
+            StreamPhase::Connecting => ("正在建立连接", theme::amber()),
+            StreamPhase::Negotiating => ("协商编解码参数", theme::amber()),
+            StreamPhase::ProbingFirstFrame => ("等待首帧出图", theme::amber()),
+            StreamPhase::Reconfiguring => ("切换编解码档位", theme::amber()),
+            StreamPhase::Streaming => ("画面暂未更新", theme::amber()),
+            StreamPhase::Error => ("串流异常", theme::red_text()),
+        };
+        let tier_str = format!(
+            "Tier {}/{} (epoch {})",
+            st.tier_index + 1,
+            st.total_tiers,
+            st.session_epoch
+        );
+        let codec_str = format!(
+            "{:?} · {}x{} (采集 {}x{})",
+            st.codec, st.encode_size.0, st.encode_size.1, st.capture_size.0, st.capture_size.1
+        );
+        let backend_str = format!(
+            "{} -> {}",
+            backend_cli_name(st.host_backend),
+            backend_cli_name(st.client_backend)
+        );
+        let fps_str = format!(
+            "接收 {} fps · 渲染 {} fps · 间隔 {} ms",
+            st.rx_fps, st.render_fps, st.last_frame_age_ms
+        );
+
+        let mut card = div()
+            .id("stream-diagnostic-card")
+            .w(px(380.0))
+            .p(px(16.0))
+            .rounded(px(12.0))
+            .bg(rgba(0x11141be6))
+            .border_1()
+            .border_color(rgba(0xffffff28))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
+                this.set_overlay_hovered(*hovered);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(phase_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_secondary())
+                            .child(self.meta.device.hostname.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(hud_kv("档位", tier_str))
+                    .child(hud_kv("编码", codec_str))
+                    .child(hud_kv("后端", backend_str))
+                    .child(hud_kv("状态", fps_str)),
+            );
+
+        if let Some(err) = &st.last_error {
+            card = card.child(
+                div()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(theme::red_soft())
+                    .text_size(px(11.5))
+                    .text_color(theme::red_text())
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(pill_ctl_btn(
+                    "btn-diag-copy",
+                    if self.diag_copied {
+                        "已复制"
+                    } else {
+                        "复制诊断信息"
+                    },
+                    false,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        let report = format_diagnostic_report(&this.meta, &this.ui_state);
+                        cx.write_to_clipboard(ClipboardItem::new_string(report));
+                        this.diag_copied = true;
+                        cx.notify();
+                    }),
+                ))
+                .child(pill_ctl_btn(
+                    "btn-diag-compat",
+                    "切换兼容模式",
+                    true,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.bridge
+                            .send_control_cmd(ControlMessage::SwitchCompatMode { enable: true });
+                        cx.notify();
+                    }),
+                )),
+        );
+
+        div()
+            .id("stream-diagnostic-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
     }
 }
 

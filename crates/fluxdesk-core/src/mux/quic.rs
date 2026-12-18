@@ -781,7 +781,7 @@ where
 #[cfg(test)]
 mod tests {
     use fluxdesk_media::{EASYTIER_SAFE_PAYLOAD_BYTES, FrameReassembler, MediaPacketizer};
-    use fluxdesk_proto::{DEFAULT_QUIC_PORT, MediaCapabilityOffer, OsKind, RuntimeVersions};
+    use fluxdesk_proto::{DEFAULT_QUIC_PORT, MediaCapabilities, OsKind, RuntimeVersions};
 
     use super::*;
 
@@ -791,12 +791,11 @@ mod tests {
             hostname: "quic-test".to_string(),
             os: OsKind::current(),
             arch: std::env::consts::ARCH.to_string(),
-            control_port: 39800,
             quic_port: DEFAULT_QUIC_PORT,
             host_enabled: true,
             virtual_display_supported: false,
             displays: vec![],
-            media: MediaCapabilityOffer::default(),
+            media: MediaCapabilities::default(),
             lan_addrs: vec![],
             versions: RuntimeVersions::default(),
         }
@@ -894,7 +893,7 @@ mod tests {
 
         // Verify media datagrams with RS-FEC recovery over EasyTier-safe payload sizing.
         let mut pkt = MediaPacketizer::new(EASYTIER_SAFE_PAYLOAD_BYTES);
-        pkt.set_stream_epoch(1);
+        pkt.set_session_epoch(1);
         let payload: Vec<u8> = (0..6_000).map(|i| (i % 251) as u8).collect();
         let shards = pkt.packetize_video_frame(&payload, true, 999, 0.0).unwrap();
         for (idx, shard) in shards.into_iter().enumerate() {

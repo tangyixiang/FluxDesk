@@ -11,8 +11,8 @@ use fluxdesk_audio::{
 };
 use fluxdesk_capture::{CaptureConfig, create_default_capturer};
 use fluxdesk_codec::{
-    DecodedVideoFrame, DecoderConfig, EncoderConfig, VideoDecoder, create_default_decoder,
-    create_encoder_with_preference,
+    DecodedVideoFrame, DecoderConfig, EncoderConfig, MediaError, VideoDecoder, VideoEncoder,
+    backend_cli_name, create_decoder,
 };
 use fluxdesk_input::{KeyMappingMode, create_default_injector};
 use fluxdesk_media::{
@@ -24,18 +24,80 @@ use fluxdesk_platform::{
     dispatch_sas_native_or_ipc, is_secure_desktop_active,
 };
 use fluxdesk_proto::{
-    ClipboardPayload, ControlMessage, CursorShapeUpdate, InputEvent, MEDIA_DATAGRAM_HEADER_LEN,
-    MediaCapabilityAnswer, OsKind, StreamReconfig, TelemetryStats, decode_audio_datagram,
+    ClipboardPayload, CodecCapability, ControlMessage, CursorShapeUpdate, FallbackReason,
+    InputEvent, MEDIA_DATAGRAM_HEADER_LEN, MediaBackend, NodeCapabilities, OsKind, StreamProfile,
+    StreamRequestSpec, TelemetryStats, VideoCodec, decode_audio_datagram,
     decode_mouse_rel_datagram, encode_audio_datagram, encode_mouse_rel_datagram, read_frame,
     write_frame,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::control::clipboard::{ClipboardSink, spawn_clipboard_watcher_with_hash};
 use crate::control::transfer::TransferRecord;
 use crate::mux::{ReliableChannelKind, UnifiedQuicSession, receive_file_over_quic};
+use crate::negotiation::{build_profile_ladder, fit_within_bounds};
 use crate::transport::RouteKind;
+
+pub const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DEFAULT_RECONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CONSECUTIVE_ERROR_FALLBACK_THRESHOLD: u32 = 5;
+
+/// Explicit finite-state machine phases for the client streaming pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPhase {
+    Connecting,
+    Negotiating,
+    ProbingFirstFrame,
+    Streaming,
+    Reconfiguring,
+    Error,
+}
+
+/// Real-time UI state snapshot pushed from `pipeline.rs` to GPUI via `watch::Receiver`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamUiState {
+    pub phase: StreamPhase,
+    pub session_epoch: u32,
+    pub tier_index: usize,
+    pub total_tiers: usize,
+    pub codec: VideoCodec,
+    pub capture_size: (u32, u32),
+    pub encode_size: (u32, u32),
+    pub fps: u16,
+    pub host_backend: MediaBackend,
+    pub client_backend: MediaBackend,
+    pub rx_fps: u16,
+    pub render_fps: u16,
+    pub last_frame_age_ms: u64,
+    pub last_error: Option<String>,
+}
+
+impl StreamUiState {
+    pub fn initial(
+        phase: StreamPhase,
+        session_epoch: u32,
+        total_tiers: usize,
+        profile: &StreamProfile,
+    ) -> Self {
+        Self {
+            phase,
+            session_epoch,
+            tier_index: profile.tier_index,
+            total_tiers: total_tiers.max(1),
+            codec: profile.codec,
+            capture_size: (profile.capture_width, profile.capture_height),
+            encode_size: (profile.encode_width, profile.encode_height),
+            fps: profile.fps,
+            host_backend: profile.host_backend,
+            client_backend: profile.client_backend,
+            rx_fps: 0,
+            render_fps: 0,
+            last_frame_age_ms: 0,
+            last_error: None,
+        }
+    }
+}
 
 /// Live segmented telemetry surfaced to the in-stream GPUI HUD.
 #[derive(Debug, Clone, Default)]
@@ -47,18 +109,26 @@ pub struct LiveStreamHudStats {
 }
 
 /// Callback invoked whenever a new decoded video frame is ready for presentation.
-pub type DecodedFrameSink = Arc<dyn Fn(DecodedVideoFrame) + Send + Sync>;
+pub type DecodedFrameSink = Arc<dyn Fn(DecodedVideoFrame) -> Result<()> + Send + Sync>;
 
 /// Callback invoked whenever the remote host sends a new hardware cursor bitmap.
 pub type CursorShapeSink = Arc<dyn Fn(CursorShapeUpdate) + Send + Sync>;
 
+pub type DecoderFactory =
+    Arc<dyn Fn(DecoderConfig) -> std::result::Result<Box<dyn VideoDecoder>, MediaError> + Send + Sync>;
+pub type EncoderFactory =
+    Arc<dyn Fn(EncoderConfig) -> std::result::Result<Box<dyn VideoEncoder>, MediaError> + Send + Sync>;
+
 /// Host-side streaming context passed into `spawn_host_media_pipeline`.
 pub struct HostPipelineParams {
     pub session_id: String,
-    pub negotiated: MediaCapabilityAnswer,
+    pub tiers: Vec<StreamProfile>,
+    pub host_caps: NodeCapabilities,
+    pub client_caps: NodeCapabilities,
+    pub client_decoders: Vec<CodecCapability>,
+    pub spec: StreamRequestSpec,
     pub initial_game_mode: bool,
     pub initial_privacy_screen: bool,
-    pub prefer_direct_hw_encoders: bool,
     pub initial_epoch: u32,
     pub route: RouteKind,
     pub peer_os: OsKind,
@@ -69,6 +139,62 @@ pub struct HostPipelineParams {
     pub shutdown: Arc<AtomicBool>,
     pub on_transfer: Arc<dyn Fn(TransferRecord) + Send + Sync>,
     pub on_exit: Box<dyn FnOnce(bool) + Send + Sync>,
+    pub encoder_factory: EncoderFactory,
+}
+
+/// Client-side streaming context passed into `spawn_client_media_pipeline`.
+pub struct ClientPipelineParams {
+    pub negotiated: StreamProfile,
+    pub initial_epoch: u32,
+    pub total_tiers: usize,
+    pub route: RouteKind,
+    pub session_id: String,
+    pub frame_sink: DecodedFrameSink,
+    pub cursor_sink: CursorShapeSink,
+    pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
+    pub audio_muted: Arc<AtomicBool>,
+    pub ended: Arc<AtomicBool>,
+    pub preempted_flag: Arc<AtomicBool>,
+    pub ui_state_tx: watch::Sender<StreamUiState>,
+    pub decoder_factory: DecoderFactory,
+    pub first_frame_timeout: Duration,
+    pub reconfig_timeout: Duration,
+}
+
+impl ClientPipelineParams {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        negotiated: StreamProfile,
+        initial_epoch: u32,
+        total_tiers: usize,
+        route: RouteKind,
+        session_id: String,
+        frame_sink: DecodedFrameSink,
+        cursor_sink: CursorShapeSink,
+        hud_stats: Arc<Mutex<LiveStreamHudStats>>,
+        audio_muted: Arc<AtomicBool>,
+        ended: Arc<AtomicBool>,
+        preempted_flag: Arc<AtomicBool>,
+        ui_state_tx: watch::Sender<StreamUiState>,
+    ) -> Self {
+        Self {
+            negotiated,
+            initial_epoch,
+            total_tiers: total_tiers.max(1),
+            route,
+            session_id,
+            frame_sink,
+            cursor_sink,
+            hud_stats,
+            audio_muted,
+            ended,
+            preempted_flag,
+            ui_state_tx,
+            decoder_factory: Arc::new(create_decoder),
+            first_frame_timeout: DEFAULT_FIRST_FRAME_TIMEOUT,
+            reconfig_timeout: DEFAULT_RECONFIG_TIMEOUT,
+        }
+    }
 }
 
 enum ClientDecodeCmd {
@@ -81,22 +207,53 @@ enum ClientDecodeCmd {
     },
     Reconfig {
         epoch: u32,
-        codec: fluxdesk_proto::VideoCodec,
-        width: u32,
-        height: u32,
-        hdr: bool,
+        profile: StreamProfile,
+    },
+    Destroy,
+}
+
+enum ClientDecodeEvent {
+    DecoderInitialized {
+        epoch: u32,
+        tier_index: usize,
+        result: std::result::Result<(), String>,
+    },
+    FrameRendered {
+        epoch: u32,
+    },
+    RequestKeyFrame {
+        epoch: u32,
+    },
+    FallbackTriggered {
+        epoch: u32,
+        failed_tier: usize,
+        reason: FallbackReason,
     },
 }
 
 enum HostEncoderCmd {
     ForceIdr,
-    InvalidateAfterRef { reference_frame_id: u32 },
+    InvalidateAfterRef { _reference_frame_id: u32 },
     ReconfigureRate { bitrate_kbps: u32, fps: u16 },
-    ReconfigureResolution { width: u32, height: u32, fps: u16, bitrate_kbps: u32 },
+    ReconfigureResolution {
+        width: u32,
+        height: u32,
+        fps: u16,
+        bitrate_kbps: u32,
+    },
+    AdvanceTier {
+        session_epoch: u32,
+        failed_tier: usize,
+        reason: FallbackReason,
+    },
+    SwitchCompatMode {
+        enable: bool,
+    },
 }
 
 /// Host-side streaming pipeline driving Capture -> CSC -> Encode -> QUIC Datagram (with NACK ring
-/// buffer, dynamic FEC, ABR), prioritized Streams 0/1/2+, and UDP Datagram relative mouse injection.
+/// buffer, dynamic FEC, ABR), prioritized Streams 0/1/2+, UDP Datagram relative mouse injection,
+/// and cross-endpoint fallback / compatibility tier switching.
 pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipelineParams) {
     let conn = session.connection.clone();
     let conn_dg_rx = conn.clone();
@@ -109,7 +266,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
 
     let shutdown = Arc::clone(&params.shutdown);
     let clean_ended = Arc::new(AtomicBool::new(false));
-    let live_loss_bps = Arc::new(AtomicU32::new(0)); // loss_rate * 10_000 (0..10000)
+    let live_loss_bps = Arc::new(AtomicU32::new(0));
     let host_in_ev = Arc::new(AtomicU32::new(0));
     let manual_quality_override = Arc::new(AtomicBool::new(false));
     let active_epoch = Arc::new(AtomicU32::new(params.initial_epoch.max(1)));
@@ -125,7 +282,9 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
     } else {
         KeyMappingMode::OfficeIntuitive
     };
-    let injector = Arc::new(Mutex::new(create_default_injector(params.peer_os, init_mode).ok()));
+    let injector = Arc::new(Mutex::new(
+        create_default_injector(params.peer_os, init_mode).ok(),
+    ));
     let state_dir = params.state_dir.clone();
     let privacy_guard: Arc<Mutex<Option<PrivacyScreenGuard>>> = Arc::new(Mutex::new(
         if params.initial_privacy_screen {
@@ -135,7 +294,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
         },
     ));
 
-    // Task A: Stream 0 writer (signaling, StreamReconfig, SessionPreempted, PointerModeChanged).
+    // Task A: Stream 0 writer (signaling, HostSelectProfile, StreamFailed, SessionPreempted, PointerModeChanged).
     let shutdown_s0w = Arc::clone(&shutdown);
     let session_id_preempt = params.session_id.clone();
     let mut preempt_rx = params.preempt_rx;
@@ -176,7 +335,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
         }
     });
 
-    // Task C: Stream 0 reader (Input, NackFrame, RequestKeyFrame, Rpsi, RequestStreamReconfig, SendSas, PrivacyScreenToggle, EndStream).
+    // Task C: Stream 0 reader (Input, NackFrame, RequestKeyFrame, FallbackRequest, SwitchCompatMode, EndStream).
     let shutdown_s0r = Arc::clone(&shutdown);
     let clean_ended_s0r = Arc::clone(&clean_ended);
     let injector_s0 = Arc::clone(&injector);
@@ -210,14 +369,14 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                     }
                 }
                 Ok(ControlMessage::RequestKeyFrame {
-                    stream_epoch,
+                    session_epoch,
                     last_good_frame_id,
                 }) => {
                     if last_idr_log_at.elapsed() >= Duration::from_millis(500) {
                         last_idr_log_at = Instant::now();
                         info!(
                             "host received RequestKeyFrame: epoch={} last_good={:?}",
-                            stream_epoch, last_good_frame_id
+                            session_epoch, last_good_frame_id
                         );
                     }
                     let _ = enc_cmd_s0.send(HostEncoderCmd::ForceIdr);
@@ -226,8 +385,27 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                     reference_frame_id, ..
                 }) => {
                     let _ = enc_cmd_s0.send(HostEncoderCmd::InvalidateAfterRef {
-                        reference_frame_id,
+                        _reference_frame_id: reference_frame_id,
                     });
+                }
+                Ok(ControlMessage::FallbackRequest {
+                    session_epoch,
+                    failed_tier,
+                    reason,
+                }) => {
+                    warn!(
+                        "host received FallbackRequest: epoch={} failed_tier={} reason={:?}",
+                        session_epoch, failed_tier, reason
+                    );
+                    let _ = enc_cmd_s0.send(HostEncoderCmd::AdvanceTier {
+                        session_epoch,
+                        failed_tier,
+                        reason,
+                    });
+                }
+                Ok(ControlMessage::SwitchCompatMode { enable }) => {
+                    info!("host received SwitchCompatMode: enable={enable}");
+                    let _ = enc_cmd_s0.send(HostEncoderCmd::SwitchCompatMode { enable });
                 }
                 Ok(ControlMessage::NackFrame {
                     frame_id,
@@ -277,7 +455,9 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                         }
                     }
                     if let Err(err) = dispatch_sas_native_or_ipc() {
-                        warn!("SendSAS dispatch requires LocalSystem or running FluxDeskService ({err:#})");
+                        warn!(
+                            "SendSAS dispatch requires LocalSystem or running FluxDeskService ({err:#})"
+                        );
                     }
                 }
                 Ok(ControlMessage::PrivacyScreenToggle { enabled }) => {
@@ -286,7 +466,9 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                             if guard.is_none() {
                                 match PrivacyScreenGuard::activate(&state_dir_s0, true) {
                                     Ok(pg) => *guard = Some(pg),
-                                    Err(err) => warn!("failed to activate privacy screen: {err:#}"),
+                                    Err(err) => {
+                                        warn!("failed to activate privacy screen: {err:#}")
+                                    }
                                 }
                             }
                         } else {
@@ -316,21 +498,23 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
     });
 
     // Task D: Stream 1 reader (ReceiverFeedback -> dynamic FEC + ABR; ClipboardUpdate).
+    let initial_profile = params
+        .tiers
+        .first()
+        .cloned()
+        .expect("HostPipelineParams requires at least one negotiated tier");
     let shutdown_s1r = Arc::clone(&shutdown);
     let loss_s1r = Arc::clone(&live_loss_bps);
     let privacy_s1r = Arc::clone(&privacy_guard);
     let enc_cmd_s1 = enc_cmd_tx.clone();
-    let negotiated_abr = params.negotiated.clone();
+    let negotiated_abr = initial_profile.clone();
     let manual_q_s1 = Arc::clone(&manual_quality_override);
     let is_lan_direct = matches!(params.route, RouteKind::LanDirect);
     let host_clip_sink = ClipboardSink::default();
     let host_clip_hash = host_clip_sink.shared_hash();
     let (host_clip_tx, mut host_clip_rx) = mpsc::unbounded_channel::<ClipboardPayload>();
-    let host_clip_watcher = spawn_clipboard_watcher_with_hash(
-        "host".to_string(),
-        host_clip_tx,
-        host_clip_hash,
-    );
+    let host_clip_watcher =
+        spawn_clipboard_watcher_with_hash("host".to_string(), host_clip_tx, host_clip_hash);
     let aux_out_clip = aux_out_tx.clone();
     let session_id_clip = params.session_id.clone();
     let host_clip_fwd_task = tokio::spawn(async move {
@@ -369,15 +553,11 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                     }
                     let loss_ratio = (loss_rate_pct / 100.0).clamp(0.0, 1.0);
                     loss_s1r.store((loss_ratio * 10_000.0).round() as u32, Ordering::Relaxed);
-                    // Respect explicit user quality presets and avoid LAN ABR resolution ping-pong
-                    // triggered by normal variable-frame-size delay jitter at 0% packet loss.
                     if manual_q_s1.load(Ordering::Relaxed)
                         || (is_lan_direct && loss_ratio < 0.02)
                     {
                         continue;
                     }
-                    // Feed measured delivery throughput when congested with sustained traffic,
-                    // avoiding false downscales on idle desktops where sparse frames report low delivered_kbps.
                     let bw_cap = if delivered_kbps >= 3_000 && loss_ratio >= 0.015 {
                         Some(delivered_kbps)
                     } else {
@@ -390,9 +570,12 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
                         Instant::now(),
                     );
                     if next.resolution_scale_pct != last_decision.resolution_scale_pct {
-                        let w = ((negotiated_abr.width * u32::from(next.resolution_scale_pct)) / 100)
+                        let w = ((negotiated_abr.encode_width
+                            * u32::from(next.resolution_scale_pct))
+                            / 100)
                             .max(640);
-                        let h = ((negotiated_abr.height * u32::from(next.resolution_scale_pct))
+                        let h = ((negotiated_abr.encode_height
+                            * u32::from(next.resolution_scale_pct))
                             / 100)
                             .max(360);
                         let _ = enc_cmd_s1.send(HostEncoderCmd::ReconfigureResolution {
@@ -482,83 +665,96 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
     });
 
     // Host system audio loopback -> Opus -> QUIC Unreliable Datagram thread (when enabled).
-    let audio_frame_ms = params.negotiated.audio_opus_frame_ms;
+    let audio_frame_ms = initial_profile.audio_opus_frame_ms;
     let audio_handle = if audio_frame_ms > 0 {
         let conn_audio = conn.clone();
         let epoch_audio = Arc::clone(&active_epoch);
         let loss_audio = Arc::clone(&live_loss_bps);
         let shutdown_audio = Arc::clone(&shutdown);
-        Some(std::thread::Builder::new().name("fluxdesk-host-audio".to_string()).spawn(move || {
-            let cfg = AudioCodecConfig {
-                sample_rate: 48_000,
-                channels: 2,
-                frame_ms: audio_frame_ms,
-                bitrate_kbps: if audio_frame_ms >= 10 { 96 } else { 128 },
-                enable_fec: true,
-                enable_dtx: true,
-            };
-            let mut capturer = match create_default_audio_capturer(cfg) {
-                Ok(c) => {
-                    info!(
-                        "host audio pipeline active: {} ({} ms Opus)",
-                        c.backend_name(),
-                        audio_frame_ms
-                    );
-                    c
-                }
-                Err(err) => {
-                    warn!("host audio capture unavailable: {err:#}");
-                    return;
-                }
-            };
-            let mut seq: u32 = 1;
-            let mut last_loss_pct: u8 = 10;
-            while !shutdown_audio.load(Ordering::Relaxed) {
-                let cur_loss = ((loss_audio.load(Ordering::Relaxed) / 100).min(50)) as u8;
-                if cur_loss != last_loss_pct {
-                    capturer.set_expected_loss_pct(cur_loss.max(5));
-                    last_loss_pct = cur_loss;
-                }
-                match capturer.read_encoded() {
-                    Ok(Some(pkt)) => {
-                        let epoch = (epoch_audio.load(Ordering::Relaxed) & 0xff) as u8;
-                        let dg = encode_audio_datagram(
-                            epoch,
-                            seq,
-                            (pkt.pts_us & 0xffff_ffff) as u32,
-                            pkt.frame_ms,
-                            &pkt.data,
-                        );
-                        seq = seq.wrapping_add(1);
-                        let _ = conn_audio.send_datagram(bytes::Bytes::from(dg));
+        Some(
+            std::thread::Builder::new()
+                .name("fluxdesk-host-audio".to_string())
+                .spawn(move || {
+                    let cfg = AudioCodecConfig {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        frame_ms: audio_frame_ms,
+                        bitrate_kbps: if audio_frame_ms >= 10 { 96 } else { 128 },
+                        enable_fec: true,
+                        enable_dtx: true,
+                    };
+                    let mut capturer = match create_default_audio_capturer(cfg) {
+                        Ok(c) => {
+                            info!(
+                                "host audio pipeline active: {} ({} ms Opus)",
+                                c.backend_name(),
+                                audio_frame_ms
+                            );
+                            c
+                        }
+                        Err(err) => {
+                            warn!("host audio capture unavailable: {err:#}");
+                            return;
+                        }
+                    };
+                    let mut seq: u32 = 1;
+                    let mut last_loss_pct: u8 = 10;
+                    while !shutdown_audio.load(Ordering::Relaxed) {
+                        let cur_loss = ((loss_audio.load(Ordering::Relaxed) / 100).min(50)) as u8;
+                        if cur_loss != last_loss_pct {
+                            capturer.set_expected_loss_pct(cur_loss.max(5));
+                            last_loss_pct = cur_loss;
+                        }
+                        match capturer.read_encoded() {
+                            Ok(Some(pkt)) => {
+                                let epoch = epoch_audio.load(Ordering::Relaxed);
+                                let dg = encode_audio_datagram(
+                                    epoch,
+                                    seq,
+                                    (pkt.pts_us & 0xffff_ffff) as u32,
+                                    pkt.frame_ms,
+                                    &pkt.data,
+                                );
+                                seq = seq.wrapping_add(1);
+                                let _ = conn_audio.send_datagram(bytes::Bytes::from(dg));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!("host audio capture read error: {err:#}");
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!("host audio capture read error: {err:#}");
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            }
-        }))
+                }),
+        )
     } else {
         None
     };
 
     // Capture -> CSC -> Encode -> Packetize blocking thread.
     let shutdown_cap = Arc::clone(&shutdown);
-    let negotiated_cap = params.negotiated;
     let route = params.route;
-    let prefer_direct_hw = params.prefer_direct_hw_encoders;
     let on_exit = params.on_exit;
     let clean_ended_exit = Arc::clone(&clean_ended);
     let privacy_exit = Arc::clone(&privacy_guard);
+    let session_id = params.session_id;
+    let tiers = params.tiers;
+    let host_caps = params.host_caps;
+    let client_caps = params.client_caps;
+    let client_decoders = params.client_decoders;
+    let spec = params.spec;
+    let encoder_factory = params.encoder_factory;
     tokio::task::spawn_blocking(move || {
         let _power_guard = HostPowerGuard::acquire("FluxDesk active remote desktop host session");
         if let Err(err) = run_host_capture_encode_loop(
             conn,
-            negotiated_cap,
+            session_id,
+            tiers,
+            host_caps,
+            client_caps,
+            client_decoders,
+            spec,
             route,
-            prefer_direct_hw,
             active_epoch,
             live_loss_bps,
             host_in_ev,
@@ -567,6 +763,7 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
             ctrl_out_tx,
             aux_out_tx,
             shutdown_cap,
+            encoder_factory,
         ) {
             warn!("host capture/encode loop stopped: {err:#}");
         }
@@ -589,11 +786,102 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
 }
 
 #[allow(clippy::too_many_arguments)]
+fn activate_host_tier(
+    encoder: &mut Option<Box<dyn VideoEncoder>>,
+    encoder_factory: &EncoderFactory,
+    tiers: &[StreamProfile],
+    current_tier_idx: &mut usize,
+    start_idx: usize,
+    negotiated: &mut StreamProfile,
+    active_epoch: &AtomicU32,
+    packetizer: &mut MediaPacketizer,
+    nack_ring: &Mutex<VecDeque<(u32, Vec<Vec<u8>>)>>,
+    need_idr: &mut bool,
+    consecutive_encode_errors: &mut u32,
+    emit_select_profile: bool,
+    ctrl_out_tx: &mpsc::UnboundedSender<ControlMessage>,
+    session_id: &str,
+    trigger_reason: &str,
+) -> bool {
+    // Synchronously drop old encoder before opening replacement to keep D3D11/driver state deterministic.
+    *encoder = None;
+    *consecutive_encode_errors = 0;
+
+    let mut last_err = trigger_reason.to_string();
+    for (idx, candidate) in tiers.iter().enumerate().skip(start_idx) {
+        match (encoder_factory)(EncoderConfig {
+            codec: candidate.codec,
+            backend: candidate.host_backend,
+            width: candidate.encode_width,
+            height: candidate.encode_height,
+            fps: u32::from(candidate.fps),
+            bitrate_kbps: candidate.bitrate_kbps,
+            hdr: candidate.hdr,
+        }) {
+            Ok(next_enc) => {
+                *encoder = Some(next_enc);
+                *current_tier_idx = idx;
+                *negotiated = candidate.clone();
+                let epoch = if emit_select_profile || idx != 0 {
+                    active_epoch.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    active_epoch.load(Ordering::Relaxed)
+                };
+                packetizer.set_session_epoch(epoch);
+                if let Ok(mut ring) = nack_ring.lock() {
+                    ring.clear();
+                }
+                *need_idr = true;
+                if emit_select_profile || idx != 0 {
+                    let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
+                        session_epoch: epoch,
+                        profile: negotiated.clone(),
+                    });
+                }
+                info!(
+                    "host activated tier {}/{} epoch={} {:?} ({} -> {}) {}x{}@{}fps",
+                    idx + 1,
+                    tiers.len(),
+                    epoch,
+                    candidate.codec,
+                    backend_cli_name(candidate.host_backend),
+                    backend_cli_name(candidate.client_backend),
+                    candidate.encode_width,
+                    candidate.encode_height,
+                    candidate.fps
+                );
+                return true;
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                warn!(
+                    "host encoder init failed for tier {}/{} ({:?}/{}): {last_err}",
+                    idx + 1,
+                    tiers.len(),
+                    candidate.codec,
+                    backend_cli_name(candidate.host_backend)
+                );
+            }
+        }
+    }
+
+    let _ = ctrl_out_tx.send(ControlMessage::StreamFailed {
+        session_id: session_id.to_string(),
+        reason: format!("all {} negotiated tiers exhausted: {last_err}", tiers.len()),
+    });
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_host_capture_encode_loop(
     conn: quinn::Connection,
-    mut negotiated: MediaCapabilityAnswer,
+    session_id: String,
+    mut tiers: Vec<StreamProfile>,
+    host_caps: NodeCapabilities,
+    client_caps: NodeCapabilities,
+    client_decoders: Vec<CodecCapability>,
+    spec: StreamRequestSpec,
     route: RouteKind,
-    prefer_direct_hw: bool,
     active_epoch: Arc<AtomicU32>,
     live_loss_bps: Arc<AtomicU32>,
     host_in_ev: Arc<AtomicU32>,
@@ -602,28 +890,17 @@ fn run_host_capture_encode_loop(
     ctrl_out_tx: mpsc::UnboundedSender<ControlMessage>,
     aux_out_tx: mpsc::UnboundedSender<ControlMessage>,
     shutdown: Arc<AtomicBool>,
+    encoder_factory: EncoderFactory,
 ) -> Result<()> {
     let _ = attach_thread_to_active_input_desktop();
+    let mut current_tier_idx = 0usize;
+    let mut negotiated = tiers[0].clone();
     let mut capturer = create_default_capturer(CaptureConfig {
         display_id: None,
         target_fps: u32::from(negotiated.fps),
         capture_cursor_separately: true,
         allow_wgc_fallback: true,
     })?;
-    let mut encoder = create_encoder_with_preference(
-        EncoderConfig {
-            codec: negotiated.selected_codec.codec,
-            width: negotiated.width,
-            height: negotiated.height,
-            fps: u32::from(negotiated.fps),
-            bitrate_kbps: negotiated.bitrate_kbps,
-            hdr: negotiated.hdr,
-            chroma: negotiated.selected_codec.chroma,
-            intra_refresh: true,
-            slices: 4,
-        },
-        prefer_direct_hw,
-    )?;
 
     let max_route_payload = match route {
         RouteKind::LanDirect => LAN_SAFE_PAYLOAD_BYTES,
@@ -636,19 +913,29 @@ fn run_host_capture_encode_loop(
         .map(|m| m.saturating_sub(MEDIA_DATAGRAM_HEADER_LEN).min(max_route_payload))
         .unwrap_or(max_route_payload);
     let mut packetizer = MediaPacketizer::new(initial_payload);
-    packetizer.set_stream_epoch(active_epoch.load(Ordering::Relaxed));
+    packetizer.set_session_epoch(active_epoch.load(Ordering::Relaxed));
 
-    info!(
-        "host pipeline running: capture={} encoder={} {}x{}@{}fps payload={}B",
-        capturer.backend_name(),
-        encoder.backend_name(),
-        negotiated.width,
-        negotiated.height,
-        negotiated.fps,
-        initial_payload
+    let mut encoder: Option<Box<dyn VideoEncoder>> = None;
+    let mut need_idr = true;
+    let mut consecutive_encode_errors = 0u32;
+    let mut tiers_exhausted = !activate_host_tier(
+        &mut encoder,
+        &encoder_factory,
+        &tiers,
+        &mut current_tier_idx,
+        0,
+        &mut negotiated,
+        &active_epoch,
+        &mut packetizer,
+        &nack_ring,
+        &mut need_idr,
+        &mut consecutive_encode_errors,
+        false,
+        &ctrl_out_tx,
+        &session_id,
+        "initial encoder start",
     );
 
-    let mut need_idr = true;
     let mut last_frame: Option<fluxdesk_capture::CapturedFrame> = None;
     let mut last_fresh_pts_us: u64 = 0;
     let mut last_frame_update_at = Instant::now();
@@ -675,26 +962,17 @@ fn run_host_capture_encode_loop(
     while !shutdown.load(Ordering::Relaxed) {
         while let Ok(cmd) = enc_cmd_rx.try_recv() {
             match cmd {
-                HostEncoderCmd::ForceIdr => {
+                HostEncoderCmd::ForceIdr | HostEncoderCmd::InvalidateAfterRef { .. } => {
                     need_idr = true;
-                }
-                HostEncoderCmd::InvalidateAfterRef { reference_frame_id } => {
-                    let mut invalidated = false;
-                    for &(fid, pts_us) in &sent_pts_ring {
-                        if fid > reference_frame_id
-                            && encoder.invalidate_reference_frame(pts_us).unwrap_or(false)
-                        {
-                            invalidated = true;
-                        }
-                    }
-                    if !invalidated {
-                        need_idr = true;
-                    }
                 }
                 HostEncoderCmd::ReconfigureRate { bitrate_kbps, fps } => {
                     negotiated.bitrate_kbps = bitrate_kbps;
                     negotiated.fps = fps;
-                    let _ = encoder.reconfigure(bitrate_kbps, u32::from(fps));
+                    if let Some(enc) = encoder.as_mut() {
+                        if let Err(err) = enc.update_rate(bitrate_kbps, fps) {
+                            warn!("host encoder update_rate failed: {err}");
+                        }
+                    }
                 }
                 HostEncoderCmd::ReconfigureResolution {
                     width,
@@ -706,42 +984,145 @@ fn run_host_capture_encode_loop(
                         last_frame
                             .as_ref()
                             .map(|f| f.dimensions())
-                            .unwrap_or((negotiated.width, negotiated.height))
+                            .unwrap_or((negotiated.capture_width, negotiated.capture_height))
                     } else {
                         (width, height)
                     };
-                    let aligned_w = ((req_w.max(320)) + 1) & !1;
-                    let aligned_h = ((req_h.max(180)) + 1) & !1;
-                    if encoder
-                        .reconfigure_resolution(aligned_w, aligned_h, u32::from(fps), bitrate_kbps)
-                        .is_ok()
-                    {
-                        negotiated.width = aligned_w;
-                        negotiated.height = aligned_h;
-                        negotiated.fps = fps;
-                        negotiated.bitrate_kbps = bitrate_kbps;
-                        let next_epoch = active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-                        packetizer.set_stream_epoch(next_epoch);
-                        if let Ok(mut ring) = nack_ring.lock() {
-                            ring.clear();
+                    let (aligned_w, aligned_h) = fit_within_bounds(
+                        req_w,
+                        req_h,
+                        if negotiated.codec == VideoCodec::H264 { 2560 } else { 7680 },
+                        if negotiated.codec == VideoCodec::H264 { 1600 } else { 4320 },
+                    );
+                    encoder = None;
+                    match (encoder_factory)(EncoderConfig {
+                        codec: negotiated.codec,
+                        backend: negotiated.host_backend,
+                        width: aligned_w,
+                        height: aligned_h,
+                        fps: u32::from(fps.max(15)),
+                        bitrate_kbps,
+                        hdr: negotiated.hdr,
+                    }) {
+                        Ok(next_enc) => {
+                            encoder = Some(next_enc);
+                            negotiated.encode_width = aligned_w;
+                            negotiated.encode_height = aligned_h;
+                            negotiated.fps = fps;
+                            negotiated.bitrate_kbps = bitrate_kbps;
+                            consecutive_encode_errors = 0;
+                            let next_epoch = active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                            packetizer.set_session_epoch(next_epoch);
+                            if let Ok(mut ring) = nack_ring.lock() {
+                                ring.clear();
+                            }
+                            need_idr = true;
+                            let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
+                                session_epoch: next_epoch,
+                                profile: negotiated.clone(),
+                            });
                         }
-                        need_idr = true;
-                        let _ = ctrl_out_tx.send(ControlMessage::StreamReconfig(StreamReconfig {
-                            stream_epoch: next_epoch,
-                            codec: negotiated.selected_codec.clone(),
-                            width: aligned_w,
-                            height: aligned_h,
-                            fps,
-                            bitrate_kbps,
-                            hdr: negotiated.hdr,
-                        }));
+                        Err(err) => {
+                            warn!("host encoder recreate failed ({aligned_w}x{aligned_h}): {err}");
+                            let next_tier = current_tier_idx + 1;
+                            tiers_exhausted = !activate_host_tier(
+                                &mut encoder,
+                                &encoder_factory,
+                                &tiers,
+                                &mut current_tier_idx,
+                                next_tier,
+                                &mut negotiated,
+                                &active_epoch,
+                                &mut packetizer,
+                                &nack_ring,
+                                &mut need_idr,
+                                &mut consecutive_encode_errors,
+                                true,
+                                &ctrl_out_tx,
+                                &session_id,
+                                &err.to_string(),
+                            );
+                        }
+                    }
+                }
+                HostEncoderCmd::AdvanceTier {
+                    session_epoch,
+                    failed_tier,
+                    reason,
+                } => {
+                    let cur_epoch = active_epoch.load(Ordering::Relaxed);
+                    if session_epoch != cur_epoch || failed_tier != current_tier_idx {
+                        debug!(
+                            "ignoring stale FallbackRequest epoch={} (cur={}) tier={} (cur={})",
+                            session_epoch, cur_epoch, failed_tier, current_tier_idx
+                        );
+                        continue;
+                    }
+                    let next_tier = current_tier_idx + 1;
+                    tiers_exhausted = !activate_host_tier(
+                        &mut encoder,
+                        &encoder_factory,
+                        &tiers,
+                        &mut current_tier_idx,
+                        next_tier,
+                        &mut negotiated,
+                        &active_epoch,
+                        &mut packetizer,
+                        &nack_ring,
+                        &mut need_idr,
+                        &mut consecutive_encode_errors,
+                        true,
+                        &ctrl_out_tx,
+                        &session_id,
+                        &format!("{reason:?}"),
+                    );
+                }
+                HostEncoderCmd::SwitchCompatMode { enable } => {
+                    let rebuilt = build_profile_ladder(
+                        &host_caps,
+                        &client_caps,
+                        &client_decoders,
+                        &spec,
+                        route,
+                        enable,
+                    );
+                    if rebuilt.is_empty() {
+                        tiers_exhausted = true;
+                        let _ = ctrl_out_tx.send(ControlMessage::StreamFailed {
+                            session_id: session_id.clone(),
+                            reason: "no compatible codec tiers available".to_string(),
+                        });
+                    } else {
+                        tiers = rebuilt;
+                        tiers_exhausted = !activate_host_tier(
+                            &mut encoder,
+                            &encoder_factory,
+                            &tiers,
+                            &mut current_tier_idx,
+                            0,
+                            &mut negotiated,
+                            &active_epoch,
+                            &mut packetizer,
+                            &nack_ring,
+                            &mut need_idr,
+                            &mut consecutive_encode_errors,
+                            true,
+                            &ctrl_out_tx,
+                            &session_id,
+                            "switch compat mode",
+                        );
                     }
                 }
             }
         }
 
+        if tiers_exhausted {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
         let t_cap0 = Instant::now();
-        let cap_timeout_ms = if encoder.has_in_flight() { 2 } else { 16 };
+        let cap_timeout_ms = 16;
         let tick = capturer.acquire_next(cap_timeout_ms)?;
         let cap_us = t_cap0.elapsed().as_micros() as u32;
 
@@ -794,14 +1175,56 @@ fn run_host_capture_encode_loop(
                 None
             }
         };
+
         let t_enc0 = Instant::now();
-        let mut current = if let Some(frame) = frame_to_encode {
-            let force_idr = need_idr;
-            encoder.encode(frame, force_idr)?
-        } else {
-            encoder.drain_pending_encoded()
+        let Some(enc) = encoder.as_mut() else {
+            continue;
         };
+        let encode_res = if let Some(frame) = frame_to_encode {
+            enc.encode(frame, need_idr)
+        } else {
+            enc.drain_pending()
+        };
+
+        let mut current = match encode_res {
+            Ok(pkt) => pkt,
+            Err(err) => {
+                let immediate_fallback = matches!(
+                    err,
+                    MediaError::DeviceLost | MediaError::UnsupportedResolution { .. }
+                );
+                consecutive_encode_errors = consecutive_encode_errors.saturating_add(1);
+                warn!(
+                    "host encoder error (count={consecutive_encode_errors}, immediate={immediate_fallback}): {err}"
+                );
+                if immediate_fallback
+                    || consecutive_encode_errors >= CONSECUTIVE_ERROR_FALLBACK_THRESHOLD
+                {
+                    let next_tier = current_tier_idx + 1;
+                    tiers_exhausted = !activate_host_tier(
+                        &mut encoder,
+                        &encoder_factory,
+                        &tiers,
+                        &mut current_tier_idx,
+                        next_tier,
+                        &mut negotiated,
+                        &active_epoch,
+                        &mut packetizer,
+                        &nack_ring,
+                        &mut need_idr,
+                        &mut consecutive_encode_errors,
+                        true,
+                        &ctrl_out_tx,
+                        &session_id,
+                        &err.to_string(),
+                    );
+                }
+                continue;
+            }
+        };
+
         while let Some(pkt) = current {
+            consecutive_encode_errors = 0;
             diag_enc = diag_enc.saturating_add(1);
             let total_enc_us = t_enc0.elapsed().as_micros() as u32;
             let pure_enc_us = total_enc_us.saturating_sub(pkt.convert_us);
@@ -841,8 +1264,6 @@ fn run_host_capture_encode_loop(
             for dg in &shards {
                 window_bytes_sent += dg.len() as u64;
                 if let Err(err) = conn.send_datagram(bytes::Bytes::copy_from_slice(dg)) {
-                    // Drop remaining shards of this frame on immediate QUIC queue saturation
-                    // to prevent EasyTier relay bufferbloat.
                     debug!("send_datagram backpressure drop: {err}");
                     sent_all = false;
                     break;
@@ -861,7 +1282,9 @@ fn run_host_capture_encode_loop(
                 }
                 ring.push_back((fid, shards));
             }
-            current = encoder.drain_pending_encoded();
+            current = encoder
+                .as_mut()
+                .and_then(|enc| enc.drain_pending().ok().flatten());
         }
 
         let elapsed = last_telemetry.elapsed();
@@ -870,7 +1293,7 @@ fn run_host_capture_encode_loop(
             let measured_kbps = (((window_bytes_sent as f64) * 8.0) / (secs * 1000.0)) as u32;
             let measured_fps = ((f64::from(window_frames_sent)) / secs).round() as u16;
             let stats = TelemetryStats {
-                stream_epoch: active_epoch.load(Ordering::Relaxed),
+                session_epoch: active_epoch.load(Ordering::Relaxed),
                 capture_p50_us: percentile_u32(&mut cap_samples, 50),
                 capture_p95_us: percentile_u32(&mut cap_samples, 95),
                 convert_p50_us: percentile_u32(&mut csc_samples, 50),
@@ -885,7 +1308,7 @@ fn run_host_capture_encode_loop(
                 fec_recovery_pct: 0.0,
                 bitrate_kbps: measured_kbps,
                 fps: measured_fps,
-                encoder_backend: encoder.backend_name().to_string(),
+                encoder_backend: backend_cli_name(negotiated.host_backend).to_string(),
             };
             cap_samples.clear();
             csc_samples.clear();
@@ -897,19 +1320,19 @@ fn run_host_capture_encode_loop(
                 last_diag_log = Instant::now();
                 let in_ev = host_in_ev.swap(0, Ordering::Relaxed);
                 info!(
-                    "host pipeline stats (2s): cap={} enc={} idr={} send_ok={} send_drop={} max_shards={} in_ev={} need_idr={} | cap={:.1}ms csc={:.1}ms enc={:.1}ms pack={:.1}ms rtt={:.1}ms {}kbps {}fps",
+                    "host pipeline stats (2s): tier={}/{} epoch={} cap={} enc={} idr={} send_ok={} send_drop={} in_ev={} | cap={:.1}ms csc={:.1}ms enc={:.1}ms rtt={:.1}ms {}kbps {}fps",
+                    current_tier_idx + 1,
+                    tiers.len(),
+                    stats.session_epoch,
                     diag_cap,
                     diag_enc,
                     diag_idr,
                     diag_send_ok,
                     diag_send_drop,
-                    diag_max_shards,
                     in_ev,
-                    need_idr,
                     stats.capture_p50_us as f32 / 1000.0,
                     stats.convert_p50_us as f32 / 1000.0,
                     stats.encode_p50_us as f32 / 1000.0,
-                    stats.pack_p50_us as f32 / 1000.0,
                     stats.rtt_ms,
                     stats.bitrate_kbps,
                     stats.fps
@@ -929,24 +1352,274 @@ fn run_host_capture_encode_loop(
     Ok(())
 }
 
-/// Client-side streaming pipeline receiving video + audio media datagrams, driving 4-tier
-/// recovery + 200ms receiver feedback, decoding via hardware decoder + Opus/cpal playback with
-/// video-master A/V sync, and routing discrete vs datagram inputs.
-#[allow(clippy::too_many_arguments)]
+fn spawn_client_decode_worker(
+    route: RouteKind,
+    decode_conn: quinn::Connection,
+    decode_hud: Arc<Mutex<LiveStreamHudStats>>,
+    decode_frame_sink: DecodedFrameSink,
+    decoder_factory: DecoderFactory,
+    decode_rx: std::sync::mpsc::Receiver<ClientDecodeCmd>,
+    decode_ev_tx: mpsc::UnboundedSender<ClientDecodeEvent>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("fluxdesk-video-decode".to_string())
+        .spawn(move || {
+            let mut decoder: Option<Box<dyn VideoDecoder>> = None;
+            let mut worker_epoch = 0u32;
+            let mut worker_tier = 0usize;
+            let mut awaiting_keyframe = true;
+            let mut last_decoded_frame_id: Option<u32> = None;
+            let mut consecutive_decode_errors = 0u32;
+            let mut consecutive_render_errors = 0u32;
+            let mut fallback_emitted_for_epoch = false;
+            let mut last_gap_idr_at = Instant::now() - Duration::from_secs(1);
+
+            loop {
+                match decode_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(ClientDecodeCmd::Destroy) => {
+                        decoder = None;
+                        awaiting_keyframe = true;
+                        last_decoded_frame_id = None;
+                    }
+                    Ok(ClientDecodeCmd::Reconfig { epoch, profile }) => {
+                        // Strict synchronous teardown before instantiating new decoder.
+                        decoder = None;
+                        worker_epoch = epoch;
+                        worker_tier = profile.tier_index;
+                        awaiting_keyframe = true;
+                        last_decoded_frame_id = None;
+                        consecutive_decode_errors = 0;
+                        consecutive_render_errors = 0;
+                        fallback_emitted_for_epoch = false;
+
+                        match (decoder_factory)(DecoderConfig {
+                            codec: profile.codec,
+                            backend: profile.client_backend,
+                            width: profile.encode_width,
+                            height: profile.encode_height,
+                            hdr: profile.hdr,
+                        }) {
+                            Ok(next_dec) => {
+                                info!(
+                                    "client decoder ready: epoch={} tier={} backend={:?}",
+                                    epoch,
+                                    worker_tier,
+                                    next_dec.backend()
+                                );
+                                decoder = Some(next_dec);
+                                let _ = decode_ev_tx.send(ClientDecodeEvent::DecoderInitialized {
+                                    epoch,
+                                    tier_index: worker_tier,
+                                    result: Ok(()),
+                                });
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "client decoder init failed (epoch={} tier={}): {err}",
+                                    epoch, worker_tier
+                                );
+                                fallback_emitted_for_epoch = true;
+                                let _ = decode_ev_tx.send(ClientDecodeEvent::DecoderInitialized {
+                                    epoch,
+                                    tier_index: worker_tier,
+                                    result: Err(err.to_string()),
+                                });
+                            }
+                        }
+                    }
+                    Ok(ClientDecodeCmd::Frame {
+                        epoch,
+                        frame_id,
+                        is_keyframe,
+                        capture_ts_us,
+                        data,
+                    }) => {
+                        if epoch != worker_epoch || fallback_emitted_for_epoch {
+                            continue;
+                        }
+                        let Some(dec) = decoder.as_mut() else {
+                            continue;
+                        };
+                        if awaiting_keyframe {
+                            if !is_keyframe {
+                                if last_gap_idr_at.elapsed() >= Duration::from_millis(250) {
+                                    last_gap_idr_at = Instant::now();
+                                    let _ = decode_ev_tx.send(ClientDecodeEvent::RequestKeyFrame {
+                                        epoch: worker_epoch,
+                                    });
+                                }
+                                continue;
+                            }
+                            awaiting_keyframe = false;
+                        } else if !is_keyframe
+                            && last_decoded_frame_id
+                                .is_some_and(|prev| frame_id != prev.wrapping_add(1))
+                        {
+                            warn!(
+                                "client decode frame gap: prev={:?} got={} epoch={} -> flush & request IDR",
+                                last_decoded_frame_id, frame_id, worker_epoch
+                            );
+                            awaiting_keyframe = true;
+                            last_decoded_frame_id = None;
+                            dec.flush();
+                            if last_gap_idr_at.elapsed() >= Duration::from_millis(150) {
+                                last_gap_idr_at = Instant::now();
+                                let _ = decode_ev_tx.send(ClientDecodeEvent::RequestKeyFrame {
+                                    epoch: worker_epoch,
+                                });
+                            }
+                            continue;
+                        }
+
+                        let t0 = Instant::now();
+                        match dec.decode(&data, u64::from(capture_ts_us)) {
+                            Ok(Some(decoded)) => {
+                                consecutive_decode_errors = 0;
+                                last_decoded_frame_id = Some(frame_id);
+                                let dec_us = t0.elapsed().as_micros() as u32;
+                                if let Ok(mut hud) = decode_hud.lock() {
+                                    if hud.route.is_none() {
+                                        hud.route = Some(route);
+                                    }
+                                    hud.local_decode_us = dec_us;
+                                    hud.stats.rtt_ms = decode_conn.rtt().as_secs_f32() * 1000.0;
+                                }
+                                match (decode_frame_sink)(decoded) {
+                                    Ok(()) => {
+                                        consecutive_render_errors = 0;
+                                        let _ =
+                                            decode_ev_tx.send(ClientDecodeEvent::FrameRendered {
+                                                epoch: worker_epoch,
+                                            });
+                                    }
+                                    Err(render_err) => {
+                                        consecutive_render_errors =
+                                            consecutive_render_errors.saturating_add(1);
+                                        warn!(
+                                            "client video render error ({}/{}): {render_err:#}",
+                                            consecutive_render_errors,
+                                            CONSECUTIVE_ERROR_FALLBACK_THRESHOLD
+                                        );
+                                        if consecutive_render_errors
+                                            >= CONSECUTIVE_ERROR_FALLBACK_THRESHOLD
+                                        {
+                                            fallback_emitted_for_epoch = true;
+                                            decoder = None;
+                                            let _ = decode_ev_tx.send(
+                                                ClientDecodeEvent::FallbackTriggered {
+                                                    epoch: worker_epoch,
+                                                    failed_tier: worker_tier,
+                                                    reason:
+                                                        FallbackReason::ConsecutiveRenderErrors {
+                                                            count: consecutive_render_errors,
+                                                            last_error: render_err.to_string(),
+                                                        },
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                consecutive_decode_errors = 0;
+                                last_decoded_frame_id = Some(frame_id);
+                            }
+                            Err(err) => {
+                                consecutive_decode_errors =
+                                    consecutive_decode_errors.saturating_add(1);
+                                warn!(
+                                    "client video decode error ({}/{}): {err}",
+                                    consecutive_decode_errors, CONSECUTIVE_ERROR_FALLBACK_THRESHOLD
+                                );
+                                awaiting_keyframe = true;
+                                last_decoded_frame_id = None;
+                                dec.flush();
+                                if consecutive_decode_errors >= CONSECUTIVE_ERROR_FALLBACK_THRESHOLD
+                                {
+                                    fallback_emitted_for_epoch = true;
+                                    decoder = None;
+                                    let _ =
+                                        decode_ev_tx.send(ClientDecodeEvent::FallbackTriggered {
+                                            epoch: worker_epoch,
+                                            failed_tier: worker_tier,
+                                            reason: FallbackReason::ConsecutiveDecodeErrors {
+                                                count: consecutive_decode_errors,
+                                                last_error: err.to_string(),
+                                            },
+                                        });
+                                } else {
+                                    let _ = decode_ev_tx.send(ClientDecodeEvent::RequestKeyFrame {
+                                        epoch: worker_epoch,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if awaiting_keyframe
+                            && decoder.is_some()
+                            && !fallback_emitted_for_epoch
+                            && last_gap_idr_at.elapsed() >= Duration::from_millis(500)
+                        {
+                            last_gap_idr_at = Instant::now();
+                            let _ = decode_ev_tx.send(ClientDecodeEvent::RequestKeyFrame {
+                                epoch: worker_epoch,
+                            });
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .expect("spawn fluxdesk-video-decode thread")
+}
+
+fn push_ui_state(
+    tx: &watch::Sender<StreamUiState>,
+    phase: StreamPhase,
+    session_epoch: u32,
+    total_tiers: usize,
+    profile: &StreamProfile,
+    rx_fps: u16,
+    render_fps: u16,
+    last_frame_age_ms: u64,
+    last_error: Option<String>,
+) {
+    tx.send_if_modified(|state| {
+        let next = StreamUiState {
+            phase,
+            session_epoch,
+            tier_index: profile.tier_index,
+            total_tiers: total_tiers.max(1),
+            codec: profile.codec,
+            capture_size: (profile.capture_width, profile.capture_height),
+            encode_size: (profile.encode_width, profile.encode_height),
+            fps: profile.fps,
+            host_backend: profile.host_backend,
+            client_backend: profile.client_backend,
+            rx_fps,
+            render_fps,
+            last_frame_age_ms,
+            last_error,
+        };
+        if *state == next {
+            false
+        } else {
+            *state = next;
+            true
+        }
+    });
+}
+
+/// Client-side streaming pipeline implementing an explicit FSM (`Negotiating` -> `ProbingFirstFrame`
+/// -> `Streaming` <-> `Reconfiguring` -> `Error`), 3s first-frame watchdog, `session_epoch`
+/// isolation, 5-error auto fallback, synchronous decoder teardown, and `StreamUiState` reporting.
 pub fn spawn_client_media_pipeline(
     session: UnifiedQuicSession,
-    negotiated: MediaCapabilityAnswer,
-    route: RouteKind,
+    params: ClientPipelineParams,
     mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
     mut ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
     mut clipboard_rx: mpsc::UnboundedReceiver<ClipboardPayload>,
-    session_id: String,
-    frame_sink: DecodedFrameSink,
-    cursor_sink: CursorShapeSink,
-    hud_stats: Arc<Mutex<LiveStreamHudStats>>,
-    audio_muted: Arc<AtomicBool>,
-    ended: Arc<AtomicBool>,
-    preempted_flag: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let conn = session.connection.clone();
@@ -956,195 +1629,19 @@ pub fn spawn_client_media_pipeline(
         let mut aux_recv = session.aux_recv;
 
         let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<ClientDecodeCmd>(24);
-        let (idr_req_tx, mut idr_req_rx) = mpsc::unbounded_channel::<u32>();
-        let decode_conn = conn.clone();
-        let decode_hud = Arc::clone(&hud_stats);
-        let decode_frame_sink = Arc::clone(&frame_sink);
-        let init_codec = negotiated.selected_codec.codec;
-        let init_width = negotiated.width;
-        let init_height = negotiated.height;
-        let init_hdr = negotiated.hdr;
-        let _decode_thread = std::thread::Builder::new()
-            .name("fluxdesk-video-decode".to_string())
-            .spawn(move || {
-                let mut decoder: Option<Box<dyn VideoDecoder>> = match create_default_decoder(
-                    DecoderConfig {
-                        codec: init_codec,
-                        width: init_width,
-                        height: init_height,
-                        hdr: init_hdr,
-                    },
-                ) {
-                    Ok(d) => {
-                        info!("client decoder ready: {}", d.backend_name());
-                        Some(d)
-                    }
-                    Err(err) => {
-                        warn!("client hardware decoder unavailable: {err:#}");
-                        None
-                    }
-                };
-                let mut active_epoch = 1u32;
-                let mut active_codec = init_codec;
-                let mut active_hdr = init_hdr;
-                let mut awaiting_keyframe = true;
-                let mut last_decoded_frame_id: Option<u32> = None;
-                let mut last_gap_idr_at = Instant::now() - Duration::from_secs(1);
-                let mut last_gap_log_at = Instant::now() - Duration::from_secs(1);
-                let mut last_dec_log_at = Instant::now();
-                let mut dec_rx_cnt: u32 = 0;
-                let mut dec_skip_wait: u32 = 0;
-                let mut dec_gap_reset: u32 = 0;
-                let mut dec_ok_cnt: u32 = 0;
-                let mut dec_none_cnt: u32 = 0;
+        let (decode_ev_tx, mut decode_ev_rx) = mpsc::unbounded_channel::<ClientDecodeEvent>();
+        let decode_thread = spawn_client_decode_worker(
+            params.route,
+            conn.clone(),
+            Arc::clone(&params.hud_stats),
+            Arc::clone(&params.frame_sink),
+            Arc::clone(&params.decoder_factory),
+            decode_rx,
+            decode_ev_tx,
+        );
 
-                loop {
-                    match decode_rx.recv_timeout(Duration::from_millis(500)) {
-                        Ok(ClientDecodeCmd::Reconfig {
-                            epoch,
-                            codec,
-                            width,
-                            height,
-                            hdr,
-                        }) => {
-                            active_epoch = epoch;
-                            awaiting_keyframe = true;
-                            last_decoded_frame_id = None;
-                            if codec == active_codec && hdr == active_hdr {
-                                if let Some(dec) = decoder.as_mut() {
-                                    let _ = dec.reset();
-                                }
-                            } else if let Ok(next_dec) = create_default_decoder(DecoderConfig {
-                                codec,
-                                width,
-                                height,
-                                hdr,
-                            }) {
-                                active_codec = codec;
-                                active_hdr = hdr;
-                                decoder = Some(next_dec);
-                            }
-                        }
-                        Ok(ClientDecodeCmd::Frame {
-                            epoch,
-                            frame_id,
-                            is_keyframe,
-                            capture_ts_us,
-                            data,
-                        }) => {
-                            dec_rx_cnt = dec_rx_cnt.saturating_add(1);
-                            if epoch != active_epoch {
-                                continue;
-                            }
-                            let Some(dec) = decoder.as_mut() else {
-                                continue;
-                            };
-                            if awaiting_keyframe {
-                                if !is_keyframe {
-                                    dec_skip_wait = dec_skip_wait.saturating_add(1);
-                                    if last_gap_idr_at.elapsed() >= Duration::from_millis(250) {
-                                        last_gap_idr_at = Instant::now();
-                                        let _ = idr_req_tx.send(active_epoch);
-                                    }
-                                    continue;
-                                }
-                                awaiting_keyframe = false;
-                            } else if !is_keyframe
-                                && last_decoded_frame_id
-                                    .is_some_and(|prev| frame_id != prev.wrapping_add(1))
-                            {
-                                dec_gap_reset = dec_gap_reset.saturating_add(1);
-                                if last_gap_log_at.elapsed() >= Duration::from_millis(500) {
-                                    last_gap_log_at = Instant::now();
-                                    warn!(
-                                        "client decode frame gap: prev={:?} got={} epoch={} -> reset & request IDR",
-                                        last_decoded_frame_id, frame_id, active_epoch
-                                    );
-                                }
-                                awaiting_keyframe = true;
-                                last_decoded_frame_id = None;
-                                let _ = dec.reset();
-                                if last_gap_idr_at.elapsed() >= Duration::from_millis(150) {
-                                    last_gap_idr_at = Instant::now();
-                                    let _ = idr_req_tx.send(active_epoch);
-                                }
-                                continue;
-                            }
-                            let t0 = Instant::now();
-                            match dec.decode(&data, u64::from(capture_ts_us)) {
-                                Ok(Some(decoded)) => {
-                                    dec_ok_cnt = dec_ok_cnt.saturating_add(1);
-                                    last_decoded_frame_id = Some(frame_id);
-                                    let dec_us = t0.elapsed().as_micros() as u32;
-                                    if let Ok(mut hud) = decode_hud.lock() {
-                                        if hud.route.is_none() {
-                                            hud.route = Some(route);
-                                        }
-                                        hud.local_decode_us = dec_us;
-                                        hud.stats.rtt_ms = decode_conn.rtt().as_secs_f32() * 1000.0;
-                                    }
-                                    decode_frame_sink(decoded);
-                                }
-                                Ok(None) => {
-                                    dec_none_cnt = dec_none_cnt.saturating_add(1);
-                                    last_decoded_frame_id = Some(frame_id);
-                                }
-                                Err(err) => {
-                                    warn!("client video decode error (resetting & requesting IDR): {err:#}");
-                                    awaiting_keyframe = true;
-                                    last_decoded_frame_id = None;
-                                    let _ = dec.reset();
-                                    let _ = idr_req_tx.send(active_epoch);
-                                }
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if awaiting_keyframe
-                                && decoder.is_some()
-                                && last_gap_idr_at.elapsed() >= Duration::from_millis(500)
-                            {
-                                last_gap_idr_at = Instant::now();
-                                let _ = idr_req_tx.send(active_epoch);
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                    if last_dec_log_at.elapsed() >= Duration::from_secs(2) {
-                        last_dec_log_at = Instant::now();
-                        let (dec_ms, ren_ms, rtt_ms) = decode_hud
-                            .lock()
-                            .map(|h| {
-                                (
-                                    h.local_decode_us as f32 / 1000.0,
-                                    h.local_render_us as f32 / 1000.0,
-                                    h.stats.rtt_ms,
-                                )
-                            })
-                            .unwrap_or((0.0, 0.0, 0.0));
-                        info!(
-                            "client decode stats (2s): rx={} skip_wait_idr={} gap_reset={} dec_ok={} dec_none={} awaiting_idr={} last_fid={:?} | dec={:.1}ms ren={:.1}ms rtt={:.1}ms",
-                            dec_rx_cnt,
-                            dec_skip_wait,
-                            dec_gap_reset,
-                            dec_ok_cnt,
-                            dec_none_cnt,
-                            awaiting_keyframe,
-                            last_decoded_frame_id,
-                            dec_ms,
-                            ren_ms,
-                            rtt_ms
-                        );
-                        dec_rx_cnt = 0;
-                        dec_skip_wait = 0;
-                        dec_gap_reset = 0;
-                        dec_ok_cnt = 0;
-                        dec_none_cnt = 0;
-                    }
-                }
-            });
-
-        let is_wan = !matches!(route, RouteKind::LanDirect);
-        let audio_frame_ms = negotiated.audio_opus_frame_ms;
+        let is_wan = !matches!(params.route, RouteKind::LanDirect);
+        let audio_frame_ms = params.negotiated.audio_opus_frame_ms;
         let mut audio_jitter = AudioJitterBuffer::new(is_wan, audio_frame_ms.max(5));
         let mut audio_player: Option<Box<dyn AudioPlayer>> = if audio_frame_ms > 0 {
             match create_default_audio_player(AudioCodecConfig {
@@ -1168,28 +1665,35 @@ pub fn spawn_client_media_pipeline(
             None
         };
 
-        let mut active_epoch = 1u32;
+        let mut phase = StreamPhase::Negotiating;
+        let mut active_epoch = params.initial_epoch.max(1);
+        let total_tiers = params.total_tiers.max(1);
+        let mut current_profile = params.negotiated.clone();
+        let mut last_error: Option<String> = None;
+
         let clip_sink = ClipboardSink::default();
         let mut reassembler = FrameReassembler::new(active_epoch);
         let mut recovery = RecoveryScheduler::new();
-        let mut last_frame_at = Instant::now();
-        let mut last_feedback_at = Instant::now();
-        let mut last_rx_diag_at = Instant::now();
-        let mut diag_dg_rx: u32 = 0;
-        let mut diag_assembled: u32 = 0;
-        let mut diag_kf: u32 = 0;
-        let mut diag_q_drop: u32 = 0;
-        let mut diag_in_sent: u32 = 0;
-        let mut last_loss_pct: f32 = 0.0;
-        let mut recovery_tick = tokio::time::interval(Duration::from_millis(30));
-        let mut audio_tick = tokio::time::interval(Duration::from_millis(
-            u64::from(audio_frame_ms.clamp(5, 20)),
-        ));
-        audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let started_at = Instant::now();
 
-        // Dedicated reader tasks make length-prefixed Stream 0/1 reads strictly cancel-safe
-        // across `tokio::select!` wakeups (preventing mid-frame cancellation corrupting stream framing).
+        let started_at = Instant::now();
+        let mut epoch_started_at = Instant::now();
+        let mut last_frame_at = Instant::now();
+        let mut has_rendered_in_epoch = false;
+        let mut first_frame_deadline: Option<tokio::time::Instant> = None;
+        let mut reconfig_deadline: Option<tokio::time::Instant> = None;
+
+        let mut last_feedback_at = Instant::now();
+        let mut fps_window_start = Instant::now();
+        let mut rx_window_frames: u16 = 0;
+        let mut render_window_frames: u16 = 0;
+        let mut current_rx_fps: u16 = 0;
+        let mut current_render_fps: u16 = 0;
+
+        let mut recovery_tick = tokio::time::interval(Duration::from_millis(30));
+        let mut audio_tick =
+            tokio::time::interval(Duration::from_millis(u64::from(audio_frame_ms.clamp(5, 20))));
+        audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         let (s0_in_tx, mut s0_in_rx) = mpsc::unbounded_channel::<anyhow::Result<ControlMessage>>();
         let s0_recv_task = tokio::spawn(async move {
             loop {
@@ -1211,69 +1715,275 @@ pub fn spawn_client_media_pipeline(
             }
         });
 
-        info!(
-            "client media pipeline started: session_id={} codec={:?} {}x{}@{}fps route={:?}",
-            session_id,
-            negotiated.selected_codec.codec,
-            negotiated.width,
-            negotiated.height,
-            negotiated.fps,
-            route
+        // Trigger initial decoder creation immediately.
+        push_ui_state(
+            &params.ui_state_tx,
+            phase,
+            active_epoch,
+            total_tiers,
+            &current_profile,
+            current_rx_fps,
+            current_render_fps,
+            0,
+            None,
         );
+        let _ = decode_tx.send(ClientDecodeCmd::Reconfig {
+            epoch: active_epoch,
+            profile: current_profile.clone(),
+        });
+
+        info!(
+            "client media pipeline started: session_id={} epoch={} codec={:?} {}x{}@{}fps route={:?}",
+            params.session_id,
+            active_epoch,
+            current_profile.codec,
+            current_profile.encode_width,
+            current_profile.encode_height,
+            current_profile.fps,
+            params.route
+        );
+
         loop {
+            let ff_sleep = async {
+                if let Some(deadline) = first_frame_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let rc_sleep = async {
+                if let Some(deadline) = reconfig_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
+                _ = ff_sleep, if phase == StreamPhase::ProbingFirstFrame && first_frame_deadline.is_some() => {
+                    first_frame_deadline = None;
+                    phase = StreamPhase::Reconfiguring;
+                    reconfig_deadline = Some(tokio::time::Instant::now() + params.reconfig_timeout);
+                    let msg = format!(
+                        "first frame not rendered within {}ms on epoch {} (tier {})",
+                        params.first_frame_timeout.as_millis(),
+                        active_epoch,
+                        current_profile.tier_index
+                    );
+                    warn!("{msg}");
+                    last_error = Some(msg);
+                    let _ = decode_tx.send(ClientDecodeCmd::Destroy);
+                    push_ui_state(
+                        &params.ui_state_tx,
+                        phase,
+                        active_epoch,
+                        total_tiers,
+                        &current_profile,
+                        current_rx_fps,
+                        current_render_fps,
+                        epoch_started_at.elapsed().as_millis() as u64,
+                        last_error.clone(),
+                    );
+                    if let Err(err) = write_frame(&mut ctrl_send, &ControlMessage::FallbackRequest {
+                        session_epoch: active_epoch,
+                        failed_tier: current_profile.tier_index,
+                        reason: FallbackReason::FirstFrameTimeout,
+                    }).await {
+                        warn!("client failed to send FirstFrameTimeout FallbackRequest: {err:#}");
+                        break;
+                    }
+                }
+                _ = rc_sleep, if phase == StreamPhase::Reconfiguring && reconfig_deadline.is_some() => {
+                    reconfig_deadline = None;
+                    phase = StreamPhase::Error;
+                    let msg = last_error.clone().unwrap_or_else(|| {
+                        format!(
+                            "reconfigure timed out after {}ms waiting for HostSelectProfile",
+                            params.reconfig_timeout.as_millis()
+                        )
+                    });
+                    warn!("client entering Error phase: {msg}");
+                    last_error = Some(msg.clone());
+                    let _ = decode_tx.send(ClientDecodeCmd::Destroy);
+                    push_ui_state(
+                        &params.ui_state_tx,
+                        phase,
+                        active_epoch,
+                        total_tiers,
+                        &current_profile,
+                        current_rx_fps,
+                        current_render_fps,
+                        epoch_started_at.elapsed().as_millis() as u64,
+                        last_error.clone(),
+                    );
+                }
+                Some(ev) = decode_ev_rx.recv() => {
+                    match ev {
+                        ClientDecodeEvent::DecoderInitialized { epoch, tier_index, result } => {
+                            if epoch != active_epoch {
+                                continue;
+                            }
+                            match result {
+                                Ok(()) => {
+                                    phase = StreamPhase::ProbingFirstFrame;
+                                    epoch_started_at = Instant::now();
+                                    has_rendered_in_epoch = false;
+                                    reconfig_deadline = None;
+                                    first_frame_deadline = Some(
+                                        tokio::time::Instant::now() + params.first_frame_timeout,
+                                    );
+                                    push_ui_state(
+                                        &params.ui_state_tx,
+                                        phase,
+                                        active_epoch,
+                                        total_tiers,
+                                        &current_profile,
+                                        current_rx_fps,
+                                        current_render_fps,
+                                        0,
+                                        last_error.clone(),
+                                    );
+                                    let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                        session_epoch: active_epoch,
+                                        last_good_frame_id: None,
+                                    }).await;
+                                }
+                                Err(err_detail) => {
+                                    phase = StreamPhase::Reconfiguring;
+                                    first_frame_deadline = None;
+                                    reconfig_deadline = Some(
+                                        tokio::time::Instant::now() + params.reconfig_timeout,
+                                    );
+                                    last_error = Some(err_detail.clone());
+                                    push_ui_state(
+                                        &params.ui_state_tx,
+                                        phase,
+                                        active_epoch,
+                                        total_tiers,
+                                        &current_profile,
+                                        current_rx_fps,
+                                        current_render_fps,
+                                        0,
+                                        last_error.clone(),
+                                    );
+                                    if let Err(err) = write_frame(&mut ctrl_send, &ControlMessage::FallbackRequest {
+                                        session_epoch: epoch,
+                                        failed_tier: tier_index,
+                                        reason: FallbackReason::DecoderInitFailed(err_detail),
+                                    }).await {
+                                        warn!("client failed to send DecoderInitFailed FallbackRequest: {err:#}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        ClientDecodeEvent::FrameRendered { epoch } => {
+                            if epoch != active_epoch {
+                                continue;
+                            }
+                            last_frame_at = Instant::now();
+                            has_rendered_in_epoch = true;
+                            render_window_frames = render_window_frames.saturating_add(1);
+                            if phase == StreamPhase::ProbingFirstFrame {
+                                phase = StreamPhase::Streaming;
+                                first_frame_deadline = None;
+                                reconfig_deadline = None;
+                                last_error = None;
+                                push_ui_state(
+                                    &params.ui_state_tx,
+                                    phase,
+                                    active_epoch,
+                                    total_tiers,
+                                    &current_profile,
+                                    current_rx_fps,
+                                    current_render_fps,
+                                    0,
+                                    None,
+                                );
+                            }
+                        }
+                        ClientDecodeEvent::RequestKeyFrame { epoch } => {
+                            if epoch == active_epoch
+                                && matches!(phase, StreamPhase::ProbingFirstFrame | StreamPhase::Streaming)
+                            {
+                                let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                    session_epoch: active_epoch,
+                                    last_good_frame_id: reassembler.last_emitted_frame_id(),
+                                }).await;
+                            }
+                        }
+                        ClientDecodeEvent::FallbackTriggered { epoch, failed_tier, reason } => {
+                            if epoch != active_epoch
+                                || matches!(phase, StreamPhase::Reconfiguring | StreamPhase::Error)
+                            {
+                                continue;
+                            }
+                            phase = StreamPhase::Reconfiguring;
+                            first_frame_deadline = None;
+                            reconfig_deadline =
+                                Some(tokio::time::Instant::now() + params.reconfig_timeout);
+                            last_error = Some(format!("{reason:?}"));
+                            push_ui_state(
+                                &params.ui_state_tx,
+                                phase,
+                                active_epoch,
+                                total_tiers,
+                                &current_profile,
+                                current_rx_fps,
+                                current_render_fps,
+                                epoch_started_at.elapsed().as_millis() as u64,
+                                last_error.clone(),
+                            );
+                            if let Err(err) = write_frame(&mut ctrl_send, &ControlMessage::FallbackRequest {
+                                session_epoch: epoch,
+                                failed_tier,
+                                reason,
+                            }).await {
+                                warn!("client failed to send FallbackRequest: {err:#}");
+                                break;
+                            }
+                        }
+                    }
+                }
                 dg = conn.read_datagram() => {
                     let bytes = match dg {
                         Ok(b) => b,
                         Err(err) => {
                             warn!("client media pipeline datagram rx closed: {err}");
-                            break;
+                            if phase != StreamPhase::Error {
+                                break;
+                            }
+                            continue;
                         }
                     };
                     if let Some(audio_dg) = decode_audio_datagram(&bytes) {
-                        if audio_player.is_some() {
+                        if audio_dg.session_epoch == active_epoch && audio_player.is_some() {
                             audio_jitter.push(audio_dg);
                         }
                         continue;
                     }
-                    diag_dg_rx = diag_dg_rx.saturating_add(1);
+                    if !matches!(phase, StreamPhase::ProbingFirstFrame | StreamPhase::Streaming) {
+                        continue;
+                    }
                     match reassembler.push_datagram(&bytes) {
                         Ok(Some(assembled)) => {
-                            last_frame_at = Instant::now();
-                            diag_assembled = diag_assembled.saturating_add(1);
-                            if assembled.is_keyframe {
-                                diag_kf = diag_kf.saturating_add(1);
-                            }
-                            // Video is strictly master: update reference clock without delaying video.
+                            rx_window_frames = rx_window_frames.saturating_add(1);
                             audio_jitter.update_video_pts(assembled.capture_ts_us);
-                            if decode_tx
-                                .try_send(ClientDecodeCmd::Frame {
-                                    epoch: active_epoch,
-                                    frame_id: assembled.frame_id,
-                                    is_keyframe: assembled.is_keyframe,
-                                    capture_ts_us: assembled.capture_ts_us,
-                                    data: assembled.data,
-                                })
-                                .is_err()
-                            {
-                                diag_q_drop = diag_q_drop.saturating_add(1);
-                            }
+                            let _ = decode_tx.try_send(ClientDecodeCmd::Frame {
+                                epoch: active_epoch,
+                                frame_id: assembled.frame_id,
+                                is_keyframe: assembled.is_keyframe,
+                                capture_ts_us: assembled.capture_ts_us,
+                                data: assembled.data,
+                            });
                         }
                         Ok(None) => {}
                         Err(err) => debug!("reassembler error: {err:#}"),
                     }
                 }
-                Some(req_epoch) = idr_req_rx.recv() => {
-                    if req_epoch == active_epoch {
-                        let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
-                            stream_epoch: active_epoch,
-                            last_good_frame_id: reassembler.last_emitted_frame_id(),
-                        }).await;
-                    }
-                }
                 _ = audio_tick.tick(), if audio_player.is_some() => {
                     if let Some(player) = audio_player.as_mut() {
-                        player.set_muted(audio_muted.load(Ordering::Relaxed));
+                        player.set_muted(params.audio_muted.load(Ordering::Relaxed));
                         player.set_playback_rate(audio_jitter.playback_rate());
                         match audio_jitter.pop_next() {
                             AudioPop::Packet(pkt) => {
@@ -1291,11 +2001,13 @@ pub fn spawn_client_media_pipeline(
                     }
                 }
                 Some(ev) = input_rx.recv() => {
-                    diag_in_sent = diag_in_sent.saturating_add(1);
+                    if phase != StreamPhase::Streaming && phase != StreamPhase::ProbingFirstFrame {
+                        continue;
+                    }
                     match ev {
                         InputEvent::MouseMoveRel { dx, dy } => {
                             let ts = started_at.elapsed().as_micros() as u32;
-                            let dg = encode_mouse_rel_datagram((active_epoch & 0xff) as u8, dx, dy, ts);
+                            let dg = encode_mouse_rel_datagram(active_epoch, dx, dy, ts);
                             let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&dg));
                         }
                         other => {
@@ -1308,6 +2020,7 @@ pub fn spawn_client_media_pipeline(
                 }
                 Some(cmd) = ctrl_cmd_rx.recv() => {
                     let is_end = matches!(cmd, ControlMessage::EndStream { .. });
+                    let is_compat = matches!(cmd, ControlMessage::SwitchCompatMode { .. });
                     if let Err(err) = write_frame(&mut ctrl_send, &cmd).await {
                         warn!("client s0 ctrl command write failed: {err:#}");
                         break;
@@ -1316,35 +2029,108 @@ pub fn spawn_client_media_pipeline(
                         info!("client sent EndStream; closing pipeline");
                         break;
                     }
+                    if is_compat {
+                        phase = StreamPhase::Reconfiguring;
+                        first_frame_deadline = None;
+                        reconfig_deadline =
+                            Some(tokio::time::Instant::now() + params.reconfig_timeout);
+                        last_error = None;
+                        let _ = decode_tx.send(ClientDecodeCmd::Destroy);
+                        push_ui_state(
+                            &params.ui_state_tx,
+                            phase,
+                            active_epoch,
+                            total_tiers,
+                            &current_profile,
+                            current_rx_fps,
+                            current_render_fps,
+                            0,
+                            None,
+                        );
+                    }
                 }
                 Some(payload) = clipboard_rx.recv() => {
                     let _ = write_frame(&mut aux_send, &ControlMessage::ClipboardUpdate {
-                        session_id: session_id.clone(),
+                        session_id: params.session_id.clone(),
                         payload,
                     }).await;
                 }
                 Some(s0_msg) = s0_in_rx.recv() => {
                     match s0_msg {
-                        Ok(ControlMessage::StreamReconfig(rc)) => {
-                            active_epoch = rc.stream_epoch;
+                        Ok(ControlMessage::HostSelectProfile {
+                            session_epoch,
+                            profile,
+                        }) => {
+                            if session_epoch < active_epoch {
+                                debug!(
+                                    "ignoring stale HostSelectProfile epoch={} (active={})",
+                                    session_epoch, active_epoch
+                                );
+                                continue;
+                            }
+                            active_epoch = session_epoch;
+                            current_profile = profile.clone();
+                            phase = StreamPhase::Reconfiguring;
+                            first_frame_deadline = None;
+                            reconfig_deadline =
+                                Some(tokio::time::Instant::now() + params.reconfig_timeout);
+                            epoch_started_at = Instant::now();
+                            has_rendered_in_epoch = false;
                             reassembler.set_active_epoch(active_epoch);
+                            recovery = RecoveryScheduler::new();
+
+                            push_ui_state(
+                                &params.ui_state_tx,
+                                phase,
+                                active_epoch,
+                                total_tiers,
+                                &current_profile,
+                                current_rx_fps,
+                                current_render_fps,
+                                0,
+                                last_error.clone(),
+                            );
                             let _ = decode_tx.send(ClientDecodeCmd::Reconfig {
                                 epoch: active_epoch,
-                                codec: rc.codec.codec,
-                                width: rc.width,
-                                height: rc.height,
-                                hdr: rc.hdr,
+                                profile: profile.clone(),
                             });
-                            info!("client applied StreamReconfig epoch={} {}x{}@{}", rc.stream_epoch, rc.width, rc.height, rc.fps);
+                            info!(
+                                "client applied HostSelectProfile epoch={} tier={} {:?} {}x{}@{}",
+                                session_epoch,
+                                profile.tier_index,
+                                profile.codec,
+                                profile.encode_width,
+                                profile.encode_height,
+                                profile.fps
+                            );
+                        }
+                        Ok(ControlMessage::StreamFailed { reason, .. }) => {
+                            warn!("host reported StreamFailed (tiers exhausted): {reason}");
+                            phase = StreamPhase::Error;
+                            first_frame_deadline = None;
+                            reconfig_deadline = None;
+                            last_error = Some(reason);
+                            let _ = decode_tx.send(ClientDecodeCmd::Destroy);
+                            push_ui_state(
+                                &params.ui_state_tx,
+                                phase,
+                                active_epoch,
+                                total_tiers,
+                                &current_profile,
+                                current_rx_fps,
+                                current_render_fps,
+                                epoch_started_at.elapsed().as_millis() as u64,
+                                last_error.clone(),
+                            );
                         }
                         Ok(ControlMessage::SessionPreempted { by_device_name, .. }) => {
                             warn!("stream preempted by {by_device_name}");
-                            preempted_flag.store(true, Ordering::Relaxed);
+                            params.preempted_flag.store(true, Ordering::Relaxed);
                             break;
                         }
                         Ok(ControlMessage::Input(InputEvent::PointerModeChanged { relative })) => {
                             if relative {
-                                cursor_sink(CursorShapeUpdate {
+                                (params.cursor_sink)(CursorShapeUpdate {
                                     shape_hash: 0,
                                     width: 0,
                                     height: 0,
@@ -1364,18 +2150,18 @@ pub fn spawn_client_media_pipeline(
                 }
                 Some(s1_msg) = s1_in_rx.recv() => {
                     match s1_msg {
-                        Ok(ControlMessage::CursorShape(shape)) => cursor_sink(shape),
+                        Ok(ControlMessage::CursorShape(shape)) => (params.cursor_sink)(shape),
                         Ok(ControlMessage::ClipboardUpdate { payload, .. }) => {
                             clip_sink.apply(payload);
                         }
                         Ok(ControlMessage::Telemetry(mut t)) => {
                             t.rtt_ms = conn.rtt().as_secs_f32() * 1000.0;
-                            if let Ok(mut hud) = hud_stats.lock() {
+                            if let Ok(mut hud) = params.hud_stats.lock() {
                                 t.decode_p50_us = hud.local_decode_us;
                                 t.render_p50_us = hud.local_render_us;
                                 t.loss_rate_pct = hud.stats.loss_rate_pct;
                                 t.fec_recovery_pct = hud.stats.fec_recovery_pct;
-                                hud.route = Some(route);
+                                hud.route = Some(params.route);
                                 hud.stats = t;
                             }
                         }
@@ -1390,77 +2176,102 @@ pub fn spawn_client_media_pipeline(
                     let now = Instant::now();
                     let rtt = conn.rtt();
 
-                    // Tier 2/3/4 loss recovery: check incomplete pending frame for NACK bitmap first.
-                    if let Some((fid, bitmap)) =
-                        reassembler.oldest_incomplete_frame(Duration::from_millis(25), now)
-                    {
-                        if let Some(action) = recovery.on_incomplete_frame(
-                            active_epoch,
-                            fid,
-                            bitmap,
-                            reassembler.last_emitted_frame_id(),
-                            rtt,
-                            now,
-                        ) {
-                            match action {
-                                RecoveryAction::SendNack {
-                                    stream_epoch,
-                                    frame_id,
-                                    missing_bitmap,
-                                } => {
-                                    let _ = write_frame(&mut ctrl_send, &ControlMessage::NackFrame {
-                                        stream_epoch,
+                    if fps_window_start.elapsed() >= Duration::from_secs(1) {
+                        let secs = fps_window_start.elapsed().as_secs_f64().max(0.1);
+                        current_rx_fps = (f64::from(rx_window_frames) / secs).round() as u16;
+                        current_render_fps = (f64::from(render_window_frames) / secs).round() as u16;
+                        rx_window_frames = 0;
+                        render_window_frames = 0;
+                        fps_window_start = now;
+                    }
+
+                    let age_ms = if has_rendered_in_epoch {
+                        now.saturating_duration_since(last_frame_at).as_millis() as u64
+                    } else {
+                        now.saturating_duration_since(epoch_started_at).as_millis() as u64
+                    };
+                    push_ui_state(
+                        &params.ui_state_tx,
+                        phase,
+                        active_epoch,
+                        total_tiers,
+                        &current_profile,
+                        current_rx_fps,
+                        current_render_fps,
+                        age_ms,
+                        last_error.clone(),
+                    );
+
+                    if matches!(phase, StreamPhase::ProbingFirstFrame | StreamPhase::Streaming) {
+                        if let Some((fid, bitmap)) =
+                            reassembler.oldest_incomplete_frame(Duration::from_millis(25), now)
+                        {
+                            if let Some(action) = recovery.on_incomplete_frame(
+                                active_epoch,
+                                fid,
+                                bitmap,
+                                reassembler.last_emitted_frame_id(),
+                                rtt,
+                                now,
+                            ) {
+                                match action {
+                                    RecoveryAction::SendNack {
+                                        session_epoch,
                                         frame_id,
                                         missing_bitmap,
-                                    }).await;
-                                }
-                                RecoveryAction::SendRpsi {
-                                    stream_epoch,
-                                    reference_frame_id,
-                                } => {
-                                    let _ = write_frame(&mut ctrl_send, &ControlMessage::Rpsi {
-                                        stream_epoch,
+                                    } => {
+                                        let _ = write_frame(&mut ctrl_send, &ControlMessage::NackFrame {
+                                            session_epoch,
+                                            frame_id,
+                                            missing_bitmap,
+                                        }).await;
+                                    }
+                                    RecoveryAction::SendRpsi {
+                                        session_epoch,
                                         reference_frame_id,
-                                    }).await;
-                                }
-                                RecoveryAction::RequestKeyFrame {
-                                    stream_epoch,
-                                    last_good_frame_id,
-                                } => {
-                                    let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
-                                        stream_epoch,
+                                    } => {
+                                        let _ = write_frame(&mut ctrl_send, &ControlMessage::Rpsi {
+                                            session_epoch,
+                                            reference_frame_id,
+                                        }).await;
+                                    }
+                                    RecoveryAction::RequestKeyFrame {
+                                        session_epoch,
                                         last_good_frame_id,
-                                    }).await;
+                                    } => {
+                                        let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                            session_epoch,
+                                            last_good_frame_id,
+                                        }).await;
+                                    }
                                 }
                             }
-                        }
-                    } else if reassembler.last_emitted_frame_id().is_none()
-                        && now.duration_since(last_frame_at) >= Duration::from_millis(300)
-                    {
-                        if let Some(RecoveryAction::RequestKeyFrame {
-                            stream_epoch,
-                            last_good_frame_id,
-                        }) = recovery.on_incomplete_frame(
-                            active_epoch,
-                            1,
-                            0,
-                            None,
-                            rtt,
-                            now,
-                        ) {
-                            let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
-                                stream_epoch,
+                        } else if reassembler.last_emitted_frame_id().is_none()
+                            && now.duration_since(epoch_started_at) >= Duration::from_millis(300)
+                        {
+                            if let Some(RecoveryAction::RequestKeyFrame {
+                                session_epoch,
                                 last_good_frame_id,
-                            }).await;
+                            }) = recovery.on_incomplete_frame(
+                                active_epoch,
+                                1,
+                                0,
+                                None,
+                                rtt,
+                                now,
+                            ) {
+                                let _ = write_frame(&mut ctrl_send, &ControlMessage::RequestKeyFrame {
+                                    session_epoch,
+                                    last_good_frame_id,
+                                }).await;
+                            }
                         }
                     }
 
-                    // Every 200ms report loss / FEC / delay gradient back to Host for dynamic FEC & ABR.
                     if now.duration_since(last_feedback_at) >= Duration::from_millis(200) {
                         last_feedback_at = now;
                         let st = reassembler.take_window_stats();
-                        last_loss_pct = st.loss_rate_pct;
-                        if let Ok(mut hud) = hud_stats.lock() {
+                        if let Ok(mut hud) = params.hud_stats.lock() {
                             hud.stats.loss_rate_pct = st.loss_rate_pct;
                             hud.stats.fec_recovery_pct = st.fec_recovery_pct;
                             hud.stats.rtt_ms = rtt.as_secs_f32() * 1000.0;
@@ -1472,28 +2283,19 @@ pub fn spawn_client_media_pipeline(
                             delivered_kbps: st.delivered_kbps,
                         }).await;
                     }
-                    if last_rx_diag_at.elapsed() >= Duration::from_secs(2) {
-                        last_rx_diag_at = Instant::now();
-                        info!(
-                            "client rx stats (2s): dg={} assembled={} kf={} queue_drop={} in_sent={} loss={:.1}%",
-                            diag_dg_rx, diag_assembled, diag_kf, diag_q_drop, diag_in_sent, last_loss_pct
-                        );
-                        diag_dg_rx = 0;
-                        diag_assembled = 0;
-                        diag_kf = 0;
-                        diag_q_drop = 0;
-                        diag_in_sent = 0;
-                    }
                 }
             }
         }
+        let _ = decode_tx.send(ClientDecodeCmd::Destroy);
+        drop(decode_tx);
+        let _ = decode_thread.join();
         s0_recv_task.abort();
         s1_recv_task.abort();
-        ended.store(true, Ordering::Relaxed);
+        params.ended.store(true, Ordering::Relaxed);
         info!(
             "client media pipeline exited: session_id={} preempted={}",
-            session_id,
-            preempted_flag.load(Ordering::Relaxed)
+            params.session_id,
+            params.preempted_flag.load(Ordering::Relaxed)
         );
     })
 }
@@ -1505,4 +2307,877 @@ fn percentile_u32(samples: &mut [u32], pct: usize) -> u32 {
     samples.sort_unstable();
     let idx = ((samples.len() - 1) * pct.min(100)) / 100;
     samples[idx]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use fluxdesk_proto::{DeviceIdentity, MediaCapabilities, RuntimeVersions};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::mux::{QuicPathProfile, QuicServer, connect_quic_session};
+
+    struct TestQuicRig {
+        _srv: QuicServer,
+        _ep: quinn::Endpoint,
+        host_sess: UnifiedQuicSession,
+        client_sess: UnifiedQuicSession,
+    }
+
+    fn dummy_caps(id: &str) -> NodeCapabilities {
+        NodeCapabilities {
+            device_id: id.to_string(),
+            hostname: "fsm-test".to_string(),
+            os: OsKind::current(),
+            arch: std::env::consts::ARCH.to_string(),
+            quic_port: 0,
+            host_enabled: true,
+            virtual_display_supported: false,
+            displays: Vec::new(),
+            media: MediaCapabilities::default(),
+            lan_addrs: vec!["127.0.0.1".to_string()],
+            versions: RuntimeVersions::default(),
+        }
+    }
+
+    fn tier_profile(
+        tier_index: usize,
+        codec: VideoCodec,
+        host_backend: MediaBackend,
+        client_backend: MediaBackend,
+    ) -> StreamProfile {
+        StreamProfile {
+            tier_index,
+            codec,
+            host_backend,
+            client_backend,
+            capture_width: 1920,
+            capture_height: 1080,
+            encode_width: 1920,
+            encode_height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            hdr: false,
+            audio_opus_frame_ms: 0,
+            mtu: 1452,
+        }
+    }
+
+    async fn setup_quic_rig() -> TestQuicRig {
+        let host_id = DeviceIdentity::generate();
+        let client_id = DeviceIdentity::generate();
+        let host_caps = dummy_caps(host_id.device_id());
+        let client_caps = dummy_caps(client_id.device_id());
+        let (tx, rx) = oneshot::channel::<UnifiedQuicSession>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let srv = QuicServer::start(
+            &host_id,
+            "fsm-host",
+            0,
+            "fsm-net".to_string(),
+            "fsm-secret".to_string(),
+            Arc::new(move || host_caps.clone()),
+            Arc::new(move |sess| {
+                if let Some(ch) = tx.lock().unwrap().take() {
+                    let _ = ch.send(sess);
+                }
+            }),
+        )
+        .await
+        .expect("start QuicServer");
+        let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), srv.listen_addr().port());
+        let (ep, client_sess) = connect_quic_session(
+            &client_id,
+            Some(host_id.device_id().to_string()),
+            addr,
+            QuicPathProfile::LanDirect,
+            client_caps,
+            "fsm-net",
+            "fsm-secret",
+        )
+        .await
+        .expect("connect client session");
+        let host_sess = rx.await.expect("accept host session");
+        TestQuicRig {
+            _srv: srv,
+            _ep: ep,
+            host_sess,
+            client_sess,
+        }
+    }
+
+    fn send_video_idr_datagrams(pkt: &mut MediaPacketizer, conn: &quinn::Connection, pts_us: u32) {
+        let shards = pkt
+            .packetize_video_frame(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA], true, pts_us, 0.0)
+            .expect("packetize test frame");
+        for dg in shards {
+            conn.send_datagram(bytes::Bytes::copy_from_slice(&dg))
+                .expect("send video datagram");
+        }
+    }
+
+    enum MockDecBehavior {
+        OkFrame,
+        FailDecode(String),
+    }
+
+    struct MockDecoder {
+        id: usize,
+        backend: MediaBackend,
+        codec: VideoCodec,
+        behavior: MockDecBehavior,
+        lifecycle: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl VideoDecoder for MockDecoder {
+        fn backend(&self) -> MediaBackend {
+            self.backend
+        }
+
+        fn codec(&self) -> VideoCodec {
+            self.codec
+        }
+
+        fn decode(
+            &mut self,
+            _data: &[u8],
+            pts_us: u64,
+        ) -> std::result::Result<Option<DecodedVideoFrame>, MediaError> {
+            match &self.behavior {
+                MockDecBehavior::OkFrame => Ok(Some(DecodedVideoFrame::CpuNv12 {
+                    y_plane: vec![128; 16],
+                    uv_plane: vec![128; 8],
+                    y_stride: 4,
+                    uv_stride: 4,
+                    width: 4,
+                    height: 4,
+                    pts_us,
+                    is_full_range: true,
+                })),
+                MockDecBehavior::FailDecode(msg) => Err(MediaError::RuntimeFailed {
+                    backend: self.backend,
+                    detail: msg.clone(),
+                }),
+            }
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    impl Drop for MockDecoder {
+        fn drop(&mut self) {
+            self.lifecycle.lock().unwrap().push(format!("drop:{}", self.id));
+        }
+    }
+
+    async fn wait_for_phase(
+        rx: &mut watch::Receiver<StreamUiState>,
+        target: StreamPhase,
+    ) -> StreamUiState {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let st = rx.borrow().clone();
+                if st.phase == target {
+                    return st;
+                }
+                rx.changed().await.expect("ui_state watch closed");
+            }
+        })
+        .await
+        .expect("timed out waiting for target StreamPhase")
+    }
+
+    #[tokio::test]
+    async fn fsm_decoder_init_failure_triggers_fallback_and_recovers() {
+        let mut rig = setup_quic_rig().await;
+        let tier0 = tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let tier1 = tier_profile(1, VideoCodec::H264, MediaBackend::FfmpegOpenH264, MediaBackend::FfmpegSw);
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle_dec = Arc::clone(&lifecycle);
+
+        let factory: DecoderFactory = Arc::new(move |cfg| {
+            if cfg.backend == MediaBackend::FfmpegD3d11va {
+                Err(MediaError::InitFailed {
+                    backend: cfg.backend,
+                    detail: "simulated d3d11va init error".to_string(),
+                })
+            } else {
+                lifecycle_dec.lock().unwrap().push("create:1".to_string());
+                Ok(Box::new(MockDecoder {
+                    id: 1,
+                    backend: cfg.backend,
+                    codec: cfg.codec,
+                    behavior: MockDecBehavior::OkFrame,
+                    lifecycle: Arc::clone(&lifecycle_dec),
+                }))
+            }
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let preempted = Arc::new(AtomicBool::new(false));
+        let (ui_tx, mut ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 4, &tier0));
+
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            4,
+            RouteKind::LanDirect,
+            "fsm-init-fail".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+
+        let msg = rig.host_sess.recv_control().await.expect("recv FallbackRequest");
+        assert!(matches!(
+            msg,
+            ControlMessage::FallbackRequest {
+                session_epoch: 1,
+                failed_tier: 0,
+                reason: FallbackReason::DecoderInitFailed(_),
+            }
+        ));
+
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: tier1,
+            })
+            .await
+            .unwrap();
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        wait_for_phase(&mut ui_rx, StreamPhase::ProbingFirstFrame).await;
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 100);
+
+        let streaming = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(streaming.session_epoch, 2);
+        assert_eq!(streaming.tier_index, 1);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-init-fail".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_first_frame_timeout_triggers_fallback_and_sync_drop() {
+        assert_eq!(DEFAULT_FIRST_FRAME_TIMEOUT, Duration::from_secs(3));
+        let mut rig = setup_quic_rig().await;
+        let tier0 = tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let tier1 = tier_profile(1, VideoCodec::H264, MediaBackend::FfmpegOpenH264, MediaBackend::FfmpegSw);
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle_dec = Arc::clone(&lifecycle);
+
+        let factory: DecoderFactory = Arc::new(move |cfg| {
+            let id = if cfg.backend == MediaBackend::FfmpegD3d11va { 0 } else { 1 };
+            lifecycle_dec.lock().unwrap().push(format!("create:{id}"));
+            Ok(Box::new(MockDecoder {
+                id,
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior: MockDecBehavior::OkFrame,
+                lifecycle: Arc::clone(&lifecycle_dec),
+            }))
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 4, &tier0));
+
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            4,
+            RouteKind::LanDirect,
+            "fsm-ff-timeout".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+        params.first_frame_timeout = Duration::from_millis(120);
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+
+        // Expect RequestKeyFrame first, then FirstFrameTimeout FallbackRequest without sending frames.
+        let mut got_timeout = false;
+        for _ in 0..4 {
+            match rig.host_sess.recv_control().await.expect("recv host ctrl") {
+                ControlMessage::FallbackRequest {
+                    session_epoch: 1,
+                    failed_tier: 0,
+                    reason: FallbackReason::FirstFrameTimeout,
+                } => {
+                    got_timeout = true;
+                    break;
+                }
+                ControlMessage::RequestKeyFrame { .. } => continue,
+                other => panic!("unexpected ctrl msg: {other:?}"),
+            }
+        }
+        assert!(got_timeout, "expected FirstFrameTimeout FallbackRequest");
+
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: tier1,
+            })
+            .await
+            .unwrap();
+        wait_for_phase(&mut ui_rx, StreamPhase::ProbingFirstFrame).await;
+        assert_eq!(*lifecycle.lock().unwrap(), vec!["create:0", "drop:0", "create:1"]);
+
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 200);
+        let st = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st.session_epoch, 2);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-ff-timeout".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_five_consecutive_decode_errors_trigger_fallback() {
+        let mut rig = setup_quic_rig().await;
+        let tier0 = tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let tier1 = tier_profile(1, VideoCodec::H264, MediaBackend::FfmpegOpenH264, MediaBackend::FfmpegSw);
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle_dec = Arc::clone(&lifecycle);
+
+        let factory: DecoderFactory = Arc::new(move |cfg| {
+            let (id, behavior) = if cfg.backend == MediaBackend::FfmpegD3d11va {
+                (0, MockDecBehavior::FailDecode("corrupt slice".to_string()))
+            } else {
+                (1, MockDecBehavior::OkFrame)
+            };
+            Ok(Box::new(MockDecoder {
+                id,
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior,
+                lifecycle: Arc::clone(&lifecycle_dec),
+            }))
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 4, &tier0));
+
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            4,
+            RouteKind::LanDirect,
+            "fsm-dec-err".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+        wait_for_phase(&mut ui_rx, StreamPhase::ProbingFirstFrame).await;
+
+        let mut pkt1 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt1.set_session_epoch(1);
+        for i in 1..=5u32 {
+            send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, i * 10);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut got_fallback = false;
+        for _ in 0..8 {
+            match rig.host_sess.recv_control().await.expect("recv ctrl") {
+                ControlMessage::FallbackRequest {
+                    session_epoch: 1,
+                    failed_tier: 0,
+                    reason: FallbackReason::ConsecutiveDecodeErrors { count: 5, .. },
+                } => {
+                    got_fallback = true;
+                    break;
+                }
+                ControlMessage::RequestKeyFrame { .. } => continue,
+                other => panic!("unexpected ctrl msg: {other:?}"),
+            }
+        }
+        assert!(got_fallback, "expected 5-error ConsecutiveDecodeErrors FallbackRequest");
+
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: tier1,
+            })
+            .await
+            .unwrap();
+        wait_for_phase(&mut ui_rx, StreamPhase::ProbingFirstFrame).await;
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 500);
+        let st = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st.session_epoch, 2);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-dec-err".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_five_consecutive_render_errors_trigger_fallback_and_stale_epoch_dropped() {
+        let mut rig = setup_quic_rig().await;
+        let tier0 = tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let tier1 = tier_profile(1, VideoCodec::H264, MediaBackend::FfmpegOpenH264, MediaBackend::FfmpegSw);
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle_dec = Arc::clone(&lifecycle);
+
+        let factory: DecoderFactory = Arc::new(move |cfg| {
+            Ok(Box::new(MockDecoder {
+                id: if cfg.backend == MediaBackend::FfmpegD3d11va { 0 } else { 1 },
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior: MockDecBehavior::OkFrame,
+                lifecycle: Arc::clone(&lifecycle_dec),
+            }))
+        });
+
+        let allow_render = Arc::new(AtomicBool::new(false));
+        let allow_render_sink = Arc::clone(&allow_render);
+        let rendered_pts = Arc::new(Mutex::new(Vec::new()));
+        let rendered_pts_sink = Arc::clone(&rendered_pts);
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 4, &tier0));
+
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            4,
+            RouteKind::LanDirect,
+            "fsm-ren-err".to_string(),
+            Arc::new(move |frame| {
+                if allow_render_sink.load(Ordering::Relaxed) {
+                    let pts = match frame {
+                        DecodedVideoFrame::CpuNv12 { pts_us, .. } => pts_us,
+                        #[cfg(target_os = "macos")]
+                        DecodedVideoFrame::CvPixelBuffer { pts_us, .. } => pts_us,
+                        #[cfg(target_os = "windows")]
+                        DecodedVideoFrame::D3D11(f) => f.pts_us,
+                    };
+                    rendered_pts_sink.lock().unwrap().push(pts);
+                    Ok(())
+                } else {
+                    anyhow::bail!("simulated render surface failure")
+                }
+            }),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+        wait_for_phase(&mut ui_rx, StreamPhase::ProbingFirstFrame).await;
+
+        let mut pkt1 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt1.set_session_epoch(1);
+        for i in 1..=5u32 {
+            send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, i * 10);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(ui_rx.borrow().phase, StreamPhase::Streaming);
+
+        let mut got_fallback = false;
+        for _ in 0..8 {
+            match rig.host_sess.recv_control().await.expect("recv ctrl") {
+                ControlMessage::FallbackRequest {
+                    session_epoch: 1,
+                    failed_tier: 0,
+                    reason: FallbackReason::ConsecutiveRenderErrors { count: 5, .. },
+                } => {
+                    got_fallback = true;
+                    break;
+                }
+                ControlMessage::RequestKeyFrame { .. } => continue,
+                other => panic!("unexpected ctrl msg: {other:?}"),
+            }
+        }
+        assert!(got_fallback, "expected ConsecutiveRenderErrors FallbackRequest");
+
+        allow_render.store(true, Ordering::Relaxed);
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: tier1,
+            })
+            .await
+            .unwrap();
+        wait_for_phase(&mut ui_rx, StreamPhase::ProbingFirstFrame).await;
+
+        // Send stale epoch=1 datagrams after upgrading to epoch=2: must be dropped cleanly.
+        send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, 101);
+        send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, 102);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(rendered_pts.lock().unwrap().is_empty());
+
+        // Now send genuine epoch=2 IDR frame.
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 200);
+        let st = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st.session_epoch, 2);
+        assert_eq!(*rendered_pts.lock().unwrap(), vec![200]);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-ren-err".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_tier_exhaustion_enters_error_state() {
+        let mut rig = setup_quic_rig().await;
+        let tier_last =
+            tier_profile(3, VideoCodec::Vp9, MediaBackend::FfmpegVpx, MediaBackend::FfmpegSw);
+
+        let factory: DecoderFactory = Arc::new(|cfg| {
+            Err(MediaError::InitFailed {
+                backend: cfg.backend,
+                detail: "simulated tier4 decode init failure".to_string(),
+            })
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let (ui_tx, mut ui_rx) = watch::channel(StreamUiState::initial(
+            StreamPhase::Negotiating,
+            4,
+            4,
+            &tier_last,
+        ));
+
+        let mut params = ClientPipelineParams::new(
+            tier_last,
+            4,
+            4,
+            RouteKind::LanDirect,
+            "fsm-exhaust".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ended),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+
+        let msg = rig.host_sess.recv_control().await.expect("recv FallbackRequest");
+        assert!(matches!(
+            msg,
+            ControlMessage::FallbackRequest {
+                session_epoch: 4,
+                failed_tier: 3,
+                reason: FallbackReason::DecoderInitFailed(_),
+            }
+        ));
+
+        rig.host_sess
+            .send_control(&ControlMessage::StreamFailed {
+                session_id: "fsm-exhaust".to_string(),
+                reason: "all 4 negotiated tiers exhausted".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let err_state = wait_for_phase(&mut ui_rx, StreamPhase::Error).await;
+        assert_eq!(
+            err_state.last_error.as_deref(),
+            Some("all 4 negotiated tiers exhausted")
+        );
+        assert!(
+            !ended.load(Ordering::Relaxed),
+            "pipeline should remain in Error state for diagnostic UI instead of exiting silently"
+        );
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-exhaust".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_manual_switch_compat_mode_transitions_and_recovers() {
+        let mut rig = setup_quic_rig().await;
+        let hw_tier =
+            tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let mut compat_tier =
+            tier_profile(0, VideoCodec::H264, MediaBackend::FfmpegOpenH264, MediaBackend::FfmpegSw);
+        compat_tier.encode_width = 1920;
+        compat_tier.encode_height = 1080;
+        compat_tier.fps = 60;
+
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        let lifecycle_dec = Arc::clone(&lifecycle);
+        let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let next_id_dec = Arc::clone(&next_id);
+
+        let factory: DecoderFactory = Arc::new(move |cfg| {
+            let id = next_id_dec.fetch_add(1, Ordering::Relaxed);
+            lifecycle_dec.lock().unwrap().push(format!("create:{id}:{:?}", cfg.backend));
+            Ok(Box::new(MockDecoder {
+                id,
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior: MockDecBehavior::OkFrame,
+                lifecycle: Arc::clone(&lifecycle_dec),
+            }))
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let rendered_pts = Arc::new(Mutex::new(Vec::new()));
+        let rendered_pts_sink = Arc::clone(&rendered_pts);
+        let (ui_tx, mut ui_rx) = watch::channel(StreamUiState::initial(
+            StreamPhase::Negotiating,
+            1,
+            2,
+            &hw_tier,
+        ));
+
+        let mut params = ClientPipelineParams::new(
+            hw_tier.clone(),
+            1,
+            2,
+            RouteKind::LanDirect,
+            "fsm-compat".to_string(),
+            Arc::new(move |frame| {
+                let pts = match frame {
+                    DecodedVideoFrame::CpuNv12 { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "macos")]
+                    DecodedVideoFrame::CvPixelBuffer { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "windows")]
+                    DecodedVideoFrame::D3D11(f) => f.pts_us,
+                };
+                rendered_pts_sink.lock().unwrap().push(pts);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+
+        // Drain initial epoch=1 keyframe request, render initial HW frame.
+        let kf1 = rig.host_sess.recv_control().await.expect("recv initial RequestKeyFrame");
+        assert!(matches!(kf1, ControlMessage::RequestKeyFrame { session_epoch: 1, .. }));
+        let mut pkt1 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt1.set_session_epoch(1);
+        send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, 100);
+        let st1 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st1.client_backend, MediaBackend::FfmpegD3d11va);
+
+        // Trigger manual SwitchCompatMode(enable=true): client enters Reconfiguring and destroys decoder 1.
+        cmd_tx
+            .send(ControlMessage::SwitchCompatMode { enable: true })
+            .unwrap();
+        let sw = rig.host_sess.recv_control().await.expect("recv SwitchCompatMode");
+        assert!(matches!(sw, ControlMessage::SwitchCompatMode { enable: true }));
+        let reconf = wait_for_phase(&mut ui_rx, StreamPhase::Reconfiguring).await;
+        assert_eq!(reconf.session_epoch, 1);
+
+        // Host replies with compat profile on epoch=2 and sends epoch=2 IDR.
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: compat_tier,
+            })
+            .await
+            .unwrap();
+        let kf2 = rig.host_sess.recv_control().await.expect("recv epoch=2 RequestKeyFrame");
+        assert!(matches!(kf2, ControlMessage::RequestKeyFrame { session_epoch: 2, .. }));
+
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 200);
+        let st2 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st2.session_epoch, 2);
+        assert_eq!(st2.codec, VideoCodec::H264);
+        assert_eq!(st2.host_backend, MediaBackend::FfmpegOpenH264);
+        assert_eq!(st2.client_backend, MediaBackend::FfmpegSw);
+        assert_eq!(st2.encode_size, (1920, 1080));
+        assert_eq!(st2.fps, 60);
+
+        let events = lifecycle.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                "create:1:FfmpegD3d11va",
+                "drop:1",
+                "create:2:FfmpegSw",
+            ]
+        );
+        assert_eq!(*rendered_pts.lock().unwrap(), vec![100, 200]);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-compat".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn fsm_resolution_reconfig_updates_epoch_and_dimensions() {
+        let mut rig = setup_quic_rig().await;
+        let tier_native =
+            tier_profile(0, VideoCodec::Hevc, MediaBackend::FfmpegNvenc, MediaBackend::FfmpegD3d11va);
+        let mut tier_720p = tier_native.clone();
+        tier_720p.encode_width = 1280;
+        tier_720p.encode_height = 720;
+        tier_720p.fps = 120;
+
+        let factory: DecoderFactory = Arc::new(|cfg| {
+            Ok(Box::new(MockDecoder {
+                id: 1,
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior: MockDecBehavior::OkFrame,
+                lifecycle: Arc::new(Mutex::new(Vec::new())),
+            }))
+        });
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let rendered_pts = Arc::new(Mutex::new(Vec::new()));
+        let rendered_pts_sink = Arc::clone(&rendered_pts);
+        let (ui_tx, mut ui_rx) = watch::channel(StreamUiState::initial(
+            StreamPhase::Negotiating,
+            1,
+            2,
+            &tier_native,
+        ));
+
+        let mut params = ClientPipelineParams::new(
+            tier_native,
+            1,
+            2,
+            RouteKind::LanDirect,
+            "fsm-res".to_string(),
+            Arc::new(move |frame| {
+                let pts = match frame {
+                    DecodedVideoFrame::CpuNv12 { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "macos")]
+                    DecodedVideoFrame::CvPixelBuffer { pts_us, .. } => pts_us,
+                    #[cfg(target_os = "windows")]
+                    DecodedVideoFrame::D3D11(f) => f.pts_us,
+                };
+                rendered_pts_sink.lock().unwrap().push(pts);
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+        );
+        params.decoder_factory = factory;
+
+        let handle = spawn_client_media_pipeline(rig.client_sess, params, in_rx, cmd_rx, clip_rx);
+        let _ = rig.host_sess.recv_control().await.expect("initial RequestKeyFrame");
+
+        let mut pkt1 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt1.set_session_epoch(1);
+        send_video_idr_datagrams(&mut pkt1, &rig.host_sess.connection, 10);
+        let st1 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st1.encode_size, (1920, 1080));
+        assert_eq!(st1.fps, 60);
+
+        cmd_tx
+            .send(ControlMessage::RequestStreamReconfig {
+                width: 1280,
+                height: 720,
+                fps: 120,
+                bitrate_kbps: 8000,
+            })
+            .unwrap();
+        let req = rig.host_sess.recv_control().await.expect("recv RequestStreamReconfig");
+        assert!(matches!(
+            req,
+            ControlMessage::RequestStreamReconfig {
+                width: 1280,
+                height: 720,
+                fps: 120,
+                bitrate_kbps: 8000,
+            }
+        ));
+
+        rig.host_sess
+            .send_control(&ControlMessage::HostSelectProfile {
+                session_epoch: 2,
+                profile: tier_720p,
+            })
+            .await
+            .unwrap();
+        let kf2 = rig.host_sess.recv_control().await.expect("recv epoch=2 RequestKeyFrame");
+        assert!(matches!(kf2, ControlMessage::RequestKeyFrame { session_epoch: 2, .. }));
+
+        let mut pkt2 = MediaPacketizer::new(LAN_SAFE_PAYLOAD_BYTES);
+        pkt2.set_session_epoch(2);
+        send_video_idr_datagrams(&mut pkt2, &rig.host_sess.connection, 20);
+        let st2 = wait_for_phase(&mut ui_rx, StreamPhase::Streaming).await;
+        assert_eq!(st2.session_epoch, 2);
+        assert_eq!(st2.encode_size, (1280, 720));
+        assert_eq!(st2.fps, 120);
+        assert_eq!(*rendered_pts.lock().unwrap(), vec![10, 20]);
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "fsm-res".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
 }

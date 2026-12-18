@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use fluxdesk_proto::{DEFAULT_CONTROL_PORT, DEFAULT_QUIC_PORT};
+use fluxdesk_proto::DEFAULT_QUIC_PORT;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[
@@ -89,7 +89,6 @@ impl EasyTierConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     pub enabled: bool,
-    pub control_port: u16,
     #[serde(default = "default_quic_port")]
     pub quic_port: u16,
     #[serde(default)]
@@ -103,9 +102,9 @@ pub struct HostConfig {
     /// Phase 3: prefer Session 0 LocalSystem service / launchd daemon supervision.
     #[serde(default)]
     pub use_system_service: bool,
-    /// Phase 3 canary toggle: prefer direct GPU vendor encoders (NVENC/AMF/oneVPL) before MFT.
-    #[serde(default = "default_true")]
-    pub prefer_direct_hw_encoders: bool,
+    /// Default compatibility/software mode toggle (skips Tier 1/2 hardware links when enabled).
+    #[serde(default)]
+    pub compat_mode: bool,
 }
 
 fn default_true() -> bool {
@@ -116,14 +115,13 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            control_port: DEFAULT_CONTROL_PORT,
             quic_port: DEFAULT_QUIC_PORT,
             transport_mode: TransportMode::Auto,
             auto_virtual_display: true,
             take_over_if_busy: true,
             enable_privacy_screen: false,
             use_system_service: false,
-            prefer_direct_hw_encoders: true,
+            compat_mode: false,
         }
     }
 }

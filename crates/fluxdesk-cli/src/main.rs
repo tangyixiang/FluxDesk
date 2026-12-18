@@ -1,7 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use fluxdesk_core::{
-    FluxDeskEngine, probe_available_encoder_backends, probe_hardware_decoders,
+    FluxDeskEngine, load_or_probe_capabilities, parse_codec_backend_name,
+    probe_available_encoder_backends, probe_hardware_decoders, run_codec_probe_cli,
 };
 use fluxdesk_platform::{
     FluxDeskPaths, is_running_as_system, is_secure_desktop_active, probe_windows_iddcx_driver,
@@ -16,8 +17,15 @@ use fluxdesk_service::{
 #[derive(Parser)]
 #[command(name = "fluxdesk-cli", about = "FluxDesk headless diagnostics and daemon CLI")]
 struct Cli {
+    /// Internal isolated codec probe mode invoked by the GUI or diagnostics
+    #[arg(long = "probe-codecs")]
+    probe_codecs: bool,
+    #[arg(long = "out")]
+    probe_out: Option<std::path::PathBuf>,
+    #[arg(long = "backend")]
+    probe_backend: Option<String>,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -53,14 +61,26 @@ enum ServiceAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.probe_codecs {
+        let out = cli
+            .probe_out
+            .ok_or_else(|| anyhow::anyhow!("--probe-codecs requires --out <path>"))?;
+        let filter = cli.probe_backend.as_deref().and_then(parse_codec_backend_name);
+        run_codec_probe_cli(&out, filter)?;
+        return Ok(());
+    }
     let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
 
-    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        anyhow::bail!("missing subcommand; run with --help for usage");
+    };
 
-    match cli.command {
+    match command {
         Commands::Doctor => {
             let paths = FluxDeskPaths::discover()?;
             let (caps, perms) = FluxDeskEngine::inspect_readonly(&paths)?;
+            let codec_cache = load_or_probe_capabilities(None);
             let out = serde_json::json!({
                 "privilege_mode": format!("{:?}", current_privilege_mode()),
                 "is_local_system": is_running_as_system(),
@@ -68,6 +88,7 @@ async fn main() -> Result<()> {
                 "system_service_status": query_system_service_status(),
                 "encoder_backends": probe_available_encoder_backends(),
                 "hardware_decoders": probe_hardware_decoders(),
+                "codec_probe_cache": codec_cache,
                 "windows_iddcx_vdd_node": probe_windows_iddcx_driver(),
                 "capabilities": caps,
                 "permissions": perms,

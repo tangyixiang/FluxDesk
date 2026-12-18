@@ -2337,8 +2337,15 @@ name = "fluxdesk-codec"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
+ "clap",
  "fluxdesk-capture",
+ "fluxdesk-platform",
  "fluxdesk-proto",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tracing",
  "windows 0.61.3",

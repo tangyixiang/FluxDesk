@@ -230,7 +230,7 @@ mod tests {
 
     fn mk_pkt(seq: u32, pts_us: u32, frame_ms: u8) -> AudioDatagram {
         AudioDatagram {
-            stream_epoch: 1,
+            session_epoch: 1,
             seq,
             pts_us,
             frame_ms,
