@@ -298,18 +298,26 @@ pub fn spawn_host_media_pipeline(session: UnifiedQuicSession, params: HostPipeli
     let shutdown_s0w = Arc::clone(&shutdown);
     let session_id_preempt = params.session_id.clone();
     let mut preempt_rx = params.preempt_rx;
+    let mut preempt_closed = false;
     let clean_ended_preempt = Arc::clone(&clean_ended);
     let s0_write_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                Ok(by_device_name) = &mut preempt_rx => {
-                    clean_ended_preempt.store(true, Ordering::Relaxed);
-                    let _ = write_frame(&mut ctrl_send, &ControlMessage::SessionPreempted {
-                        session_id: session_id_preempt.clone(),
-                        by_device_name,
-                    }).await;
-                    shutdown_s0w.store(true, Ordering::Relaxed);
-                    break;
+                res = &mut preempt_rx, if !preempt_closed => {
+                    match res {
+                        Ok(by_device_name) => {
+                            clean_ended_preempt.store(true, Ordering::Relaxed);
+                            let _ = write_frame(&mut ctrl_send, &ControlMessage::SessionPreempted {
+                                session_id: session_id_preempt.clone(),
+                                by_device_name,
+                            }).await;
+                            shutdown_s0w.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(_) => {
+                            preempt_closed = true;
+                        }
+                    }
                 }
                 maybe_msg = ctrl_out_rx.recv() => {
                     let Some(msg) = maybe_msg else { break; };

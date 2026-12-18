@@ -556,6 +556,7 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
         Ok(p) => p,
         Err(_) => return false,
     };
+    let mut pumped_second = false;
     while packet.is_none() && start.elapsed() < SMOKE_ENCODE_TIMEOUT {
         std::thread::sleep(Duration::from_millis(5));
         match enc.drain_pending() {
@@ -563,7 +564,22 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
                 packet = Some(p);
                 break;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // Some hardware encoders (e.g. AMD AMF UVE) hold 1 frame in their pipeline
+                // until the next frame arrives.
+                if !pumped_second && start.elapsed() >= Duration::from_millis(30) {
+                    pumped_second = true;
+                    let frame2 = make_solid_bgra_frame(width, height, 16_667);
+                    match enc.encode(&frame2, false) {
+                        Ok(Some(p)) => {
+                            packet = Some(p);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => return false,
+                    }
+                }
+            }
             Err(_) => return false,
         }
     }
@@ -589,7 +605,11 @@ fn smoke_test_decoder_clip(
     }) else {
         return false;
     };
-    matches!(dec.decode(clip, 1_000), Ok(Some(_)))
+    match dec.decode(clip, 1_000) {
+        Ok(Some(_)) => true,
+        Ok(None) => matches!(dec.decode(clip, 2_000), Ok(Some(_))),
+        Err(_) => false,
+    }
 }
 
 fn smoke_test_vp9_decoder(backend: MediaBackend) -> bool {

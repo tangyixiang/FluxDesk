@@ -94,7 +94,7 @@ fn cmd_test_idr(all_encoders: bool) -> Result<()> {
         })
         .with_context(|| format!("create encoder {:?} ({:?})", cap.codec, cap.backend))?;
 
-        let first = encode_wait(&mut *enc, &frame, false)?;
+        let first = encode_wait(&mut *enc, &frame, false, 1280, 720)?;
         if !first.is_keyframe || !validate_keyframe_bitstream(cap.codec, &first.data) {
             bail!(
                 "Contract 1 failed on {:?} ({:?}): frame 1 was not a valid self-contained keyframe",
@@ -105,11 +105,16 @@ fn cmd_test_idr(all_encoders: bool) -> Result<()> {
 
         for idx in 1..=10u64 {
             let f = make_colorbars_bgra(1280, 720, idx * 16_667);
-            let _ = encode_wait(&mut *enc, &f, false)?;
+            let _ = encode_wait(&mut *enc, &f, false, 1280, 720)?;
         }
 
-        let f12 = make_colorbars_bgra(1280, 720, 11 * 16_667);
-        let forced = encode_wait(&mut *enc, &f12, true)?;
+        let f12_pts = 11 * 16_667;
+        let f12 = make_colorbars_bgra(1280, 720, f12_pts);
+        let mut forced = encode_wait(&mut *enc, &f12, true, 1280, 720)?;
+        if forced.pts_us < f12_pts {
+            let f13 = make_colorbars_bgra(1280, 720, 12 * 16_667);
+            forced = encode_wait(&mut *enc, &f13, false, 1280, 720)?;
+        }
         if !forced.is_keyframe || !validate_keyframe_bitstream(cap.codec, &forced.data) {
             bail!(
                 "Contract 1 failed on {:?} ({:?}): force_idr=true on frame 12 did not emit valid keyframe",
@@ -154,7 +159,7 @@ fn cmd_test_res(all_encoders: bool) -> Result<()> {
             match create_encoder(cfg) {
                 Ok(mut enc) => {
                     let frame = make_colorbars_bgra(w, h, 0);
-                    match encode_wait(&mut *enc, &frame, true) {
+                    match encode_wait(&mut *enc, &frame, true, w, h) {
                         Ok(pkt) => {
                             if !pkt.is_keyframe || !validate_keyframe_bitstream(cap.codec, &pkt.data)
                             {
@@ -244,10 +249,15 @@ fn cmd_loopback(pattern: &str) -> Result<()> {
                 hdr: false,
             })?;
 
-            let pkt = encode_wait(&mut *enc, &src_frame, true)?;
-            let decoded = dec
-                .decode(&pkt.data, pkt.pts_us)?
-                .context("decoder produced no frame for colorbars keyframe")?;
+            let pkt = encode_wait(&mut *enc, &src_frame, true, w, h)?;
+            let decoded = match dec.decode(&pkt.data, pkt.pts_us)? {
+                Some(frame) => frame,
+                None => {
+                    let pkt2 = encode_wait(&mut *enc, &src_frame, false, w, h)?;
+                    dec.decode(&pkt2.data, pkt2.pts_us)?
+                        .context("decoder produced no frame for colorbars keyframe")?
+                }
+            };
             verify_colorbars_sample(decoded, w, h, enc_cap.codec, enc_cap.backend, dec_cap.backend)?;
             pairs_tested += 1;
         }
@@ -292,7 +302,7 @@ fn cmd_stress_recreate(iterations: usize) -> Result<()> {
         })?;
 
         for f_idx in 0..5u64 {
-            let pkt = encode_wait(&mut *enc, &src, f_idx == 0)?;
+            let pkt = encode_wait(&mut *enc, &src, f_idx == 0, w, h)?;
             let _ = dec.decode(&pkt.data, pkt.pts_us)?;
         }
         drop(dec);
@@ -314,15 +324,26 @@ fn encode_wait(
     enc: &mut dyn fluxdesk_codec::VideoEncoder,
     frame: &CapturedFrame,
     force_idr: bool,
+    width: u32,
+    height: u32,
 ) -> Result<fluxdesk_codec::EncodedPacket> {
     if let Some(pkt) = enc.encode(frame, force_idr)? {
         return Ok(pkt);
     }
     let deadline = Instant::now() + Duration::from_millis(500);
+    let mut pumped = false;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
         if let Some(pkt) = enc.drain_pending()? {
             return Ok(pkt);
+        }
+        if !pumped && deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(470) {
+            pumped = true;
+            let next_pts = frame.pts_us().saturating_add(16_667);
+            let pump_frame = make_colorbars_bgra(width, height, next_pts);
+            if let Some(pkt) = enc.encode(&pump_frame, false)? {
+                return Ok(pkt);
+            }
         }
     }
     bail!("encoder timed out waiting for packet")

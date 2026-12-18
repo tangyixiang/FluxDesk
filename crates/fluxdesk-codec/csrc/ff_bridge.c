@@ -220,7 +220,7 @@ struct FfEncoder {
 #endif
 };
 
-static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg, int qsv_low_power) {
+static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg, int backend_variant) {
     ctx->width = (int)cfg->width;
     ctx->height = (int)cfg->height;
     ctx->time_base = (AVRational){ 1, (int)(cfg->fps > 0 ? cfg->fps : 60) };
@@ -254,14 +254,18 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         av_opt_set(ctx->priv_data, "repeat_headers", "1", 0);
         break;
     case FF_BACKEND_AMF:
-        av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);
+        av_opt_set(ctx->priv_data, "usage", backend_variant ? "ultralowlatency" : "lowlatency", 0);
         av_opt_set(ctx->priv_data, "quality", "speed", 0);
         av_opt_set(ctx->priv_data, "rc", "cbr", 0);
         av_opt_set(ctx->priv_data, "header_insertion_mode", "idr", 0);
+        av_opt_set_int(ctx->priv_data, "forced_idr", 1, 0);
+        av_opt_set_int(ctx->priv_data, "latency", 1, 0);
+        av_opt_set_int(ctx->priv_data, "preencode", 0, 0);
+        av_opt_set_int(ctx->priv_data, "query_timeout", 20, 0);
         break;
     case FF_BACKEND_QSV:
         av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
-        av_opt_set_int(ctx->priv_data, "low_power", qsv_low_power ? 1 : 0, 0);
+        av_opt_set_int(ctx->priv_data, "low_power", backend_variant ? 1 : 0, 0);
         av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
         break;
     case FF_BACKEND_OPENH264:
@@ -324,10 +328,10 @@ int ff_enc_create(
     enc->is_p010 = cfg->is_p010;
 
     int rc = 0;
-    int try_qsv_lp = (cfg->backend == FF_BACKEND_QSV) ? 1 : 0;
+    int has_fallback_variant = (cfg->backend == FF_BACKEND_QSV || cfg->backend == FF_BACKEND_AMF) ? 1 : 0;
 
-    for (int attempt = 0; attempt <= try_qsv_lp; ++attempt) {
-        int qsv_lp = (try_qsv_lp && attempt == 0) ? 1 : 0;
+    for (int attempt = 0; attempt <= has_fallback_variant; ++attempt) {
+        int variant = (has_fallback_variant && attempt == 0) ? 1 : 0;
 
         enc->ctx = avcodec_alloc_context3(av_codec);
         if (!enc->ctx) {
@@ -336,7 +340,7 @@ int ff_enc_create(
             return FF_STATUS_ERR_INIT;
         }
 
-        configure_encoder_options(enc->ctx, cfg, qsv_lp);
+        configure_encoder_options(enc->ctx, cfg, variant);
 
         if (is_hw) {
 #ifdef _WIN32
@@ -373,7 +377,8 @@ int ff_enc_create(
             frames_ctx->sw_format = cfg->is_p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
             frames_ctx->width = (int)cfg->width;
             frames_ctx->height = (int)cfg->height;
-            frames_ctx->initial_pool_size = 4;
+            /* Use pooled ArraySize=1 surfaces via d3d11va_alloc_single; D3D11 rejects NV12 Texture2D arrays with RTV/SRV bind flags. */
+            frames_ctx->initial_pool_size = 0;
 
             AVD3D11VAFramesContext *d3d_frames = (AVD3D11VAFramesContext *)frames_ctx->hwctx;
             d3d_frames->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -401,7 +406,7 @@ int ff_enc_create(
             break;
         }
 
-        if (attempt < try_qsv_lp) {
+        if (attempt < has_fallback_variant) {
             avcodec_free_context(&enc->ctx);
             continue;
         }
