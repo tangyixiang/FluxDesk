@@ -21,10 +21,14 @@ if ([string]::IsNullOrWhiteSpace($WorkDir)) {
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
 
+$NvCodecHeadersTag = "n12.1.14.0"
+$NvCodecHeadersVersion = "12.1.14.0"
+$BuildStamp = "$FfmpegVersion-nv$NvCodecHeadersVersion"
+
 $VersionStamp = Join-Path $OutDir ".ffmpeg-version"
 $InstalledVersion = if (Test-Path $VersionStamp) { (Get-Content $VersionStamp -Raw).Trim() } else { "" }
-if ((Test-Path (Join-Path $OutDir "lib\avcodec.lib")) -and ($InstalledVersion -eq $FfmpegVersion)) {
-    Write-Host "FFmpeg LGPL SDK ($FfmpegVersion) already present at $OutDir"
+if ((Test-Path (Join-Path $OutDir "lib\avcodec.lib")) -and ($InstalledVersion -eq $BuildStamp)) {
+    Write-Host "FFmpeg LGPL SDK ($BuildStamp) already present at $OutDir"
     exit 0
 }
 
@@ -41,7 +45,6 @@ Write-Host "Installing LGPL/BSD codec dependencies via vcpkg (x64-windows)..."
     openh264:x64-windows `
     libvpx:x64-windows `
     libvpl:x64-windows `
-    ffnvcodec:x64-windows `
     amd-amf:x64-windows
 if ($LASTEXITCODE -ne 0) {
     throw "vcpkg install failed with exit code $LASTEXITCODE"
@@ -68,6 +71,22 @@ foreach ($Sub in @("bin", "include", "lib", "share")) {
 if (Test-Path $VersionStamp) { Remove-Item -Force $VersionStamp }
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+$NvCodecArchive = Join-Path $WorkDir "nv-codec-headers-$NvCodecHeadersTag.tar.gz"
+$NvCodecSrcDir = Join-Path $WorkDir "nv-codec-headers-$NvCodecHeadersTag"
+$NvCodecPrefix = Join-Path $WorkDir "nv-codec-headers-prefix"
+if (-not (Test-Path $NvCodecArchive)) {
+    $NvUrl = "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/$NvCodecHeadersTag.tar.gz"
+    Write-Host "Downloading nv-codec-headers $NvCodecHeadersTag from $NvUrl..."
+    Invoke-WebRequest -Uri $NvUrl -OutFile $NvCodecArchive
+}
+if (Test-Path $NvCodecSrcDir) { Remove-Item -Recurse -Force $NvCodecSrcDir }
+if (Test-Path $NvCodecPrefix) { Remove-Item -Recurse -Force $NvCodecPrefix }
+tar -xf $NvCodecArchive -C $WorkDir
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $NvCodecSrcDir)) {
+    throw "Failed to extract $NvCodecArchive"
+}
+New-Item -ItemType Directory -Force -Path $NvCodecPrefix | Out-Null
 
 $SrcArchive = Join-Path $WorkDir "ffmpeg-$FfmpegVersion.tar.xz"
 $SrcDir = Join-Path $WorkDir "ffmpeg-$FfmpegVersion"
@@ -106,6 +125,8 @@ function Convert-ToMsysPath([string]$WinPath) {
 $MsysSrc = Convert-ToMsysPath $SrcDir
 $MsysBuild = Convert-ToMsysPath $BuildDir
 $MsysOut = Convert-ToMsysPath $OutDir
+$MsysNvSrc = Convert-ToMsysPath $NvCodecSrcDir
+$MsysNvPrefix = Convert-ToMsysPath $NvCodecPrefix
 $MsysVcpkgInc = Convert-ToMsysPath $VcpkgInclude
 $MsysVcpkgLib = Convert-ToMsysPath $VcpkgLib
 
@@ -116,8 +137,14 @@ export VSLANG=1033
 if ! command -v make >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1 || ! command -v nasm >/dev/null 2>&1; then
   pacman -Sy --noconfirm make pkgconf diffutils nasm
 fi
+make -C "$MsysNvSrc" install PREFIX="$MsysNvPrefix"
 cd "$MsysBuild"
-export PKG_CONFIG_PATH="$MsysVcpkgLib/pkgconfig"
+export PKG_CONFIG_PATH="$MsysNvPrefix/lib/pkgconfig:$MsysVcpkgLib/pkgconfig"
+ACTUAL_NV_VER="`$(pkg-config --modversion ffnvcodec)"
+if [ "`$ACTUAL_NV_VER" != "$NvCodecHeadersVersion" ]; then
+  echo "Unexpected ffnvcodec version: `$ACTUAL_NV_VER (expected $NvCodecHeadersVersion)" >&2
+  exit 1
+fi
 sed -i 's/grep -q \^Microsoft/grep -qi Microsoft/g; s/grep \^Microsoft/grep -i Microsoft/g' "$MsysSrc/configure"
 "$MsysSrc/configure" \
   --prefix="$MsysOut" \
@@ -133,7 +160,7 @@ sed -i 's/grep -q \^Microsoft/grep -qi Microsoft/g; s/grep \^Microsoft/grep -i M
   --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2 \
   --enable-parser=h264,hevc,vp9 \
   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,dump_extra \
-  --extra-cflags="-MD -I$MsysVcpkgInc" \
+  --extra-cflags="-MD -I$MsysNvPrefix/include -I$MsysVcpkgInc" \
   --extra-ldflags="-LIBPATH:$MsysVcpkgLib"
 sed -i 's/^#define CC_IDENT .*/#define CC_IDENT "msvc"/' config.h
 make -j`$(nproc)
@@ -161,5 +188,5 @@ foreach ($ExtraDllPattern in @("openh264*.dll", "vpx*.dll", "libvpl*.dll", "vpl*
     }
 }
 
-[System.IO.File]::WriteAllText($VersionStamp, "$FfmpegVersion`n", [System.Text.UTF8Encoding]::new($false))
-Write-Host "FFmpeg LGPL Windows x64 SDK ($FfmpegVersion) built at $OutDir"
+[System.IO.File]::WriteAllText($VersionStamp, "$BuildStamp`n", [System.Text.UTF8Encoding]::new($false))
+Write-Host "FFmpeg LGPL Windows x64 SDK ($BuildStamp) built at $OutDir"

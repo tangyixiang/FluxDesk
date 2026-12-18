@@ -815,7 +815,14 @@ impl StreamViewport {
     fn resolution_options(&self) -> Vec<(String, Option<(u32, u32)>)> {
         let cap_w = self.meta.negotiated.capture_width.max(640);
         let cap_h = self.meta.negotiated.capture_height.max(360);
-        let mut opts = vec![(format!("原生 ({cap_w}x{cap_h})"), None)];
+        let enc_w = self.meta.negotiated.encode_width.max(640);
+        let enc_h = self.meta.negotiated.encode_height.max(360);
+        let native_label = if self.selected_native_res && (enc_w < cap_w || enc_h < cap_h) {
+            format!("原生 ({cap_w}x{cap_h}→{enc_w}x{enc_h})")
+        } else {
+            format!("原生 ({cap_w}x{cap_h})")
+        };
+        let mut opts = vec![(native_label, None)];
         for &(w, h, label) in STANDARD_RES_PRESETS {
             // Keep standard 4K/2K/1080p/720p options, skipping presets identical to native
             // or larger than the host's native display unless virtual display is active.

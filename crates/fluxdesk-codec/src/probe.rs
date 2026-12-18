@@ -16,7 +16,7 @@ use crate::bitstream::{
 };
 use crate::{DecoderConfig, EncoderConfig, create_decoder, create_encoder};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 4;
+pub const CACHE_SCHEMA_VERSION: u32 = 5;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(8);
 const SMOKE_ENCODE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -182,15 +182,17 @@ fn expects_windows_hardware_codec(gpu_vendor_id: &str) -> bool {
         && !gpu_vendor_id.eq_ignore_ascii_case("0x1414")
 }
 
-fn has_any_hardware_codec(cache: &CodecCapabilityCache) -> bool {
-    cache.encoders.iter().any(|c| c.is_hardware) || cache.decoders.iter().any(|c| c.is_hardware)
+fn has_hardware_encoder_and_decoder(cache: &CodecCapabilityCache) -> bool {
+    cache.encoders.iter().any(|c| c.is_hardware) && cache.decoders.iter().any(|c| c.is_hardware)
 }
 
 fn should_persist_cache(cache: &CodecCapabilityCache) -> bool {
     if cache.encoders.is_empty() || cache.decoders.is_empty() {
         return false;
     }
-    if expects_windows_hardware_codec(&cache.gpu_vendor_id) && !has_any_hardware_codec(cache) {
+    if expects_windows_hardware_codec(&cache.gpu_vendor_id)
+        && !has_hardware_encoder_and_decoder(cache)
+    {
         return false;
     }
     true
@@ -590,7 +592,7 @@ fn probe_decoders_live(backend_filter: Option<MediaBackend>) -> Vec<CodecCapabil
 }
 
 fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, height: u32) -> bool {
-    let Ok(mut enc) = create_encoder(EncoderConfig {
+    let mut enc = match create_encoder(EncoderConfig {
         codec,
         backend,
         width,
@@ -598,15 +600,22 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
         fps: 60,
         bitrate_kbps: 8_000,
         hdr: false,
-    }) else {
-        return false;
+    }) {
+        Ok(enc) => enc,
+        Err(err) => {
+            warn!("probe encoder create failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+            return false;
+        }
     };
 
     let frame = make_solid_bgra_frame(width, height, 0);
     let start = Instant::now();
     let mut packet = match enc.encode(&frame, true) {
         Ok(p) => p,
-        Err(_) => return false,
+        Err(err) => {
+            warn!("probe encoder encode failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+            return false;
+        }
     };
     let mut pumped_second = false;
     while packet.is_none() && start.elapsed() < SMOKE_ENCODE_TIMEOUT {
@@ -628,17 +637,36 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
                             break;
                         }
                         Ok(None) => {}
-                        Err(_) => return false,
+                        Err(err) => {
+                            warn!("probe encoder second-frame pump failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+                            return false;
+                        }
                     }
                 }
             }
-            Err(_) => return false,
+            Err(err) => {
+                warn!("probe encoder drain failed: {:?} ({:?}) {}x{}: {}", codec, backend, width, height, err);
+                return false;
+            }
         }
     }
     let Some(pkt) = packet else {
+        warn!("probe encoder timed out without packet: {:?} ({:?}) {}x{}", codec, backend, width, height);
         return false;
     };
-    pkt.is_keyframe && validate_keyframe_bitstream(codec, &pkt.data)
+    let valid = pkt.is_keyframe && validate_keyframe_bitstream(codec, &pkt.data);
+    if !valid {
+        warn!(
+            "probe encoder produced invalid/non-keyframe packet: {:?} ({:?}) {}x{} is_keyframe={} bytes={}",
+            codec,
+            backend,
+            width,
+            height,
+            pkt.is_keyframe,
+            pkt.data.len()
+        );
+    }
+    valid
 }
 
 fn smoke_test_decoder_clip(
@@ -747,6 +775,20 @@ mod tests {
             max_height: 2160,
             max_fps: 60,
             priority: 20,
+        });
+        if cfg!(target_os = "windows") {
+            assert!(!is_cache_usable(&cache, "fp1"));
+            assert!(!should_persist_cache(&cache));
+        }
+
+        cache.encoders.push(CodecCapability {
+            codec: VideoCodec::Hevc,
+            backend: MediaBackend::FfmpegNvenc,
+            is_hardware: true,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            priority: 10,
         });
         assert!(is_cache_usable(&cache, "fp1"));
         assert!(should_persist_cache(&cache));
