@@ -326,6 +326,7 @@ mod windows_fw {
         let firewall_ready = match FIREWALL_CACHE.load(Ordering::Relaxed) {
             1 => PermissionState::Granted,
             2 => PermissionState::Missing,
+            3 => PermissionState::RestartRequired,
             _ => PermissionState::NotRequired,
         };
         PermissionCheck {
@@ -341,6 +342,7 @@ mod windows_fw {
         let code = match res.firewall_ready {
             PermissionState::Granted => 1,
             PermissionState::Missing => 2,
+            PermissionState::RestartRequired => 3,
             PermissionState::NotRequired => 0,
         };
         FIREWALL_CACHE.store(code, Ordering::Relaxed);
