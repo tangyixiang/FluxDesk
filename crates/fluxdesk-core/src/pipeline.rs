@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -545,6 +545,9 @@ pub fn spawn_host_media_pipeline(
     let host_in_tr = Arc::clone(&host_in_ev);
     let manual_q_tr = Arc::clone(&manual_quality_override);
     let loss_tr = Arc::clone(&live_loss_bps);
+    let feedback_epoch_origin = Instant::now();
+    let last_udp_twcc_ms = Arc::new(AtomicU64::new(0));
+    let last_udp_twcc_tr = Arc::clone(&last_udp_twcc_ms);
     let ctrl_read_task = tokio::spawn(async move {
         let clip_sink = host_clip_sink;
         let mut last_idr_log_at = Instant::now() - Duration::from_secs(1);
@@ -677,11 +680,17 @@ pub fn spawn_host_media_pipeline(
                     }
                     let loss_ratio = (loss_rate_pct / 100.0).clamp(0.0, 1.0);
                     loss_tr.store((loss_ratio * 10_000.0).round() as u32, Ordering::Relaxed);
-                    let _ = enc_cmd_tr.send(HostEncoderCmd::AbrFeedback {
-                        loss_rate_pct,
-                        delay_gradient_us,
-                        delivered_kbps,
-                    });
+                    // UDP TwccFeedback already feeds ABR every 200ms with live RTT; only forward
+                    // TCP ReceiverFeedback to ABR when UDP feedback has been silent >= 1000ms.
+                    let now_ms = feedback_epoch_origin.elapsed().as_millis() as u64;
+                    let last_udp = last_udp_twcc_tr.load(Ordering::Relaxed);
+                    if last_udp == 0 || now_ms.saturating_sub(last_udp) >= 1_000 {
+                        let _ = enc_cmd_tr.send(HostEncoderCmd::AbrFeedback {
+                            loss_rate_pct,
+                            delay_gradient_us,
+                            delivered_kbps,
+                        });
+                    }
                 }
                 Ok(ControlMessage::ClipboardUpdate { payload, .. }) => {
                     clip_sink.apply(payload);
@@ -737,6 +746,7 @@ pub fn spawn_host_media_pipeline(
     let enc_cmd_udp = enc_cmd_tx.clone();
     let loss_udp = Arc::clone(&live_loss_bps);
     let rtt_udp = Arc::clone(&host_rtt_us);
+    let last_udp_twcc_udp = Arc::clone(&last_udp_twcc_ms);
     let epoch_udp = Arc::clone(&active_epoch);
     let media_tx_pong = media_tx.clone();
     let udp_read_task = tokio::spawn(async move {
@@ -771,6 +781,8 @@ pub fn spawn_host_media_pipeline(
                     let _ = enc_cmd_udp.send(HostEncoderCmd::ForceIdr);
                 }
             } else if let Some(twcc) = decode_twcc_feedback_datagram(&bytes) {
+                let now_ms = (feedback_epoch_origin.elapsed().as_millis() as u64).max(1);
+                last_udp_twcc_udp.store(now_ms, Ordering::Relaxed);
                 let loss_rate_pct = (f32::from(twcc.loss_rate_bps)) / 100.0;
                 loss_udp.store(u32::from(twcc.loss_rate_bps), Ordering::Relaxed);
                 if twcc.rtt_us >= 500 && twcc.rtt_us <= 2_000_000 {
@@ -1066,6 +1078,8 @@ struct HostAbrState {
     is_lan_direct: bool,
     baseline_rtt_ms: Option<f32>,
     last_feedback_at: Instant,
+    applied_enc_bitrate_kbps: u32,
+    last_enc_rate_update_at: Instant,
 }
 
 impl HostAbrState {
@@ -1089,6 +1103,8 @@ impl HostAbrState {
             is_lan_direct: matches!(route, RouteKind::LanDirect),
             baseline_rtt_ms: None,
             last_feedback_at: now,
+            applied_enc_bitrate_kbps: profile.bitrate_kbps,
+            last_enc_rate_update_at: now,
         }
     }
 
@@ -1107,6 +1123,27 @@ impl HostAbrState {
         self.base_height = profile.encode_height;
         self.epoch_started_at = now;
         self.last_feedback_at = now;
+        self.applied_enc_bitrate_kbps = profile.bitrate_kbps;
+        self.last_enc_rate_update_at = now;
+    }
+
+    fn note_encoder_recreated(&mut self, bitrate_kbps: u32, now: Instant) {
+        self.epoch_started_at = now;
+        self.applied_enc_bitrate_kbps = bitrate_kbps;
+        self.last_enc_rate_update_at = now;
+    }
+
+    fn should_update_encoder_rate(&self, target_kbps: u32, now: Instant) -> bool {
+        should_apply_encoder_rate_update(
+            self.applied_enc_bitrate_kbps,
+            target_kbps,
+            now.saturating_duration_since(self.last_enc_rate_update_at),
+        )
+    }
+
+    fn mark_encoder_rate_applied(&mut self, bitrate_kbps: u32, now: Instant) {
+        self.applied_enc_bitrate_kbps = bitrate_kbps;
+        self.last_enc_rate_update_at = now;
     }
 
     fn update_rtt_baseline(&mut self, rtt_ms: f32) -> (f32, bool, bool) {
@@ -1192,7 +1229,14 @@ impl HostAbrState {
             delay_gradient_us
         };
 
-        let bw_cap = if delivered_kbps >= 2_500 && (loss_ratio >= 0.015 || rtt_inflated) {
+        // On mostly-static desktops, delivered_kbps reflects sparse scene activity (2-3 Mbps) rather
+        // than link capacity; only treat it as a hard bandwidth cap under real RTT bufferbloat or
+        // when actual throughput is saturating (>= 65%) of the active bitrate target.
+        let saturated_delivery =
+            delivered_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(65)) / 100;
+        let bw_cap = if (rtt_inflated && delivered_kbps >= 4_000)
+            || (loss_ratio >= 0.02 && delivered_kbps >= 4_000 && saturated_delivery)
+        {
             Some(delivered_kbps)
         } else {
             None
@@ -1230,6 +1274,23 @@ impl HostAbrState {
         }
         None
     }
+}
+
+fn should_apply_encoder_rate_update(
+    applied_kbps: u32,
+    target_kbps: u32,
+    elapsed: Duration,
+) -> bool {
+    if applied_kbps == 0 || applied_kbps == target_kbps {
+        return false;
+    }
+    let diff = applied_kbps.abs_diff(target_kbps);
+    let severe_drop = target_kbps < applied_kbps
+        && u64::from(target_kbps) * 100 <= u64::from(applied_kbps) * 70
+        && elapsed >= Duration::from_millis(800);
+    let meaningful_delta =
+        u64::from(diff) * 100 >= u64::from(applied_kbps) * 18 && elapsed >= Duration::from_secs(2);
+    severe_drop || meaningful_delta
 }
 
 fn smooth_rtt_ms(prev_ms: f32, sample_ms: f32) -> f32 {
@@ -1510,6 +1571,7 @@ fn run_host_capture_encode_loop(
         let cur_rtt_ms = (host_rtt_us.load(Ordering::Relaxed) as f32) / 1000.0;
         let (_, rtt_inflated_now, rtt_severe_now) = abr_state.update_rtt_baseline(cur_rtt_ms);
         let mut apply_abr_action = |action: Option<HostAbrAction>,
+                                    abr_state: &mut HostAbrState,
                                     encoder: &mut Option<Box<dyn VideoEncoder>>,
                                     negotiated: &mut StreamProfile| {
             match action {
@@ -1519,9 +1581,14 @@ fn run_host_capture_encode_loop(
                     if let Ok(mut p) = pacer.lock() {
                         p.set_target_bitrate_kbps(bitrate_kbps);
                     }
-                    if let Some(enc) = encoder.as_mut() {
-                        if let Err(err) = enc.update_rate(bitrate_kbps, fps) {
-                            warn!("host encoder update_rate failed: {err}");
+                    let now = Instant::now();
+                    if abr_state.should_update_encoder_rate(bitrate_kbps, now) {
+                        if let Some(enc) = encoder.as_mut() {
+                            if let Err(err) = enc.update_rate(bitrate_kbps, fps) {
+                                warn!("host encoder update_rate failed: {err}");
+                            } else {
+                                abr_state.mark_encoder_rate_applied(bitrate_kbps, now);
+                            }
                         }
                     }
                 }
@@ -1558,7 +1625,7 @@ fn run_host_capture_encode_loop(
                         manual_quality_override.load(Ordering::Relaxed),
                         Instant::now(),
                     );
-                    apply_abr_action(act, &mut encoder, &mut negotiated);
+                    apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated);
                 }
                 HostEncoderCmd::ReconfigureResolution {
                     width,
@@ -1611,7 +1678,7 @@ fn run_host_capture_encode_loop(
                             if reset_abr {
                                 abr_state.reset(&negotiated, Instant::now());
                             } else {
-                                abr_state.epoch_started_at = Instant::now();
+                                abr_state.note_encoder_recreated(bitrate_kbps, Instant::now());
                             }
                             let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
                                 session_epoch: next_epoch,
@@ -2000,7 +2067,7 @@ fn run_host_capture_encode_loop(
                 manual_quality_override.load(Ordering::Relaxed),
                 last_rtt_poll_at,
             );
-            apply_abr_action(act, &mut encoder, &mut negotiated);
+            apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated);
         }
 
         if let Some((width, height, fps, bitrate_kbps)) = pending_abr_res {
@@ -2036,7 +2103,7 @@ fn run_host_capture_encode_loop(
                     }
                     need_idr = true;
                     last_idr_sent_at = None;
-                    abr_state.epoch_started_at = Instant::now();
+                    abr_state.note_encoder_recreated(bitrate_kbps, Instant::now());
                     let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
                         session_epoch: next_epoch,
                         profile: negotiated.clone(),
@@ -2144,14 +2211,25 @@ fn run_host_capture_encode_loop(
 
         let now_enc = Instant::now();
         let pacing_ready = need_idr || next_encode_deadline.is_none_or(|dl| now_enc >= dl);
-        let frame_to_encode = if has_unencoded_fresh && pacing_ready {
+        // Apply backpressure before encoding P-frames when the pacer is still draining a
+        // large keyframe/backlog: capture mailbox keeps overwriting with the freshest desktop
+        // image, so once the queue drains below 40ms we encode the latest frame with an intact GOP.
+        let pacer_busy_for_p_frame = if need_idr {
+            false
+        } else {
+            pacer
+                .lock()
+                .map(|p| p.estimated_video_drain_ms() >= 40)
+                .unwrap_or(false)
+        };
+        let frame_to_encode = if has_unencoded_fresh && pacing_ready && !pacer_busy_for_p_frame {
             has_unencoded_fresh = false;
             next_encode_deadline = match next_encode_deadline {
                 Some(prev) if prev + frame_period > now_enc => Some(prev + frame_period),
                 _ => Some(now_enc + frame_period),
             };
             last_frame.as_ref()
-        } else if !has_unencoded_fresh {
+        } else if !has_unencoded_fresh && !pacer_busy_for_p_frame {
             let should_refine = !need_idr
                 && !rtt_inflated_now
                 && idle_refine_remaining > 0
@@ -2173,6 +2251,9 @@ fn run_host_capture_encode_loop(
                 None
             }
         } else {
+            if pacer_busy_for_p_frame {
+                std::thread::sleep(Duration::from_millis(4));
+            }
             None
         };
 
@@ -4763,6 +4844,41 @@ mod tests {
             backed_off_kbps <= 12_000,
             "expected RTT inflation to throttle bitrate below tunnel capacity, got {backed_off_kbps}"
         );
+    }
+
+    #[test]
+    fn host_abr_does_not_collapse_to_floor_on_sparse_desktop_traffic_and_filters_small_enc_reconfigs() {
+        let mut p1440 = tier_profile(
+            0,
+            VideoCodec::Hevc,
+            MediaBackend::FfmpegNvenc,
+            MediaBackend::FfmpegD3d11va,
+        );
+        p1440.encode_width = 2560;
+        p1440.encode_height = 1440;
+        p1440.fps = 60;
+        p1440.bitrate_kbps = 25_000;
+
+        let t0 = Instant::now();
+        let mut abr = HostAbrState::new(&p1440, RouteKind::EasyTierP2p, t0);
+        // Normal ~15ms RTT, sparse desktop sending 2.8 Mbps with a brief 2.5% packet loss.
+        let act = abr.on_feedback_with_rtt(2.5, 0, 2_800, 15.0, false, t0 + Duration::from_secs(4));
+        match act {
+            Some(HostAbrAction::Rate { bitrate_kbps, .. }) => {
+                assert!(
+                    bitrate_kbps >= 20_000,
+                    "sparse desktop traffic must not collapse target bitrate to floor, got {bitrate_kbps}"
+                );
+            }
+            other => panic!("expected gentle rate step, got {other:?}"),
+        }
+
+        // Small ABR step (< 18%) or rapid update (< 2s) must not trigger encoder reconfiguration.
+        assert!(!should_apply_encoder_rate_update(25_000, 22_500, Duration::from_secs(3)));
+        assert!(!should_apply_encoder_rate_update(25_000, 19_000, Duration::from_millis(900)));
+        assert!(should_apply_encoder_rate_update(25_000, 19_000, Duration::from_secs(2)));
+        // Severe drop (>= 30% cut) responds quickly after 800ms.
+        assert!(should_apply_encoder_rate_update(25_000, 17_000, Duration::from_millis(850)));
     }
 
     #[tokio::test]

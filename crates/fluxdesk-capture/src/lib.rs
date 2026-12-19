@@ -177,6 +177,9 @@ pub fn create_default_capturer(config: CaptureConfig) -> Result<Box<dyn ScreenCa
     #[cfg(target_os = "windows")]
     {
         match windows_dxgi::DxgiDesktopCapturer::new(config.clone()) {
+            Ok(cap) if config.allow_wgc_fallback => {
+                Ok(Box::new(AdaptiveWgcDxgiCapturer::from_dxgi(config, cap)))
+            }
             Ok(cap) => Ok(Box::new(cap)),
             Err(dxgi_err) if config.allow_wgc_fallback => {
                 tracing::warn!(
@@ -198,14 +201,26 @@ pub fn create_default_capturer(config: CaptureConfig) -> Result<Box<dyn ScreenCa
     }
 }
 
-/// Adaptive hybrid-GPU capturer running WGC during normal desktop usage and automatically
-/// hot-switching to DXGI Desktop Duplication whenever Windows enters the `Winlogon` secure
-/// desktop (UAC prompt / Lock Screen), then returning cleanly to WGC afterwards.
+#[cfg(target_os = "windows")]
+enum AdaptiveCaptureMode {
+    /// Default low-latency DXGI Desktop Duplication; promotes to WGC if external software causes
+    /// repeated `DXGI_ERROR_ACCESS_LOST` interruptions on the normal desktop.
+    PrimaryDxgi(windows_dxgi::DxgiDesktopCapturer),
+    /// WGC active for normal desktop with on-demand DXGI hot-switch during UAC / Lock Screen.
+    WgcWithSecureDxgi {
+        wgc: windows_wgc::WgcDesktopCapturer,
+        dxgi_secure: Option<windows_dxgi::DxgiDesktopCapturer>,
+    },
+}
+
+/// Adaptive Windows capturer that prefers DXGI Desktop Duplication on clean systems,
+/// automatically hot-switches to WGC when DXGI experiences frequent `ACCESS_LOST` disruptions
+/// (3+ times within 20s on non-secure desktop), and temporarily hot-switches WGC -> DXGI
+/// whenever Windows enters the `Winlogon` secure desktop (UAC prompt / Lock Screen).
 #[cfg(target_os = "windows")]
 pub struct AdaptiveWgcDxgiCapturer {
     config: CaptureConfig,
-    wgc: windows_wgc::WgcDesktopCapturer,
-    dxgi_secure: Option<windows_dxgi::DxgiDesktopCapturer>,
+    mode: AdaptiveCaptureMode,
 }
 
 #[cfg(target_os = "windows")]
@@ -214,48 +229,109 @@ impl AdaptiveWgcDxgiCapturer {
         let wgc = windows_wgc::WgcDesktopCapturer::new(config.clone())?;
         Ok(Self {
             config,
-            wgc,
-            dxgi_secure: None,
+            mode: AdaptiveCaptureMode::WgcWithSecureDxgi {
+                wgc,
+                dxgi_secure: None,
+            },
         })
+    }
+
+    pub fn from_dxgi(config: CaptureConfig, dxgi: windows_dxgi::DxgiDesktopCapturer) -> Self {
+        Self {
+            config,
+            mode: AdaptiveCaptureMode::PrimaryDxgi(dxgi),
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
 impl ScreenCapturer for AdaptiveWgcDxgiCapturer {
     fn backend_name(&self) -> &'static str {
-        if self.dxgi_secure.is_some() {
-            "windows-dxgi-secure-hotswitch"
-        } else {
-            self.wgc.backend_name()
+        match &self.mode {
+            AdaptiveCaptureMode::PrimaryDxgi(dxgi) => dxgi.backend_name(),
+            AdaptiveCaptureMode::WgcWithSecureDxgi {
+                wgc,
+                dxgi_secure,
+            } => {
+                if dxgi_secure.is_some() {
+                    "windows-dxgi-secure-hotswitch"
+                } else {
+                    wgc.backend_name()
+                }
+            }
         }
     }
 
     fn acquire_next(&mut self, timeout_ms: u32) -> Result<CaptureTick> {
-        let secure_active = fluxdesk_platform::is_secure_desktop_active();
-        if secure_active {
-            if self.dxgi_secure.is_none() {
-                let _ = fluxdesk_platform::attach_thread_to_active_input_desktop();
-                if let Ok(dxgi) = windows_dxgi::DxgiDesktopCapturer::new(self.config.clone()) {
-                    tracing::info!("hot-switched WGC -> DXGI for Winlogon/UAC secure desktop");
-                    self.dxgi_secure = Some(dxgi);
+        let promote_to_wgc = match &mut self.mode {
+            AdaptiveCaptureMode::PrimaryDxgi(dxgi) => {
+                let tick = dxgi.acquire_next(timeout_ms)?;
+                if dxgi.frequent_access_lost() && !fluxdesk_platform::is_secure_desktop_active() {
+                    true
+                } else {
+                    return Ok(tick);
                 }
             }
-            if let Some(dxgi) = self.dxgi_secure.as_mut() {
-                return dxgi.acquire_next(timeout_ms);
+            AdaptiveCaptureMode::WgcWithSecureDxgi { .. } => false,
+        };
+
+        if promote_to_wgc {
+            tracing::warn!(
+                "DXGI triggered frequent ACCESS_LOST (3+ in 20s); hot-switching to WGC capturer (DXGI retained for UAC/secure desktop)"
+            );
+            match windows_wgc::WgcDesktopCapturer::new(self.config.clone()) {
+                Ok(wgc) => {
+                    self.mode = AdaptiveCaptureMode::WgcWithSecureDxgi {
+                        wgc,
+                        dxgi_secure: None,
+                    };
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "WGC hot-switch unavailable ({err:#}); staying on DXGI capturer"
+                    );
+                    if let AdaptiveCaptureMode::PrimaryDxgi(dxgi) = &mut self.mode {
+                        dxgi.clear_access_lost_history();
+                    }
+                    return Ok(CaptureTick::default());
+                }
             }
-        } else if self.dxgi_secure.is_some() {
-            tracing::info!("exited secure desktop; returning DXGI -> WGC capturer");
-            self.dxgi_secure = None;
-            let _ = fluxdesk_platform::attach_thread_to_active_input_desktop();
         }
-        self.wgc.acquire_next(timeout_ms)
+
+        if let AdaptiveCaptureMode::WgcWithSecureDxgi { wgc, dxgi_secure } = &mut self.mode {
+            let secure_active = fluxdesk_platform::is_secure_desktop_active();
+            if secure_active {
+                if dxgi_secure.is_none() {
+                    let _ = fluxdesk_platform::attach_thread_to_active_input_desktop();
+                    if let Ok(dxgi) = windows_dxgi::DxgiDesktopCapturer::new(self.config.clone()) {
+                        tracing::info!("hot-switched WGC -> DXGI for Winlogon/UAC secure desktop");
+                        *dxgi_secure = Some(dxgi);
+                    }
+                }
+                if let Some(dxgi) = dxgi_secure.as_mut() {
+                    return dxgi.acquire_next(timeout_ms);
+                }
+            } else if dxgi_secure.is_some() {
+                tracing::info!("exited secure desktop; returning DXGI -> WGC capturer");
+                *dxgi_secure = None;
+                let _ = fluxdesk_platform::attach_thread_to_active_input_desktop();
+            }
+            return wgc.acquire_next(timeout_ms);
+        }
+
+        Ok(CaptureTick::default())
     }
 
     fn reconfigure(&mut self, config: CaptureConfig) -> Result<()> {
         self.config = config.clone();
-        if let Some(dxgi) = self.dxgi_secure.as_mut() {
-            let _ = dxgi.reconfigure(config.clone());
+        match &mut self.mode {
+            AdaptiveCaptureMode::PrimaryDxgi(dxgi) => dxgi.reconfigure(config),
+            AdaptiveCaptureMode::WgcWithSecureDxgi { wgc, dxgi_secure } => {
+                if let Some(dxgi) = dxgi_secure.as_mut() {
+                    let _ = dxgi.reconfigure(config.clone());
+                }
+                wgc.reconfigure(config)
+            }
         }
-        self.wgc.reconfigure(config)
     }
 }

@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fluxdesk_proto::SystemCursorKind;
@@ -65,6 +66,7 @@ pub struct DxgiDesktopCapturer {
     cursor_resync_pending: bool,
     center_reset_streak: u8,
     backoff_ms: u64,
+    access_lost_events: VecDeque<Instant>,
 }
 
 unsafe impl Send for DxgiDesktopCapturer {}
@@ -92,6 +94,7 @@ impl DxgiDesktopCapturer {
             cursor_resync_pending: true,
             center_reset_streak: 0,
             backoff_ms: 20,
+            access_lost_events: VecDeque::with_capacity(8),
         })
     }
 
@@ -101,6 +104,22 @@ impl DxgiDesktopCapturer {
 
     pub fn context(&self) -> &ID3D11DeviceContext {
         &self.context
+    }
+
+    pub(crate) fn frequent_access_lost(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .access_lost_events
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(20))
+        {
+            self.access_lost_events.pop_front();
+        }
+        self.access_lost_events.len() >= 3
+    }
+
+    pub(crate) fn clear_access_lost_history(&mut self) {
+        self.access_lost_events.clear();
     }
 
     fn init_duplication(&mut self) -> Result<()> {
@@ -127,6 +146,17 @@ impl DxgiDesktopCapturer {
     fn recover_from_access_lost(&mut self) {
         self.duplication = None;
         self.staging_gpu_tex = [None, None];
+        if !fluxdesk_platform::is_secure_desktop_active() {
+            let now = Instant::now();
+            while self
+                .access_lost_events
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(20))
+            {
+                self.access_lost_events.pop_front();
+            }
+            self.access_lost_events.push_back(now);
+        }
         warn!(
             "DXGI_ERROR_ACCESS_LOST; switching input desktop and rebuilding in {} ms",
             self.backoff_ms
@@ -308,6 +338,7 @@ impl ScreenCapturer for DxgiDesktopCapturer {
     fn reconfigure(&mut self, config: CaptureConfig) -> Result<()> {
         let display_changed = self.config.display_id != config.display_id;
         self.config = config;
+        self.access_lost_events.clear();
         if display_changed {
             self.init_duplication()?;
         }
@@ -433,7 +464,7 @@ fn query_dirty_and_move_rect_count(
     total_rects
 }
 
-fn find_target_output(
+pub(crate) fn find_target_output(
     factory: &IDXGIFactory1,
     display_id: Option<&str>,
 ) -> Result<(IDXGIAdapter1, windows::Win32::Graphics::Dxgi::IDXGIOutput)> {
@@ -478,7 +509,7 @@ fn find_target_output(
     fallback.context("no attached desktop output found via DXGI")
 }
 
-fn create_d3d11_device_on_adapter(
+pub(crate) fn create_d3d11_device_on_adapter(
     adapter: &IDXGIAdapter1,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device: Option<ID3D11Device> = None;
@@ -624,7 +655,10 @@ fn extract_pointer_shape(
     })
 }
 
-fn detect_windows_system_cursor() -> Option<SystemCursorKind> {
+pub(crate) fn match_windows_system_cursor_handle(hcursor: HCURSOR) -> Option<SystemCursorKind> {
+    if hcursor == HCURSOR::default() {
+        return None;
+    }
     static STANDARD_HANDLES: OnceLock<Vec<(isize, SystemCursorKind)>> = OnceLock::new();
     let table = STANDARD_HANDLES.get_or_init(|| {
         let pairs = [
@@ -654,20 +688,24 @@ fn detect_windows_system_cursor() -> Option<SystemCursorKind> {
         out
     });
 
-    let mut ci = CURSORINFO {
-        cbSize: size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetCursorInfo(&mut ci) }.is_err() || ci.hCursor == HCURSOR::default() {
-        return None;
-    }
-    let cur = ci.hCursor.0 as isize;
+    let cur = hcursor.0 as isize;
     table
         .iter()
         .find_map(|&(h, kind)| if h == cur { Some(kind) } else { None })
 }
 
-fn trim_transparent_cursor_padding(
+pub(crate) fn detect_windows_system_cursor() -> Option<SystemCursorKind> {
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+        return None;
+    }
+    match_windows_system_cursor_handle(ci.hCursor)
+}
+
+pub(crate) fn trim_transparent_cursor_padding(
     width: u16,
     height: u16,
     hotspot_x: i16,
@@ -737,7 +775,7 @@ fn trim_transparent_cursor_padding(
     )
 }
 
-fn hash_pointer_state(
+pub(crate) fn hash_pointer_state(
     rgba32: &[u8],
     width: u16,
     height: u16,
