@@ -1,7 +1,8 @@
 param(
     [string]$OutDir = "",
     [string]$WorkDir = "",
-    [string]$FfmpegVersion = "8.1.4"
+    [string]$FfmpegVersion = "8.1.4",
+    [switch]$KeepWorkDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -189,4 +190,7 @@ foreach ($ExtraDllPattern in @("openh264*.dll", "vpx*.dll", "libvpl*.dll", "vpl*
 }
 
 [System.IO.File]::WriteAllText($VersionStamp, "$BuildStamp`n", [System.Text.UTF8Encoding]::new($false))
+if (-not $KeepWorkDir -and (Test-Path $WorkDir)) {
+    Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
+}
 Write-Host "FFmpeg LGPL Windows x64 SDK ($BuildStamp) built at $OutDir"

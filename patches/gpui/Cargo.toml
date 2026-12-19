@@ -280,6 +280,15 @@ package = "gpui_http_client"
 
 [dependencies.image]
 version = "0.25.1"
+default-features = false
+features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+]
 
 [dependencies.inventory]
 version = "0.3.19"
