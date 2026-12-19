@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// Default UDP port for unified QUIC control + media transport.
-pub const DEFAULT_QUIC_PORT: u16 = 17900;
+/// Default port for FluxDesk v4 dual-plane transport (TCP mTLS control + UDP AEAD media).
+pub const DEFAULT_SERVICE_PORT: u16 = 17900;
+
+/// Legacy alias retained for config compatibility.
+pub const DEFAULT_QUIC_PORT: u16 = DEFAULT_SERVICE_PORT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,11 +30,19 @@ pub struct PortRule {
 }
 
 impl PortRule {
-    pub fn quic_unified(port: u16) -> Self {
+    pub fn control_tcp(port: u16) -> Self {
+        Self {
+            protocol: PortProtocol::Tcp,
+            port,
+            purpose: "fluxdesk-control-mtls",
+        }
+    }
+
+    pub fn media_udp(port: u16) -> Self {
         Self {
             protocol: PortProtocol::Udp,
             port,
-            purpose: "fluxdesk-quic-unified",
+            purpose: "fluxdesk-media-udp",
         }
     }
 }

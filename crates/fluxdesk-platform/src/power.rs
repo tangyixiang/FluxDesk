@@ -1,10 +1,19 @@
-/// RAII power management guard that prevents the host OS from entering idle display or
-/// system sleep while hosting an active remote desktop session.
-/// - Windows: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)`
+#[cfg(target_os = "windows")]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+/// RAII power & timer-resolution guard that prevents the host OS from entering idle display or
+/// system sleep and raises Windows timer resolution to 1ms while hosting an active stream.
+/// - Windows: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)` + `timeBeginPeriod(1)`
 /// - macOS: `IOPMAssertionCreateWithName` (`PreventUserIdleDisplaySleep`)
 pub struct HostPowerGuard {
     #[cfg(target_os = "windows")]
     active: bool,
+    #[cfg(target_os = "windows")]
+    timer_period_set: bool,
     #[cfg(target_os = "macos")]
     assertion_id: u32,
 }
@@ -20,7 +29,11 @@ impl HostPowerGuard {
             let prev = unsafe {
                 SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
             };
-            Self { active: prev != 0 }
+            let timer_period_set = unsafe { timeBeginPeriod(1) } == 0;
+            Self {
+                active: prev != 0,
+                timer_period_set,
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -38,10 +51,17 @@ impl HostPowerGuard {
 impl Drop for HostPowerGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
-        if self.active {
-            use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
-            unsafe {
-                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        {
+            if self.timer_period_set {
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+            if self.active {
+                use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+                unsafe {
+                    let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                }
             }
         }
         #[cfg(target_os = "macos")]

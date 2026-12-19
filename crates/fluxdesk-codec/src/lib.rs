@@ -50,6 +50,7 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub hdr: bool,
+    pub yuv444: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +72,7 @@ pub struct DecoderConfig {
     pub width: u32,
     pub height: u32,
     pub hdr: bool,
+    pub yuv444: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -123,6 +125,18 @@ pub enum DecodedVideoFrame {
         uv_plane: Vec<u8>,
         y_stride: usize,
         uv_stride: usize,
+        width: u32,
+        height: u32,
+        pts_us: u64,
+        is_full_range: bool,
+    },
+    CpuYuv444 {
+        y_plane: Vec<u8>,
+        u_plane: Vec<u8>,
+        v_plane: Vec<u8>,
+        y_stride: usize,
+        u_stride: usize,
+        v_stride: usize,
         width: u32,
         height: u32,
         pts_us: u64,

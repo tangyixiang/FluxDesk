@@ -176,6 +176,7 @@ impl MacOsCursorTracker {
                     hotspot_y: 0,
                     visible: false,
                     rgba32: Vec::new(),
+                    system_cursor: None,
                 }
             };
             self.last_hash = Some(0);
@@ -310,6 +311,7 @@ pub fn capture_system_cursor_rgba() -> Option<CapturedPointerShape> {
                 hotspot_y,
                 visible: true,
                 rgba32,
+                system_cursor: None,
             })
         }
     })

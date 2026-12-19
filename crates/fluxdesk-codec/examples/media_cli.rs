@@ -91,6 +91,7 @@ fn cmd_test_idr(all_encoders: bool) -> Result<()> {
             fps: 60,
             bitrate_kbps: 8_000,
             hdr: false,
+            yuv444: false,
         })
         .with_context(|| format!("create encoder {:?} ({:?})", cap.codec, cap.backend))?;
 
@@ -155,6 +156,7 @@ fn cmd_test_res(all_encoders: bool) -> Result<()> {
                 fps: 60,
                 bitrate_kbps: 16_000,
                 hdr: false,
+                yuv444: false,
             };
             match create_encoder(cfg) {
                 Ok(mut enc) => {
@@ -240,6 +242,7 @@ fn cmd_loopback(pattern: &str) -> Result<()> {
                 fps: 60,
                 bitrate_kbps: 8_000,
                 hdr: false,
+                yuv444: false,
             })?;
             let mut dec = create_decoder(DecoderConfig {
                 codec: dec_cap.codec,
@@ -247,6 +250,7 @@ fn cmd_loopback(pattern: &str) -> Result<()> {
                 width: w,
                 height: h,
                 hdr: false,
+                yuv444: false,
             })?;
 
             let pkt = encode_wait(&mut *enc, &src_frame, true, w, h)?;
@@ -292,6 +296,7 @@ fn cmd_stress_recreate(iterations: usize) -> Result<()> {
             fps: 60,
             bitrate_kbps: 8_000,
             hdr: false,
+            yuv444: false,
         })?;
         let mut dec = create_decoder(DecoderConfig {
             codec: dec_cap.codec,
@@ -299,6 +304,7 @@ fn cmd_stress_recreate(iterations: usize) -> Result<()> {
             width: w,
             height: h,
             hdr: false,
+            yuv444: false,
         })?;
 
         for f_idx in 0..5u64 {
@@ -409,6 +415,39 @@ fn verify_colorbars_sample(
             *height,
             *is_full_range,
         ),
+        DecodedVideoFrame::CpuYuv444 {
+            y_plane,
+            u_plane,
+            v_plane,
+            y_stride,
+            u_stride,
+            v_stride,
+            width,
+            height,
+            is_full_range,
+            ..
+        } => {
+            let cw = (*width as usize) / 2;
+            let ch = (*height as usize) / 2;
+            let uv_stride = cw * 2;
+            let mut uv_plane = vec![128u8; uv_stride * ch];
+            for row in 0..ch {
+                for col in 0..cw {
+                    uv_plane[row * uv_stride + col * 2] = u_plane[(row * 2) * (*u_stride) + col * 2];
+                    uv_plane[row * uv_stride + col * 2 + 1] =
+                        v_plane[(row * 2) * (*v_stride) + col * 2];
+                }
+            }
+            (
+                y_plane.clone(),
+                uv_plane,
+                *y_stride,
+                uv_stride,
+                *width,
+                *height,
+                *is_full_range,
+            )
+        }
         #[cfg(target_os = "windows")]
         DecodedVideoFrame::D3D11(d3d) => {
             let (y_plane, uv_plane) = fluxdesk_codec::windows::readback_d3d11_nv12_to_cpu(

@@ -59,6 +59,9 @@ pub fn build_profile_ladder(
     let raw_cap_h = spec
         .height
         .unwrap_or_else(|| target_display.map(|d| d.height).unwrap_or(1080));
+    let host_dpi_scale_pct = target_display
+        .map(|d| (d.scale_factor.clamp(0.5, 4.0) * 100.0).round() as u16)
+        .unwrap_or(100);
     let capture_width = (raw_cap_w.max(320) + 1) & !1;
     let capture_height = (raw_cap_h.max(180) + 1) & !1;
 
@@ -108,6 +111,49 @@ pub fn build_profile_ladder(
             _ => vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Vp9],
         };
 
+        // Optional True Color YUV 4:4:4 tier when explicitly requested and mutually supported
+        // (e.g., NVENC 4:4:4 -> FfmpegSw multi-threaded 4:4:4 decode).
+        if spec.yuv444 {
+            for codec in &hw_codec_order {
+                for enc in hw_encoders
+                    .iter()
+                    .copied()
+                    .filter(|e| e.codec == *codec && e.supports_yuv444)
+                {
+                    for dec in decs_sorted
+                        .iter()
+                        .copied()
+                        .filter(|d| d.codec == *codec && d.supports_yuv444)
+                    {
+                        let (bound_w, bound_h) = (
+                            enc.max_width.min(dec.max_width),
+                            enc.max_height.min(dec.max_height),
+                        );
+                        let (encode_width, encode_height) =
+                            fit_within_bounds(capture_width, capture_height, bound_w, bound_h);
+                        let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
+                        tiers.push(StreamProfile {
+                            tier_index: 0,
+                            codec: *codec,
+                            host_backend: enc.backend,
+                            client_backend: dec.backend,
+                            capture_width,
+                            capture_height,
+                            encode_width,
+                            encode_height,
+                            fps,
+                            bitrate_kbps,
+                            hdr: false,
+                            yuv444: true,
+                            host_dpi_scale_pct,
+                            audio_opus_frame_ms,
+                            mtu,
+                        });
+                    }
+                }
+            }
+        }
+
         for codec in hw_codec_order {
             for enc in hw_encoders.iter().copied().filter(|e| e.codec == codec) {
                 for dec in decs_sorted
@@ -115,8 +161,6 @@ pub fn build_profile_ladder(
                     .copied()
                     .filter(|d| d.codec == codec && d.is_hardware)
                 {
-                    // Negotiate up to the actual intersection of encoder and decoder hardware limits
-                    // without artificially truncating H.264/HEVC to a hardcoded 2K ceiling.
                     let (bound_w, bound_h) = (
                         enc.max_width.min(dec.max_width),
                         enc.max_height.min(dec.max_height),
@@ -136,6 +180,8 @@ pub fn build_profile_ladder(
                         fps,
                         bitrate_kbps,
                         hdr: hdr_supported,
+                        yuv444: false,
+                        host_dpi_scale_pct,
                         audio_opus_frame_ms,
                         mtu,
                     });
@@ -170,6 +216,8 @@ pub fn build_profile_ladder(
                     fps,
                     bitrate_kbps: bitrate_kbps.min(40_000),
                     hdr: false,
+                    yuv444: false,
+                    host_dpi_scale_pct,
                     audio_opus_frame_ms,
                     mtu,
                 });
@@ -205,6 +253,8 @@ pub fn build_profile_ladder(
                 fps,
                 bitrate_kbps: bitrate_kbps.min(TIER4_MAX_BITRATE_KBPS),
                 hdr: false,
+                yuv444: false,
+                host_dpi_scale_pct,
                 audio_opus_frame_ms,
                 mtu,
             });
@@ -222,6 +272,7 @@ pub fn build_profile_ladder(
             p.encode_height,
             p.fps,
             p.hdr,
+            p.yuv444,
         ))
     });
 
@@ -254,6 +305,7 @@ mod tests {
             max_height,
             max_fps,
             priority,
+            supports_yuv444: false,
         }
     }
 
@@ -310,6 +362,9 @@ mod tests {
             use_virtual_display: false,
             enable_clipboard_sync: true,
             enable_audio: true,
+            match_client_resolution: false,
+            client_viewport_width: None,
+            client_viewport_height: None,
         }
     }
 

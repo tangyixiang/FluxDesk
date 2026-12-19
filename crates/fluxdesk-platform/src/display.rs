@@ -52,6 +52,20 @@ impl DisplaySessionGuard {
         refresh_hz: Option<u32>,
         use_virtual_display: bool,
     ) -> Result<Self> {
+        Self::prepare_for_display(None, width, height, refresh_hz, use_virtual_display, false)
+    }
+
+    /// Prepare a display mode or virtual display for a remote stream.
+    /// When `best_match` is true on Windows, enumerates all supported display modes on the target
+    /// display and picks the closest resolution/aspect/refresh match if the exact mode isn't listed.
+    pub fn prepare_for_display(
+        display_id: Option<&str>,
+        width: Option<u32>,
+        height: Option<u32>,
+        refresh_hz: Option<u32>,
+        use_virtual_display: bool,
+        best_match: bool,
+    ) -> Result<Self> {
         let (Some(w), Some(h)) = (width, height) else {
             return Ok(Self::none());
         };
@@ -59,6 +73,7 @@ impl DisplaySessionGuard {
 
         #[cfg(target_os = "macos")]
         {
+            let _ = (display_id, best_match);
             if use_virtual_display && DisplayManager::supports_virtual_display() {
                 let handle = DisplayManager::create_virtual_display(w, h, hz)?;
                 let id = handle.display_id.clone();
@@ -81,7 +96,11 @@ impl DisplaySessionGuard {
                     _windows_mode: None,
                 });
             }
-            let guard = windows_impl::WindowsDisplayModeGuard::apply_primary(w, h, hz)?;
+            let guard = if best_match {
+                windows_impl::WindowsDisplayModeGuard::apply_best_match(display_id, w, h, hz)?
+            } else {
+                windows_impl::WindowsDisplayModeGuard::apply_primary(w, h, hz)?
+            };
             Ok(Self {
                 virtual_display_id: None,
                 _virtual_display: None,
@@ -91,7 +110,7 @@ impl DisplaySessionGuard {
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (w, h, hz, use_virtual_display);
+            let _ = (display_id, w, h, hz, use_virtual_display, best_match);
             Ok(Self::none())
         }
     }
@@ -352,18 +371,24 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use std::collections::HashMap;
+
     use anyhow::{Result, bail};
     use fluxdesk_proto::DisplayInfo;
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
         DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
         DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
-        EnumDisplayDevicesW, EnumDisplaySettingsW,
+        EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC,
+        HMONITOR, MONITORINFO, MONITORINFOEXW,
     };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
     pub struct WindowsDisplayModeGuard {
         device_name: Vec<u16>,
         original_mode: DEVMODEW,
+        changed: bool,
     }
 
     impl std::fmt::Debug for WindowsDisplayModeGuard {
@@ -372,6 +397,7 @@ mod windows_impl {
                 .field("device_name", &utf16_to_string(&self.device_name))
                 .field("original_width", &self.original_mode.dmPelsWidth)
                 .field("original_height", &self.original_mode.dmPelsHeight)
+                .field("changed", &self.changed)
                 .finish()
         }
     }
@@ -380,11 +406,111 @@ mod windows_impl {
         pub fn apply_primary(width: u32, height: u32, refresh_hz: u32) -> Result<Self> {
             let primary_name = find_primary_device_name()
                 .ok_or_else(|| anyhow::anyhow!("no active primary Windows display found"))?;
+            Self::apply_exact(&primary_name, width, height, refresh_hz)
+        }
+
+        pub fn apply_best_match(
+            display_id: Option<&str>,
+            target_width: u32,
+            target_height: u32,
+            target_hz: u32,
+        ) -> Result<Self> {
+            let device_name = display_id
+                .and_then(find_device_name_by_id)
+                .or_else(find_primary_device_name)
+                .ok_or_else(|| anyhow::anyhow!("no active Windows display found"))?;
 
             let mut original: DEVMODEW = unsafe { std::mem::zeroed() };
             original.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
             let ok = unsafe {
-                EnumDisplaySettingsW(primary_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut original)
+                EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut original)
+            };
+            if ok == 0 {
+                bail!("EnumDisplaySettingsW failed for target display");
+            }
+
+            if original.dmPelsWidth == target_width && original.dmPelsHeight == target_height {
+                return Ok(Self {
+                    device_name,
+                    original_mode: original,
+                    changed: false,
+                });
+            }
+
+            let target_aspect = (target_width as f64) / (target_height.max(1) as f64);
+            let mut best: Option<(f64, DEVMODEW)> = None;
+            let mut mode_idx = 0u32;
+            loop {
+                let mut cand: DEVMODEW = unsafe { std::mem::zeroed() };
+                cand.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                let ok = unsafe { EnumDisplaySettingsW(device_name.as_ptr(), mode_idx, &mut cand) };
+                if ok == 0 {
+                    break;
+                }
+                mode_idx += 1;
+                if cand.dmBitsPerPel < 24 || cand.dmPelsWidth < 800 || cand.dmPelsHeight < 600 {
+                    continue;
+                }
+                let aspect = (cand.dmPelsWidth as f64) / (cand.dmPelsHeight.max(1) as f64);
+                let aspect_diff = (aspect - target_aspect).abs();
+                let dw = (cand.dmPelsWidth as f64 - target_width as f64).abs() / target_width.max(1) as f64;
+                let dh = (cand.dmPelsHeight as f64 - target_height as f64).abs() / target_height.max(1) as f64;
+                let hz_diff = (cand.dmDisplayFrequency as f64 - target_hz as f64).abs() / 600.0;
+                // Prefer exact match, then aspect match + closest pixel size + closest refresh rate.
+                let score = aspect_diff * 4.0 + dw + dh + hz_diff;
+                if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+                    best = Some((score, cand));
+                }
+            }
+
+            let Some((_, mut chosen)) = best else {
+                return Self::apply_exact(&device_name, target_width, target_height, target_hz);
+            };
+            if chosen.dmPelsWidth == original.dmPelsWidth
+                && chosen.dmPelsHeight == original.dmPelsHeight
+            {
+                return Ok(Self {
+                    device_name,
+                    original_mode: original,
+                    changed: false,
+                });
+            }
+
+            chosen.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            let res = unsafe {
+                ChangeDisplaySettingsExW(
+                    device_name.as_ptr(),
+                    &chosen,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if res != DISP_CHANGE_SUCCESSFUL {
+                bail!(
+                    "ChangeDisplaySettingsExW rejected best-match {}x{}@{}Hz (code {res})",
+                    chosen.dmPelsWidth,
+                    chosen.dmPelsHeight,
+                    chosen.dmDisplayFrequency
+                );
+            }
+            Ok(Self {
+                device_name,
+                original_mode: original,
+                changed: true,
+            })
+        }
+
+        fn apply_exact(
+            device_name: &[u16],
+            width: u32,
+            height: u32,
+            refresh_hz: u32,
+        ) -> Result<Self> {
+            let mut original: DEVMODEW = unsafe { std::mem::zeroed() };
+            original.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let ok = unsafe {
+                EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut original)
             };
             if ok == 0 {
                 bail!("EnumDisplaySettingsW failed for primary display");
@@ -398,7 +524,7 @@ mod windows_impl {
 
             let res = unsafe {
                 ChangeDisplaySettingsExW(
-                    primary_name.as_ptr(),
+                    device_name.as_ptr(),
                     &requested,
                     std::ptr::null_mut(),
                     0,
@@ -410,14 +536,18 @@ mod windows_impl {
             }
 
             Ok(Self {
-                device_name: primary_name,
+                device_name: device_name.to_vec(),
                 original_mode: original,
+                changed: true,
             })
         }
     }
 
     impl Drop for WindowsDisplayModeGuard {
         fn drop(&mut self) {
+            if !self.changed {
+                return;
+            }
             unsafe {
                 ChangeDisplaySettingsExW(
                     self.device_name.as_ptr(),
@@ -426,6 +556,32 @@ mod windows_impl {
                     0,
                     std::ptr::null(),
                 );
+            }
+        }
+    }
+
+    fn find_device_name_by_id(id: &str) -> Option<Vec<u16>> {
+        let mut index: u32 = 0;
+        loop {
+            let mut dev: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            dev.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut dev, 0) };
+            if ok == 0 {
+                return None;
+            }
+            index += 1;
+            if (dev.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 {
+                let name = utf16_to_string(&dev.DeviceName);
+                if name.eq_ignore_ascii_case(id) {
+                    let len = dev
+                        .DeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(dev.DeviceName.len());
+                    let mut out = dev.DeviceName[..len].to_vec();
+                    out.push(0);
+                    return Some(out);
+                }
             }
         }
     }
@@ -455,7 +611,47 @@ mod windows_impl {
         }
     }
 
+    fn query_monitor_scale_factors() -> HashMap<String, f32> {
+        let mut map: HashMap<String, f32> = HashMap::new();
+        unsafe extern "system" fn enum_cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let out = unsafe { &mut *(lparam as *mut HashMap<String, f32>) };
+            let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if unsafe {
+                GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO)
+            } != 0
+            {
+                let name = utf16_to_string(&info.szDevice);
+                let mut dpi_x: u32 = 96;
+                let mut dpi_y: u32 = 96;
+                let hr = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+                let scale = if hr == 0 && dpi_x >= 48 {
+                    (dpi_x as f32 / 96.0).clamp(0.5, 4.0)
+                } else {
+                    1.0
+                };
+                out.insert(name, scale);
+            }
+            1
+        }
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(enum_cb),
+                &mut map as *mut HashMap<String, f32> as LPARAM,
+            );
+        }
+        map
+    }
+
     pub fn list_displays() -> Result<Vec<DisplayInfo>> {
+        let dpi_map = query_monitor_scale_factors();
         let mut out = Vec::new();
         let mut index: u32 = 0;
 
@@ -483,13 +679,14 @@ mod windows_impl {
 
             let name = utf16_to_string(&dev.DeviceName);
             let is_primary = (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+            let scale_factor = dpi_map.get(&name).copied().unwrap_or(1.0);
             out.push(DisplayInfo {
                 id: name.clone(),
                 name,
                 width: mode.dmPelsWidth,
                 height: mode.dmPelsHeight,
                 refresh_hz: mode.dmDisplayFrequency.max(60),
-                scale_factor: 1.0,
+                scale_factor,
                 is_primary,
                 is_virtual: false,
             });

@@ -17,6 +17,7 @@ pub const FF_BACKEND_OPENH264: i32 = 4;
 pub const FF_BACKEND_VPX: i32 = 5;
 pub const FF_BACKEND_D3D11VA: i32 = 6;
 pub const FF_BACKEND_SW: i32 = 7;
+pub const FF_BACKEND_MF: i32 = 8;
 
 pub const FF_STATUS_OK: i32 = 0;
 pub const FF_STATUS_NEED_MORE_INPUT: i32 = 1;
@@ -45,6 +46,7 @@ pub struct FfEncConfig {
     pub fps: u32,
     pub bitrate_bps: u32,
     pub is_p010: i32,
+    pub is_yuv444: i32,
     pub d3d11_device: *mut c_void,
 }
 
@@ -84,13 +86,18 @@ pub struct FfDecConfig {
 #[derive(Debug)]
 pub struct FfDecFrame {
     pub is_d3d11: i32,
+    pub is_yuv444: i32,
     pub d3d11_texture: *mut c_void,
     pub array_slice: u32,
     pub keepalive_avframe: *mut c_void,
     pub y_plane: *const u8,
     pub uv_plane: *const u8,
+    pub u_plane: *const u8,
+    pub v_plane: *const u8,
     pub y_stride: u32,
     pub uv_stride: u32,
+    pub u_stride: u32,
+    pub v_stride: u32,
     pub width: u32,
     pub height: u32,
     pub pts_us: i64,
@@ -101,13 +108,18 @@ impl Default for FfDecFrame {
     fn default() -> Self {
         Self {
             is_d3d11: 0,
+            is_yuv444: 0,
             d3d11_texture: std::ptr::null_mut(),
             array_slice: 0,
             keepalive_avframe: std::ptr::null_mut(),
             y_plane: std::ptr::null(),
             uv_plane: std::ptr::null(),
+            u_plane: std::ptr::null(),
+            v_plane: std::ptr::null(),
             y_stride: 0,
             uv_stride: 0,
+            u_stride: 0,
+            v_stride: 0,
             width: 0,
             height: 0,
             pts_us: 0,
@@ -246,6 +258,7 @@ pub fn backend_to_ff(backend: MediaBackend) -> Result<i32, MediaError> {
         MediaBackend::FfmpegNvenc => Ok(FF_BACKEND_NVENC),
         MediaBackend::FfmpegAmf => Ok(FF_BACKEND_AMF),
         MediaBackend::FfmpegQsv => Ok(FF_BACKEND_QSV),
+        MediaBackend::FfmpegMf => Ok(FF_BACKEND_MF),
         MediaBackend::FfmpegOpenH264 => Ok(FF_BACKEND_OPENH264),
         MediaBackend::FfmpegVpx => Ok(FF_BACKEND_VPX),
         MediaBackend::FfmpegD3d11va => Ok(FF_BACKEND_D3D11VA),

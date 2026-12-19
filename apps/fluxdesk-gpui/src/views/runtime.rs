@@ -22,23 +22,43 @@ pub fn render_runtime(
             .media
             .encoders
             .iter()
-            .map(|c| format!("{:?}({:?})", c.codec, c.backend))
+            .map(|c| {
+                let tag = if c.supports_yuv444 { " 4:4:4" } else { "" };
+                format!("{:?}({:?}{tag})", c.codec, c.backend)
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let gpu_adapter = snap
+        .capabilities
+        .media
+        .gpu_adapter
+        .as_deref()
+        .unwrap_or("未检测到独立 GPU");
+    let diag_text = if snap.capabilities.media.probe_diagnostics.is_empty() {
+        None
+    } else {
+        Some(snap.capabilities.media.probe_diagnostics.join(" | "))
+    };
+
+    let mut engine_panel = panel()
+        .child(panel_title("引擎与随包组件状态"))
+        .child(info_row(
+            "FluxDesk 自研流媒体引擎",
+            &format!("v{} (内置原生)", versions.fluxdesk),
+        ))
+        .child(info_row("图形适配器", gpu_adapter))
+        .child(info_row("可用编码能力", &codec_list));
+    if let Some(diag) = diag_text {
+        engine_panel = engine_panel.child(info_row("硬件编码诊断", &diag));
+    }
 
     div()
         .flex()
         .flex_col()
         .gap(px(14.0))
         .child(
-            panel()
-                .child(panel_title("引擎与随包组件状态"))
-                .child(info_row(
-                    "FluxDesk 自研流媒体引擎",
-                    &format!("v{} (内置原生)", versions.fluxdesk),
-                ))
-                .child(info_row("可用编码能力", &codec_list))
+            engine_panel
                 .child(
                     div()
                         .py(px(8.0))

@@ -23,8 +23,8 @@ use crate::control::TransferRecord;
 use crate::discovery::{DeviceSnapshot, LanDiscovery, merge_discovered_devices};
 use crate::identity_store::{load_existing_identity, load_or_create_identity};
 use crate::mux::{
-    CloseReason, DEFAULT_RECONNECT_GRACE, HostSessionCoordinator, QuicServer, ReliableChannelKind,
-    UnifiedQuicSession, receive_file_over_quic, send_file_on_quic_conn,
+    CloseReason, ControlServer, ControlSession, DEFAULT_RECONNECT_GRACE, HostMediaChannel,
+    HostSessionCoordinator, MediaUdpServer, receive_file_over_tcp,
 };
 use crate::negotiation::build_profile_ladder;
 use crate::pipeline::{
@@ -72,7 +72,8 @@ pub struct FluxDeskEngine {
     pub config: Arc<RwLock<AppConfig>>,
     lan: Option<LanDiscovery>,
     easytier: EasyTierSlot,
-    quic_server: Option<QuicServer>,
+    control_server: Option<ControlServer>,
+    media_server: Option<Arc<MediaUdpServer>>,
     events_tx: broadcast::Sender<EngineEvent>,
     pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
     active_sessions: Arc<Mutex<usize>>,
@@ -98,7 +99,8 @@ impl FluxDeskEngine {
             config: Arc::new(RwLock::new(config)),
             lan: None,
             easytier: Arc::new(Mutex::new(None)),
-            quic_server: None,
+            control_server: None,
+            media_server: None,
             events_tx,
             pending_pairs: Arc::new(Mutex::new(HashMap::new())),
             active_sessions: Arc::new(Mutex::new(0)),
@@ -208,9 +210,10 @@ impl FluxDeskEngine {
         let cfg = self.config.read().unwrap().clone();
         let hostname = self.local_hostname();
 
-        if let Some(old_quic) = self.quic_server.take() {
-            old_quic.shutdown().await;
+        if let Some(old_ctrl) = self.control_server.take() {
+            old_ctrl.shutdown().await;
         }
+        self.media_server = None;
         self.lan = None;
 
         let mut lan = LanDiscovery::start(self.identity.device_id().to_string())?;
@@ -224,30 +227,40 @@ impl FluxDeskEngine {
         self.lan = Some(lan);
 
         if cfg.host.enabled {
-            let device_id_for_quic = self.identity.device_id().to_string();
-            let config_for_quic = Arc::clone(&self.config);
-            let versions_for_quic = self.runtime_versions();
-            let coord_for_quic = Arc::clone(&self.host_coordinator);
-            let pipeline_lock_for_quic = Arc::clone(&self.host_pipeline_lock);
-            let shutdown_slot_for_quic = Arc::clone(&self.active_host_shutdown);
-            let done_slot_for_quic = Arc::clone(&self.active_host_done);
-            let preempt_slot_for_quic = Arc::clone(&self.active_host_preempt);
-            let last_neg_for_quic = Arc::clone(&self.last_host_negotiated);
-            let pending_pairs_for_quic = Arc::clone(&self.pending_pairs);
-            let events_for_quic = self.events_tx.clone();
-            let state_dir_for_quic = self.paths.config_dir.clone();
-            let transfers_dir_for_quic = self.paths.transfers_dir.clone();
+            let media_srv = Arc::new(
+                MediaUdpServer::start(cfg.host.quic_port)
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "UDP media server failed to bind udp://0.0.0.0:{}: {err:#}",
+                            cfg.host.quic_port
+                        )
+                    })?,
+            );
+            let media_srv_for_handler = Arc::clone(&media_srv);
+            let device_id_for_ctrl = self.identity.device_id().to_string();
+            let config_for_ctrl = Arc::clone(&self.config);
+            let versions_for_ctrl = self.runtime_versions();
+            let coord_for_ctrl = Arc::clone(&self.host_coordinator);
+            let pipeline_lock_for_ctrl = Arc::clone(&self.host_pipeline_lock);
+            let shutdown_slot_for_ctrl = Arc::clone(&self.active_host_shutdown);
+            let done_slot_for_ctrl = Arc::clone(&self.active_host_done);
+            let preempt_slot_for_ctrl = Arc::clone(&self.active_host_preempt);
+            let last_neg_for_ctrl = Arc::clone(&self.last_host_negotiated);
+            let pending_pairs_for_ctrl = Arc::clone(&self.pending_pairs);
+            let events_for_ctrl = self.events_tx.clone();
+            let state_dir_for_ctrl = self.paths.config_dir.clone();
+            let transfers_dir_for_ctrl = self.paths.transfers_dir.clone();
             let take_over_cfg = Arc::clone(&self.config);
-            let quic_port_cfg = cfg.host.quic_port;
             let caps_builder = Arc::new({
-                let dev_id = device_id_for_quic.clone();
-                let cfg_arc = Arc::clone(&config_for_quic);
-                let vers = versions_for_quic.clone();
+                let dev_id = device_id_for_ctrl.clone();
+                let cfg_arc = Arc::clone(&config_for_ctrl);
+                let vers = versions_for_ctrl.clone();
                 move || build_capabilities_live(&dev_id, &cfg_arc, vers.clone())
             });
             let caps_for_handler = Arc::clone(&caps_builder);
 
-            let srv = QuicServer::start(
+            let srv = ControlServer::start(
                 &self.identity,
                 &hostname,
                 cfg.host.quic_port,
@@ -255,16 +268,17 @@ impl FluxDeskEngine {
                 cfg.easytier.network_secret.clone(),
                 caps_builder,
                 Arc::new(move |sess| {
-                    let coord = Arc::clone(&coord_for_quic);
-                    let pipeline_lock = Arc::clone(&pipeline_lock_for_quic);
-                    let shutdown_slot = Arc::clone(&shutdown_slot_for_quic);
-                    let done_slot = Arc::clone(&done_slot_for_quic);
-                    let preempt_slot = Arc::clone(&preempt_slot_for_quic);
-                    let last_neg = Arc::clone(&last_neg_for_quic);
-                    let pending_pairs = Arc::clone(&pending_pairs_for_quic);
-                    let events_tx = events_for_quic.clone();
-                    let state_dir = state_dir_for_quic.clone();
-                    let transfers_dir = transfers_dir_for_quic.clone();
+                    let coord = Arc::clone(&coord_for_ctrl);
+                    let pipeline_lock = Arc::clone(&pipeline_lock_for_ctrl);
+                    let shutdown_slot = Arc::clone(&shutdown_slot_for_ctrl);
+                    let done_slot = Arc::clone(&done_slot_for_ctrl);
+                    let preempt_slot = Arc::clone(&preempt_slot_for_ctrl);
+                    let last_neg = Arc::clone(&last_neg_for_ctrl);
+                    let pending_pairs = Arc::clone(&pending_pairs_for_ctrl);
+                    let events_tx = events_for_ctrl.clone();
+                    let state_dir = state_dir_for_ctrl.clone();
+                    let transfers_dir = transfers_dir_for_ctrl.clone();
+                    let media_srv = Arc::clone(&media_srv_for_handler);
                     let local_caps = caps_for_handler();
                     let (take_over, initial_privacy, host_compat_mode) = take_over_cfg
                         .read()
@@ -277,10 +291,10 @@ impl FluxDeskEngine {
                         })
                         .unwrap_or((true, false, false));
                     tokio::spawn(async move {
-                        handle_incoming_quic_session(
+                        handle_incoming_control_session(
                             sess,
+                            media_srv,
                             local_caps,
-                            quic_port_cfg,
                             take_over,
                             initial_privacy,
                             host_compat_mode,
@@ -302,15 +316,19 @@ impl FluxDeskEngine {
             .await
             .map_err(|err| {
                 anyhow::anyhow!(
-                    "QUIC media server failed to bind udp://0.0.0.0:{}: {err:#}",
+                    "mTLS-TCP control server failed to bind tcp://0.0.0.0:{}: {err:#}",
                     cfg.host.quic_port
                 )
             })?;
-            self.quic_server = Some(srv);
+            self.control_server = Some(srv);
+            self.media_server = Some(media_srv);
         }
         self.reconcile_easytier(&cfg, &hostname)?;
 
-        info!("FluxDesk v2 services started (quic_port={})", cfg.host.quic_port);
+        info!(
+            "FluxDesk v4 services started (tcp+udp port={})",
+            cfg.host.quic_port
+        );
         Ok(())
     }
 
@@ -333,9 +351,10 @@ impl FluxDeskEngine {
     pub async fn shutdown(&mut self) {
         self.disconnect_easytier();
         self.lan = None;
-        if let Some(quic) = self.quic_server.take() {
-            quic.shutdown().await;
+        if let Some(ctrl) = self.control_server.take() {
+            ctrl.shutdown().await;
         }
+        self.media_server = None;
     }
 
     pub fn easytier_peers(&self) -> Vec<EasyTierPeer> {
@@ -433,21 +452,6 @@ impl FluxDeskEngine {
                 let _ = events_tx.send(EngineEvent::TransferUpdated(rec));
             },
         )
-        .await
-    }
-
-    /// Multiplex a file transfer onto an existing live QUIC stream connection (Stream 2+, <= 20% budget).
-    pub async fn send_file_on_connection(
-        &self,
-        conn: &quinn::Connection,
-        peer_name: &str,
-        stream_budget_kbps: u32,
-        path: &Path,
-    ) -> Result<TransferRecord> {
-        let events_tx = self.events_tx.clone();
-        send_file_on_quic_conn(conn, path, peer_name, stream_budget_kbps, move |rec| {
-            let _ = events_tx.send(EngineEvent::TransferUpdated(rec));
-        })
         .await
     }
 
@@ -616,10 +620,10 @@ fn build_capabilities_with_probe(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_incoming_quic_session(
-    mut sess: UnifiedQuicSession,
+async fn handle_incoming_control_session(
+    mut sess: ControlSession,
+    media_srv: Arc<MediaUdpServer>,
     local_caps: NodeCapabilities,
-    _quic_port: u16,
     take_over: bool,
     initial_privacy_screen: bool,
     host_compat_mode: bool,
@@ -637,286 +641,369 @@ async fn handle_incoming_quic_session(
     let peer_id = sess.verified_peer_device_id.clone();
     let peer_name = sess.peer_capabilities.hostname.clone();
     let peer_os = sess.peer_capabilities.os;
-    let route = if sess.connection.remote_address().ip().is_loopback() {
+    let route = if sess.is_wan_tunnel || sess.peer_addr.ip().is_loopback() {
         RouteKind::EasyTierP2p
     } else {
         RouteKind::LanDirect
     };
-    let conn_standalone_file = sess.connection.clone();
 
-    // Race first Stream 0 control command against a standalone Stream 2+ file transfer.
-    tokio::select! {
-        bi = conn_standalone_file.accept_bi() => {
-            if let Ok((send, mut recv)) = bi {
-                let mut tag = [0u8; 1];
-                if recv.read_exact(&mut tag).await.is_ok()
-                    && ReliableChannelKind::from_u8(tag[0]) == Some(ReliableChannelKind::FileTransfer)
-                {
-                    let ev_tx = events_tx.clone();
-                    if let Err(err) = receive_file_over_quic(send, recv, &transfers_dir, &peer_name, move |rec| {
-                        let _ = ev_tx.send(EngineEvent::TransferUpdated(rec));
-                    }).await {
-                        warn!("standalone QUIC file receive failed: {err:#}");
-                    }
-                }
+    let first_msg = match sess.recv_control().await {
+        Ok(m) => m,
+        Err(err) => {
+            warn!("incoming mTLS-TCP control read failed for {peer_name} ({peer_id}): {err:#}");
+            return;
+        }
+    };
+    match first_msg {
+        ControlMessage::FileOffer {
+            transfer_id,
+            file_name,
+            total_bytes,
+            sha256,
+        } => {
+            let ev_tx = events_tx.clone();
+            if let Err(err) = receive_file_over_tcp(
+                &mut sess,
+                transfer_id,
+                file_name,
+                total_bytes,
+                sha256,
+                &transfers_dir,
+                &peer_name,
+                move |rec| {
+                    let _ = ev_tx.send(EngineEvent::TransferUpdated(rec));
+                },
+            )
+            .await
+            {
+                warn!("mTLS-TCP file receive failed from {peer_name}: {err:#}");
             }
         }
-        msg_res = sess.recv_control() => {
-            let first_msg = match msg_res {
-                Ok(m) => m,
-                Err(err) => {
-                    warn!("incoming QUIC control read failed for {peer_name} ({peer_id}): {err:#}");
-                    return;
-                }
+        ControlMessage::PairRequest {
+            request_id,
+            controller_name,
+            verification_code,
+            ..
+        } => {
+            let (tx, rx) = oneshot::channel();
+            if let Ok(mut map) = pending_pairs.lock() {
+                map.insert(request_id.clone(), tx);
+            }
+            let _ = events_tx.send(EngineEvent::PairApprovalNeeded(PendingPairRequest {
+                request_id: request_id.clone(),
+                controller_name,
+                pin: verification_code,
+            }));
+            let (approved, reason) = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+                Ok(Ok(dec)) => dec,
+                _ => (false, Some("pairing approval timed out".to_string())),
             };
-            match first_msg {
-                ControlMessage::PairRequest {
+            let _ = sess
+                .send_control(&ControlMessage::PairDecision {
                     request_id,
-                    controller_name,
-                    verification_code,
-                    ..
-                } => {
-                    let (tx, rx) = oneshot::channel();
-                    if let Ok(mut map) = pending_pairs.lock() {
-                        map.insert(request_id.clone(), tx);
+                    approved,
+                    reason,
+                })
+                .await;
+        }
+        ControlMessage::PrepareStream {
+            session_id,
+            spec,
+            client_decoders,
+            prefer_compat_mode,
+        } => {
+            let _pipeline_guard = pipeline_lock.lock().await;
+            let effective_decoders = if client_decoders.is_empty() {
+                sess.peer_capabilities.media.decoders.clone()
+            } else {
+                client_decoders
+            };
+            let mut effective_spec = spec.clone();
+            let mut effective_host_caps = local_caps.clone();
+            let wants_virtual = effective_spec.display_id.as_deref() == Some("__virtual__")
+                || (effective_spec.use_virtual_display && effective_host_caps.displays.is_empty());
+            let display_guard = if wants_virtual
+                && fluxdesk_platform::DisplayManager::supports_virtual_display()
+            {
+                let req_w = effective_spec.width.unwrap_or(1920);
+                let req_h = effective_spec.height.unwrap_or(1080);
+                match fluxdesk_platform::DisplaySessionGuard::prepare(
+                    Some(req_w),
+                    Some(req_h),
+                    effective_spec.fps,
+                    true,
+                ) {
+                    Ok(guard) => {
+                        if let Some(ref vid) = guard.virtual_display_id {
+                            effective_spec.display_id = Some(vid.clone());
+                            if let Ok(refreshed) =
+                                fluxdesk_platform::DisplayManager::list_displays()
+                            {
+                                if !refreshed.is_empty() {
+                                    effective_host_caps.displays = refreshed;
+                                }
+                            }
+                        }
+                        Some(guard)
                     }
-                    let _ = events_tx.send(EngineEvent::PairApprovalNeeded(PendingPairRequest {
-                        request_id: request_id.clone(),
-                        controller_name,
-                        pin: verification_code,
-                    }));
-                    let (approved, reason) = match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                        Ok(Ok(dec)) => dec,
-                        _ => (false, Some("pairing approval timed out".to_string())),
-                    };
-                    let _ = sess.send_control(&ControlMessage::PairDecision {
-                        request_id,
-                        approved,
-                        reason,
-                    }).await;
+                    Err(err) => {
+                        warn!(
+                            "virtual display setup failed (continuing on physical display): {err:#}"
+                        );
+                        if effective_spec.display_id.as_deref() == Some("__virtual__") {
+                            effective_spec.display_id = None;
+                        }
+                        None
+                    }
                 }
-                ControlMessage::PrepareStream {
-                    session_id,
-                    spec,
-                    client_decoders,
-                    prefer_compat_mode,
-                } => {
-                    // Serialize host pipeline admission, teardown, and DXGI/encoder startup so two
-                    // simultaneous PrepareStream requests can never race on the GPU capture/encode device.
-                    let _pipeline_guard = pipeline_lock.lock().await;
-                    let effective_decoders = if client_decoders.is_empty() {
-                        sess.peer_capabilities.media.decoders.clone()
-                    } else {
-                        client_decoders
-                    };
-                    let mut effective_spec = spec.clone();
-                    let mut effective_host_caps = local_caps.clone();
-                    let wants_virtual = effective_spec.display_id.as_deref() == Some("__virtual__")
-                        || (effective_spec.use_virtual_display
-                            && effective_host_caps.displays.is_empty());
-                    let display_guard = if wants_virtual
-                        && fluxdesk_platform::DisplayManager::supports_virtual_display()
-                    {
-                        let req_w = effective_spec.width.unwrap_or(1920);
-                        let req_h = effective_spec.height.unwrap_or(1080);
-                        match fluxdesk_platform::DisplaySessionGuard::prepare(
-                            Some(req_w),
-                            Some(req_h),
+            } else {
+                if effective_spec.display_id.as_deref() == Some("__virtual__") {
+                    effective_spec.display_id = None;
+                }
+                if effective_spec.match_client_resolution {
+                    if let (Some(cw), Some(ch)) = (
+                        effective_spec.client_viewport_width,
+                        effective_spec.client_viewport_height,
+                    ) {
+                        match fluxdesk_platform::DisplaySessionGuard::prepare_for_display(
+                            effective_spec.display_id.as_deref(),
+                            Some(cw),
+                            Some(ch),
                             effective_spec.fps,
+                            false,
                             true,
                         ) {
                             Ok(guard) => {
-                                if let Some(ref vid) = guard.virtual_display_id {
-                                    effective_spec.display_id = Some(vid.clone());
-                                    if let Ok(refreshed) =
-                                        fluxdesk_platform::DisplayManager::list_displays()
-                                    {
-                                        if !refreshed.is_empty() {
-                                            effective_host_caps.displays = refreshed;
-                                        }
+                                if let Ok(refreshed) =
+                                    fluxdesk_platform::DisplayManager::list_displays()
+                                {
+                                    if !refreshed.is_empty() {
+                                        effective_host_caps.displays = refreshed;
                                     }
                                 }
                                 Some(guard)
                             }
                             Err(err) => {
-                                warn!("virtual display setup failed (continuing on physical display): {err:#}");
-                                if effective_spec.display_id.as_deref() == Some("__virtual__") {
-                                    effective_spec.display_id = None;
-                                }
+                                warn!("host display best-match mode switch skipped: {err:#}");
                                 None
                             }
                         }
                     } else {
-                        if effective_spec.display_id.as_deref() == Some("__virtual__") {
-                            effective_spec.display_id = None;
-                        }
                         None
-                    };
-                    let virtual_display_id = display_guard
-                        .as_ref()
-                        .and_then(|g| g.virtual_display_id.clone());
-
-                    let tiers = build_profile_ladder(
-                        &effective_host_caps,
-                        &sess.peer_capabilities,
-                        &effective_decoders,
-                        &effective_spec,
-                        route,
-                        prefer_compat_mode || host_compat_mode,
-                    );
-                    if tiers.is_empty() {
-                        warn!("rejecting PrepareStream from {peer_name} ({peer_id}): no compatible codec intersection");
-                        let _ = sess
-                            .send_control(&ControlMessage::StreamFailed {
-                                session_id,
-                                reason: "no mutually supported video codec profile".to_string(),
-                            })
-                            .await;
-                        return;
                     }
-                    let negotiated = tiers[0].clone();
-                    let available_tiers = tiers.len();
-                    let admit_res = coord.lock().ok().map(|mut c| {
-                        let _ = c.tick_grace_expiry(Instant::now());
-                        c.admit_controller(&peer_id, &peer_name, route, take_over, Instant::now())
-                    });
-                    let Some(Ok((coord_sid, preempted_by))) = admit_res else {
-                        warn!("rejecting PrepareStream from {peer_name} ({peer_id}): active session refuses preemption");
-                        let _ = sess.send_control(&ControlMessage::StreamFailed {
-                            session_id,
-                            reason: "another controller is active and preemption is disabled".to_string(),
-                        }).await;
-                        return;
-                    };
-
-                    if let Some(by_name) = preempted_by {
-                        if let Ok(mut slot) = preempt_slot.lock() {
-                            if let Some(tx) = slot.take() {
-                                let _ = tx.send(by_name);
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                    }
-                    stop_and_wait_previous_host_pipeline(&shutdown_slot, &done_slot).await;
-
-                    let client_caps_snapshot = sess.peer_capabilities.clone();
-                    if let Ok(mut ln) = last_neg.lock() {
-                        *ln = Some(LastHostNegotiation {
-                            tiers: tiers.clone(),
-                            client_caps: client_caps_snapshot.clone(),
-                            client_decoders: effective_decoders.clone(),
-                            spec: effective_spec.clone(),
-                        });
-                    }
-
-                    if let Err(err) = sess.send_control(&ControlMessage::StreamReady {
-                        session_id: session_id.clone(),
-                        session_epoch: 1,
-                        active_profile: negotiated.clone(),
-                        available_tiers,
-                        virtual_display_id: virtual_display_id.clone(),
-                    }).await {
-                        warn!("failed to send StreamReady to {peer_name} ({peer_id}): {err:#}");
-                        if let Ok(mut c) = coord.lock() {
-                            c.close_for(coord_sid, CloseReason::PeerClosed);
-                        }
-                        return;
-                    }
-                    info!(
-                        "host launching streaming pipeline for {peer_name} ({peer_id}): session_id={} tiers={} {:?} {}x{}@{}fps",
-                        session_id,
-                        available_tiers,
-                        negotiated.codec,
-                        negotiated.encode_width,
-                        negotiated.encode_height,
-                        negotiated.fps
-                    );
-
-                    launch_host_pipeline(
-                        sess,
-                        session_id,
-                        coord_sid,
-                        tiers,
-                        effective_host_caps,
-                        client_caps_snapshot,
-                        effective_decoders,
-                        effective_spec,
-                        display_guard,
-                        initial_privacy_screen,
-                        1,
-                        route,
-                        peer_os,
-                        peer_name,
-                        coord,
-                        shutdown_slot,
-                        done_slot,
-                        preempt_slot,
-                        events_tx,
-                        state_dir,
-                        transfers_dir,
-                    );
+                } else {
+                    None
                 }
-                ControlMessage::ResumeSession { session_id, .. } => {
-                    let _pipeline_guard = pipeline_lock.lock().await;
-                    let resumed = coord.lock().ok().and_then(|mut c| {
-                        c.resume_controller_if_within_grace(&peer_id, route, Instant::now())
-                    });
-                    let Some((coord_sid, next_epoch)) = resumed else {
-                        let _ = sess.send_control(&ControlMessage::StreamFailed {
-                            session_id,
-                            reason: "8s reconnect grace window expired".to_string(),
-                        }).await;
-                        return;
-                    };
-                    let Some(prev_neg) = last_neg.lock().ok().and_then(|g| g.clone()) else {
-                        let _ = sess.send_control(&ControlMessage::StreamFailed {
-                            session_id,
-                            reason: "no prior negotiated session profile to resume".to_string(),
-                        }).await;
-                        return;
-                    };
-                    stop_and_wait_previous_host_pipeline(&shutdown_slot, &done_slot).await;
-                    let active_profile = prev_neg.tiers[0].clone();
-                    let available_tiers = prev_neg.tiers.len();
-                    if sess.send_control(&ControlMessage::StreamReady {
-                        session_id: session_id.clone(),
-                        session_epoch: next_epoch,
-                        active_profile,
-                        available_tiers,
-                        virtual_display_id: None,
-                    }).await.is_err() {
-                        if let Ok(mut c) = coord.lock() {
-                            c.close_for(coord_sid, CloseReason::PeerClosed);
-                        }
-                        return;
-                    }
-                    launch_host_pipeline(
-                        sess,
+            };
+            let virtual_display_id = display_guard
+                .as_ref()
+                .and_then(|g| g.virtual_display_id.clone());
+
+            let tiers = build_profile_ladder(
+                &effective_host_caps,
+                &sess.peer_capabilities,
+                &effective_decoders,
+                &effective_spec,
+                route,
+                prefer_compat_mode || host_compat_mode,
+            );
+            if tiers.is_empty() {
+                warn!("rejecting PrepareStream from {peer_name} ({peer_id}): no compatible codec intersection");
+                let _ = sess
+                    .send_control(&ControlMessage::StreamFailed {
                         session_id,
-                        coord_sid,
-                        prev_neg.tiers,
-                        local_caps,
-                        prev_neg.client_caps,
-                        prev_neg.client_decoders,
-                        prev_neg.spec,
-                        None,
-                        initial_privacy_screen,
-                        next_epoch,
-                        route,
-                        peer_os,
-                        peer_name,
-                        coord,
-                        shutdown_slot,
-                        done_slot,
-                        preempt_slot,
-                        events_tx,
-                        state_dir,
-                        transfers_dir,
-                    );
-                }
-                _ => {}
+                        reason: "no mutually supported video codec profile".to_string(),
+                    })
+                    .await;
+                return;
             }
+            let negotiated = tiers[0].clone();
+            let available_tiers = tiers.len();
+            let admit_res = coord.lock().ok().map(|mut c| {
+                let _ = c.tick_grace_expiry(Instant::now());
+                c.admit_controller(&peer_id, &peer_name, route, take_over, Instant::now())
+            });
+            let Some(Ok((coord_sid, preempted_by))) = admit_res else {
+                warn!("rejecting PrepareStream from {peer_name} ({peer_id}): active session refuses preemption");
+                let _ = sess
+                    .send_control(&ControlMessage::StreamFailed {
+                        session_id,
+                        reason: "another controller is active and preemption is disabled"
+                            .to_string(),
+                    })
+                    .await;
+                return;
+            };
+
+            if let Some(by_name) = preempted_by {
+                if let Ok(mut slot) = preempt_slot.lock() {
+                    if let Some(tx) = slot.take() {
+                        let _ = tx.send(by_name);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            stop_and_wait_previous_host_pipeline(&shutdown_slot, &done_slot).await;
+
+            let media_token: u64 = rand::random();
+            let media_key: [u8; 32] = rand::random();
+            let media_port = media_srv.listen_addr().port();
+            let host_media = match media_srv.register_session(media_token, media_key) {
+                Ok(ch) => ch,
+                Err(err) => {
+                    warn!("failed to register UDP media session: {err:#}");
+                    let _ = sess
+                        .send_control(&ControlMessage::StreamFailed {
+                            session_id,
+                            reason: format!("media UDP init failed: {err}"),
+                        })
+                        .await;
+                    return;
+                }
+            };
+
+            let client_caps_snapshot = sess.peer_capabilities.clone();
+            if let Ok(mut ln) = last_neg.lock() {
+                *ln = Some(LastHostNegotiation {
+                    tiers: tiers.clone(),
+                    client_caps: client_caps_snapshot.clone(),
+                    client_decoders: effective_decoders.clone(),
+                    spec: effective_spec.clone(),
+                });
+            }
+
+            if let Err(err) = sess
+                .send_control(&ControlMessage::StreamReady {
+                    session_id: session_id.clone(),
+                    session_epoch: 1,
+                    active_profile: negotiated.clone(),
+                    available_tiers,
+                    virtual_display_id: virtual_display_id.clone(),
+                    media_port,
+                    media_token,
+                    media_key,
+                })
+                .await
+            {
+                warn!("failed to send StreamReady to {peer_name} ({peer_id}): {err:#}");
+                if let Ok(mut c) = coord.lock() {
+                    c.close_for(coord_sid, CloseReason::PeerClosed);
+                }
+                return;
+            }
+            info!(
+                "host launching v4 TCP+UDP streaming pipeline for {peer_name} ({peer_id}): session_id={} tiers={} {:?} {}x{}@{}fps yuv444={}",
+                session_id,
+                available_tiers,
+                negotiated.codec,
+                negotiated.encode_width,
+                negotiated.encode_height,
+                negotiated.fps,
+                negotiated.yuv444
+            );
+
+            launch_host_pipeline(
+                sess,
+                host_media,
+                session_id,
+                coord_sid,
+                tiers,
+                effective_host_caps,
+                client_caps_snapshot,
+                effective_decoders,
+                effective_spec,
+                display_guard,
+                initial_privacy_screen,
+                1,
+                route,
+                peer_os,
+                peer_name,
+                coord,
+                shutdown_slot,
+                done_slot,
+                preempt_slot,
+                events_tx,
+                state_dir,
+                transfers_dir,
+            );
         }
+        ControlMessage::ResumeSession { session_id, .. } => {
+            let _pipeline_guard = pipeline_lock.lock().await;
+            let resumed = coord.lock().ok().and_then(|mut c| {
+                c.resume_controller_if_within_grace(&peer_id, route, Instant::now())
+            });
+            let Some((coord_sid, next_epoch)) = resumed else {
+                let _ = sess
+                    .send_control(&ControlMessage::StreamFailed {
+                        session_id,
+                        reason: "8s reconnect grace window expired".to_string(),
+                    })
+                    .await;
+                return;
+            };
+            let Some(prev_neg) = last_neg.lock().ok().and_then(|g| g.clone()) else {
+                let _ = sess
+                    .send_control(&ControlMessage::StreamFailed {
+                        session_id,
+                        reason: "no prior negotiated session profile to resume".to_string(),
+                    })
+                    .await;
+                return;
+            };
+            stop_and_wait_previous_host_pipeline(&shutdown_slot, &done_slot).await;
+            let media_token: u64 = rand::random();
+            let media_key: [u8; 32] = rand::random();
+            let media_port = media_srv.listen_addr().port();
+            let Ok(host_media) = media_srv.register_session(media_token, media_key) else {
+                return;
+            };
+            let active_profile = prev_neg.tiers[0].clone();
+            let available_tiers = prev_neg.tiers.len();
+            if sess
+                .send_control(&ControlMessage::StreamReady {
+                    session_id: session_id.clone(),
+                    session_epoch: next_epoch,
+                    active_profile,
+                    available_tiers,
+                    virtual_display_id: None,
+                    media_port,
+                    media_token,
+                    media_key,
+                })
+                .await
+                .is_err()
+            {
+                if let Ok(mut c) = coord.lock() {
+                    c.close_for(coord_sid, CloseReason::PeerClosed);
+                }
+                return;
+            }
+            launch_host_pipeline(
+                sess,
+                host_media,
+                session_id,
+                coord_sid,
+                prev_neg.tiers,
+                local_caps,
+                prev_neg.client_caps,
+                prev_neg.client_decoders,
+                prev_neg.spec,
+                None,
+                initial_privacy_screen,
+                next_epoch,
+                route,
+                peer_os,
+                peer_name,
+                coord,
+                shutdown_slot,
+                done_slot,
+                preempt_slot,
+                events_tx,
+                state_dir,
+                transfers_dir,
+            );
+        }
+        _ => {}
     }
 }
 
@@ -952,7 +1039,8 @@ async fn stop_and_wait_previous_host_pipeline(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_host_pipeline(
-    sess: UnifiedQuicSession,
+    sess: ControlSession,
+    host_media: HostMediaChannel,
     session_id: String,
     coord_sid: u64,
     tiers: Vec<StreamProfile>,
@@ -995,6 +1083,7 @@ fn launch_host_pipeline(
 
     spawn_host_media_pipeline(
         sess,
+        host_media,
         HostPipelineParams {
             session_id,
             tiers,
@@ -1045,7 +1134,9 @@ fn launch_host_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mux::{QuicPathProfile, connect_quic_session};
+    use crate::mux::{
+        ClientMediaChannel, ControlServer, ControlSession, MediaUdpServer, connect_control_session,
+    };
     use crate::pipeline::{ClientPipelineParams, StreamPhase, StreamUiState};
     use fluxdesk_proto::{MediaBackend, VideoCodec};
     use std::net::SocketAddr;
@@ -1071,6 +1162,7 @@ mod tests {
                         max_height: 2160,
                         max_fps: 60,
                         priority: 20,
+                        supports_yuv444: false,
                     },
                     CodecCapability {
                         codec: VideoCodec::H264,
@@ -1080,6 +1172,7 @@ mod tests {
                         max_height: 1200,
                         max_fps: 30,
                         priority: 90,
+                        supports_yuv444: false,
                     },
                 ],
                 decoders: vec![
@@ -1091,6 +1184,7 @@ mod tests {
                         max_height: 2160,
                         max_fps: 60,
                         priority: 20,
+                        supports_yuv444: false,
                     },
                     CodecCapability {
                         codec: VideoCodec::H264,
@@ -1100,6 +1194,7 @@ mod tests {
                         max_height: 2160,
                         max_fps: 30,
                         priority: 85,
+                        supports_yuv444: true,
                     },
                 ],
                 ..Default::default()
@@ -1123,6 +1218,9 @@ mod tests {
             use_virtual_display: false,
             enable_clipboard_sync: false,
             enable_audio: false,
+            match_client_resolution: false,
+            client_viewport_width: None,
+            client_viewport_height: None,
         }
     }
 
@@ -1137,11 +1235,12 @@ mod tests {
         let host_caps = test_capabilities(host_id.device_id(), "host-loopback");
         let client_caps = test_capabilities(client_id.device_id(), "client-loopback");
 
-        let (sess_tx, sess_rx) = oneshot::channel::<UnifiedQuicSession>();
+        let (sess_tx, sess_rx) = oneshot::channel::<ControlSession>();
         let sess_tx = Arc::new(Mutex::new(Some(sess_tx)));
         let host_caps_srv = host_caps.clone();
 
-        let srv = QuicServer::start(
+        let media_srv = Arc::new(MediaUdpServer::start(0).await.expect("start MediaUdpServer"));
+        let srv = ControlServer::start(
             &host_id,
             "host-loopback",
             0,
@@ -1155,10 +1254,11 @@ mod tests {
             }),
         )
         .await
-        .expect("start loopback QuicServer");
+        .expect("start loopback ControlServer");
         let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), srv.listen_addr().port());
 
         let host_caps_handle = host_caps.clone();
+        let media_srv_handle = Arc::clone(&media_srv);
         let server_task = tokio::spawn(async move {
             let mut sess = sess_rx
                 .await
@@ -1182,30 +1282,38 @@ mod tests {
                 prefer_compat_mode,
             );
             let negotiated = tiers[0].clone();
+            let token: u64 = 0x1234_5678_9ABC_DEF0;
+            let key = [0x33u8; 32];
+            let host_media = media_srv_handle
+                .register_session(token, key)
+                .expect("register media session");
             sess.send_control(&ControlMessage::StreamReady {
                 session_id,
                 session_epoch: 1,
                 active_profile: negotiated,
                 available_tiers: tiers.len(),
                 virtual_display_id: None,
+                media_port: media_srv_handle.listen_addr().port(),
+                media_token: token,
+                media_key: key,
             })
             .await
             .expect("send StreamReady");
-            (sess, tiers, spec, client_decoders)
+            (sess, host_media, tiers, spec, client_decoders)
         });
 
         let client_decoders = client_caps.media.decoders.clone();
-        let (_ep, mut client_sess) = connect_quic_session(
+        let mut client_sess = connect_control_session(
             &client_id,
             Some(host_id.device_id().to_string()),
             addr,
-            QuicPathProfile::LanDirect,
+            false,
             client_caps.clone(),
             "loopback-net",
             "loopback-secret",
         )
         .await
-        .expect("connect_quic_session without pairing");
+        .expect("connect_control_session without pairing");
 
         let session_id = "loopback-test-1".to_string();
         client_sess
@@ -1223,13 +1331,25 @@ mod tests {
             session_epoch,
             active_profile: negotiated,
             available_tiers,
+            media_port,
+            media_token,
+            media_key,
             ..
         } = ready
         else {
             panic!("unexpected response to PrepareStream: {ready:?}");
         };
 
-        let (host_sess, tiers, spec, negotiated_decoders) =
+        let media_addr = SocketAddr::new("127.0.0.1".parse().unwrap(), media_port);
+        let client_media = ClientMediaChannel::connect(media_addr, media_token, media_key)
+            .await
+            .expect("connect client UDP media");
+        client_media
+            .handshake(Duration::from_secs(2))
+            .await
+            .expect("UDP media handshake");
+
+        let (host_sess, host_media, tiers, spec, negotiated_decoders) =
             server_task.await.expect("server handshake task");
 
         let (events_tx, _) = broadcast::channel(8);
@@ -1280,12 +1400,14 @@ mod tests {
         let shutdown_slot = Arc::new(Mutex::new(None));
         let done_slot = Arc::new(Mutex::new(None));
         let preempt_slot = Arc::new(Mutex::new(None));
-        let temp_dir = std::env::temp_dir().join(format!("fluxdesk-loopback-{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("fluxdesk-loopback-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
         let host_client_caps = host_sess.peer_capabilities.clone();
 
         launch_host_pipeline(
             host_sess,
+            host_media,
             session_id.clone(),
             coord_sid,
             tiers,
@@ -1326,6 +1448,7 @@ mod tests {
 
         let client_task = crate::pipeline::spawn_client_media_pipeline(
             client_sess,
+            client_media,
             ClientPipelineParams::new(
                 negotiated,
                 session_epoch,
@@ -1384,11 +1507,12 @@ mod tests {
         let host_caps = test_capabilities(host_id.device_id(), "host-cursor-test");
         let client_caps = test_capabilities(client_id.device_id(), "client-cursor-test");
 
-        let (sess_tx, sess_rx) = oneshot::channel::<UnifiedQuicSession>();
+        let (sess_tx, sess_rx) = oneshot::channel::<ControlSession>();
         let sess_tx = Arc::new(Mutex::new(Some(sess_tx)));
         let host_caps_srv = host_caps.clone();
 
-        let srv = QuicServer::start(
+        let media_srv = MediaUdpServer::start(0).await.expect("start MediaUdpServer");
+        let srv = ControlServer::start(
             &host_id,
             "host-cursor-test",
             0,
@@ -1402,14 +1526,14 @@ mod tests {
             }),
         )
         .await
-        .expect("start QuicServer");
+        .expect("start ControlServer");
         let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), srv.listen_addr().port());
 
-        let (_ep, client_sess) = connect_quic_session(
+        let client_sess = connect_control_session(
             &client_id,
             Some(host_id.device_id().to_string()),
             addr,
-            QuicPathProfile::LanDirect,
+            false,
             client_caps.clone(),
             "cursor-net",
             "cursor-secret",
@@ -1417,6 +1541,19 @@ mod tests {
         .await
         .expect("connect client");
         let mut host_sess = sess_rx.await.expect("accept host");
+
+        let token = 0xABCD_0001u64;
+        let key = [0x55u8; 32];
+        let host_media = media_srv.register_session(token, key).unwrap();
+        let host_tx = host_media.sender();
+        let client_media = ClientMediaChannel::connect(
+            SocketAddr::new("127.0.0.1".parse().unwrap(), media_srv.listen_addr().port()),
+            token,
+            key,
+        )
+        .await
+        .unwrap();
+        client_media.handshake(Duration::from_secs(2)).await.unwrap();
 
         let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ctrl_cmd_tx, ctrl_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1445,6 +1582,7 @@ mod tests {
         ));
         let client_task = crate::pipeline::spawn_client_media_pipeline(
             client_sess,
+            client_media,
             ClientPipelineParams::new(
                 negotiated,
                 1,
@@ -1466,27 +1604,29 @@ mod tests {
             clip_rx,
         );
 
-        // Hammer client select loop concurrently with datagrams + 64x64 zero-padded RGBA cursors.
         let large_rgba = vec![0u8; 64 * 64 * 4];
-        let conn = host_sess.connection.clone();
         let dg_flood = tokio::spawn(async move {
-            let pkt = bytes::Bytes::from_static(&[0xAA; 200]);
+            let pkt = [0xAAu8; 200];
             for _ in 0..80 {
-                let _ = conn.send_datagram(pkt.clone());
+                let _ = host_tx.send_datagram(&pkt).await;
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         });
         for i in 0..20u64 {
             host_sess
-                .send_aux(&ControlMessage::CursorShape(fluxdesk_proto::CursorShapeUpdate {
-                    shape_hash: 1000 + i,
-                    width: 64,
-                    height: 64,
-                    hotspot_x: 4,
-                    hotspot_y: 4,
-                    visible: true,
-                    rgba32: large_rgba.clone(),
-                }))
+                .send_control(&ControlMessage::CursorShape(
+                    fluxdesk_proto::CursorShapeUpdate {
+                        shape_hash: 1000 + i,
+                        width: 64,
+                        height: 64,
+                        hotspot_x: 4,
+                        hotspot_y: 4,
+                        visible: true,
+                        rgba32: large_rgba.clone(),
+                        system_cursor: None,
+                        host_dpi_scale_pct: 100,
+                    },
+                ))
                 .await
                 .expect("send large CursorShape");
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1504,6 +1644,8 @@ mod tests {
             session_id: "cursor-cancel-safety".to_string(),
         });
         let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
-        drop(srv);
+        drop(host_media);
+        media_srv.shutdown().await;
+        srv.shutdown().await;
     }
 }

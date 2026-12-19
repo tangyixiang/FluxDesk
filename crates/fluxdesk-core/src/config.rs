@@ -6,8 +6,8 @@ use fluxdesk_proto::DEFAULT_QUIC_PORT;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[
-    "tcp://public.easytier.top:11010",
     "udp://public.easytier.top:11010",
+    "tcp://public.easytier.top:11010",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -192,6 +192,9 @@ pub struct StreamPreset {
     pub fullscreen: bool,
     #[serde(default = "default_true")]
     pub sharpen: bool,
+    /// When true, request the host to match its display resolution to the client viewport for crisp 1:1 pixels.
+    #[serde(default = "default_true")]
+    pub match_client_resolution: bool,
 }
 
 impl Default for StreamPreset {
@@ -212,6 +215,7 @@ impl Default for StreamPreset {
             scale_mode: VideoScaleMode::Contain,
             fullscreen: false,
             sharpen: true,
+            match_client_resolution: true,
         }
     }
 }

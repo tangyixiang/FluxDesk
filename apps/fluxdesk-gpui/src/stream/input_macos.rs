@@ -145,12 +145,10 @@ extern "C" fn macos_event_tap_cb(
     let ctx = unsafe { &*(user_info as *const TapContext) };
 
     if event_type == K_CG_EVENT_MOUSE_MOVED && ctx.bridge.is_pointer_locked() {
-        if !ctx.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
-            let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as i32 };
-            let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as i32 };
-            if dx != 0 || dy != 0 {
-                ctx.bridge.push_relative_mouse(dx, dy);
-            }
+        let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as i32 };
+        let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as i32 };
+        if dx != 0 || dy != 0 {
+            ctx.bridge.push_relative_mouse(dx, dy);
         }
         return event;
     }
@@ -246,8 +244,7 @@ impl MacOsInputAttachment {
         if is_stream_key_window(hwnd) {
             suppress_view_ime(hwnd);
         }
-        let should_lock =
-            self.bridge.is_pointer_locked() && !self.bridge.cursor_over_overlay.load(Ordering::Relaxed);
+        let should_lock = self.bridge.is_pointer_locked();
         if should_lock != self.pointer_disassociated {
             unsafe {
                 let _ = CGAssociateMouseAndMouseCursorPosition(!should_lock);

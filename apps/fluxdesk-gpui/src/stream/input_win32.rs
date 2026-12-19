@@ -13,7 +13,8 @@ mod win32_impl {
     use fluxdesk_core::{CursorLookup, WindowsCursorCache, win_scancode_to_hid_usage};
     use fluxdesk_proto::InputEvent;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
@@ -25,7 +26,7 @@ mod win32_impl {
         RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CallWindowProcW, ClipCursor, GWLP_WNDPROC, GetClientRect,
+        CallNextHookEx, CallWindowProcW, ClipCursor, GWLP_WNDPROC, GetClientRect, GetCursorPos,
         GetForegroundWindow, HHOOK, HTCLIENT, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP,
         PostMessageW, SetCursor, SetWindowLongPtrW, SetWindowsHookExW, UnhookWindowsHookEx,
         WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS,
@@ -240,10 +241,22 @@ mod win32_impl {
         Ok(())
     }
 
+    fn is_cursor_in_overlay(hwnd: HWND, bridge: &StreamBridge) -> bool {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return false;
+        }
+        if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+            return false;
+        }
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        let scale = dpi / 96.0;
+        bridge.point_in_overlay(pt.x as f32 / scale, pt.y as f32 / scale)
+    }
+
     fn sync_pointer_clip(hwnd: HWND, bridge: &StreamBridge, focused: bool) {
-        let should_clip = focused
-            && bridge.is_pointer_locked()
-            && !bridge.cursor_over_overlay.load(Ordering::Relaxed);
+        let should_clip =
+            focused && bridge.is_pointer_locked() && !is_cursor_in_overlay(hwnd, bridge);
         unsafe {
             if should_clip {
                 let mut rc = RECT::default();
@@ -493,7 +506,7 @@ mod win32_impl {
                 let focused = unsafe { GetForegroundWindow() == hwnd };
                 if focused
                     && state.bridge.is_pointer_locked()
-                    && !state.bridge.cursor_over_overlay.load(Ordering::Relaxed)
+                    && !is_cursor_in_overlay(hwnd, &state.bridge)
                 {
                     read_raw_mouse_delta(lparam, &state.bridge);
                 }
@@ -501,9 +514,7 @@ mod win32_impl {
             WM_SETCURSOR => {
                 let hit_code = (lparam.0 & 0xFFFF) as u16;
                 let focused = unsafe { GetForegroundWindow() == hwnd };
-                if hit_code == HTCLIENT as u16
-                    && !state.bridge.cursor_over_overlay.load(Ordering::Relaxed)
-                {
+                if hit_code == HTCLIENT as u16 && !is_cursor_in_overlay(hwnd, &state.bridge) {
                     if state.bridge.is_pointer_locked() && focused {
                         unsafe {
                             SetCursor(None);
@@ -539,7 +550,7 @@ mod win32_impl {
                 let focused = unsafe { GetForegroundWindow() == hwnd };
                 state.focus_active.store(focused, Ordering::Relaxed);
                 sync_pointer_clip(hwnd, &state.bridge, focused);
-                if focused && !state.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
+                if focused && !is_cursor_in_overlay(hwnd, &state.bridge) {
                     if state.bridge.is_pointer_locked() {
                         unsafe {
                             SetCursor(None);
@@ -576,7 +587,8 @@ mod win32_impl {
         if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
             let cw = (rc.right - rc.left).max(1) as u32;
             let ch = (rc.bottom - rc.top).max(1) as u32;
-            return bridge.cursor_scale(cw, ch);
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+            return bridge.cursor_scale(cw, ch, dpi / 96.0);
         }
         1.0
     }

@@ -12,6 +12,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/cpu.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
@@ -183,6 +184,10 @@ static const char *resolve_encoder_name(int32_t codec, int32_t backend) {
         if (codec == FF_CODEC_H264) return "h264_qsv";
         if (codec == FF_CODEC_HEVC) return "hevc_qsv";
         return NULL;
+    case FF_BACKEND_MF:
+        if (codec == FF_CODEC_H264) return "h264_mf";
+        if (codec == FF_CODEC_HEVC) return "hevc_mf";
+        return NULL;
     case FF_BACKEND_OPENH264:
         if (codec == FF_CODEC_H264) return "libopenh264";
         return NULL;
@@ -212,6 +217,7 @@ struct FfEncoder {
     uint32_t       height;
     int32_t        is_hardware;
     int32_t        is_p010;
+    int32_t        is_yuv444;
     AVCodecContext *ctx;
     AVBufferRef    *hw_dev_ref;
     AVFrame        *frame;
@@ -248,19 +254,21 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     int fps = (int)(cfg->fps > 0 ? cfg->fps : 60);
     ctx->width = (int)cfg->width;
     ctx->height = (int)cfg->height;
-    /* Keep time_base = 1/fps for full AMF/QSV/NVENC/OpenH264 compatibility and pass monotonic
+    /* Keep time_base = 1/fps for full AMF/QSV/NVENC/MFT/OpenH264 compatibility and pass monotonic
        frame indices as AVFrame->pts while preserving original pts_us in FfEncoder::pts_map. */
     ctx->time_base = (AVRational){ 1, fps };
     ctx->framerate = (AVRational){ fps, 1 };
     ctx->bit_rate = (int64_t)cfg->bitrate_bps;
-    ctx->rc_max_rate = (int64_t)cfg->bitrate_bps;
+    ctx->rc_max_rate = ((int64_t)cfg->bitrate_bps * 115) / 100;
     {
-        int64_t vbv_bits = ((int64_t)cfg->bitrate_bps / (int64_t)fps) * 3 / 2;
-        if (vbv_bits < 65536) {
-            vbv_bits = 65536;
+        /* 100ms low-latency VBV bounds 2K keyframe bursts (~80-150KB) over WAN/EasyTier while
+           keeping sharp desktop text quality. */
+        int64_t vbv_bits = (int64_t)cfg->bitrate_bps / 10;
+        if (vbv_bits < 131072) {
+            vbv_bits = 131072;
         }
-        if (vbv_bits > 200000000) {
-            vbv_bits = 200000000;
+        if (vbv_bits > 80000000) {
+            vbv_bits = 80000000;
         }
         ctx->rc_buffer_size = (int)vbv_bits;
     }
@@ -282,18 +290,40 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
 
     switch (cfg->backend) {
     case FF_BACKEND_NVENC:
-        av_opt_set(ctx->priv_data, "preset", "p1", 0);
-        av_opt_set(ctx->priv_data, "tune", "ull", 0);
+        if (backend_variant == 0) {
+            av_opt_set(ctx->priv_data, "preset", "p3", 0);
+            av_opt_set(ctx->priv_data, "tune", "ll", 0);
+            av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+            av_opt_set_int(ctx->priv_data, "spatial-aq", 1, 0);
+            av_opt_set_int(ctx->priv_data, "aq-strength", 6, 0);
+            av_opt_set_int(ctx->priv_data, "init_qpI", 26, 0);
+        } else {
+            av_opt_set(ctx->priv_data, "preset", "p1", 0);
+            av_opt_set(ctx->priv_data, "tune", "ull", 0);
+            av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+        }
         av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
         av_opt_set_int(ctx->priv_data, "delay", 0, 0);
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
-        av_opt_set(ctx->priv_data, "rc", "cbr", 0);
-        av_opt_set(ctx->priv_data, "repeat_headers", "1", 0);
+        if (cfg->is_yuv444) {
+            av_opt_set(ctx->priv_data, "rgb_mode", "yuv444", 0);
+            if (cfg->codec == FF_CODEC_H264) {
+                av_opt_set(ctx->priv_data, "profile", "high444p", 0);
+            } else if (cfg->codec == FF_CODEC_HEVC) {
+                av_opt_set(ctx->priv_data, "profile", "rext", 0);
+            }
+        }
         break;
     case FF_BACKEND_AMF:
-        av_opt_set(ctx->priv_data, "usage", backend_variant ? "ultralowlatency" : "lowlatency", 0);
-        av_opt_set(ctx->priv_data, "quality", "speed", 0);
-        av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+        if (backend_variant == 0) {
+            av_opt_set(ctx->priv_data, "usage", "lowlatency", 0);
+            av_opt_set(ctx->priv_data, "quality", "balanced", 0);
+            av_opt_set(ctx->priv_data, "rc", "vbr_peak", 0);
+        } else {
+            av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);
+            av_opt_set(ctx->priv_data, "quality", "speed", 0);
+            av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+        }
         av_opt_set(ctx->priv_data, "header_insertion_mode", "idr", 0);
         av_opt_set_int(ctx->priv_data, "forced_idr", 1, 0);
         av_opt_set_int(ctx->priv_data, "latency", 1, 0);
@@ -301,9 +331,15 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         av_opt_set_int(ctx->priv_data, "query_timeout", 20, 0);
         break;
     case FF_BACKEND_QSV:
+        av_opt_set(ctx->priv_data, "preset", "veryfast", 0);
         av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
-        av_opt_set_int(ctx->priv_data, "low_power", backend_variant ? 1 : 0, 0);
+        av_opt_set_int(ctx->priv_data, "low_power", backend_variant ? 0 : 1, 0);
         av_opt_set_int(ctx->priv_data, "idr_interval", 0, 0);
+        break;
+    case FF_BACKEND_MF:
+        av_opt_set_int(ctx->priv_data, "hw_encoding", 1, 0);
+        av_opt_set(ctx->priv_data, "rate_control", "cbr", 0);
+        av_opt_set_int(ctx->priv_data, "quality", 75, 0);
         break;
     case FF_BACKEND_OPENH264:
         av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0);
@@ -348,9 +384,10 @@ int ff_enc_create(
         return FF_STATUS_ERR_INIT;
     }
 
+    /* Only NVENC and AMF accept AV_PIX_FMT_D3D11 surfaces directly; QSV and MediaFoundation
+       consume AV_PIX_FMT_NV12 and manage their own internal D3D11/VDBox upload. */
     int is_hw = (cfg->backend == FF_BACKEND_NVENC ||
-                 cfg->backend == FF_BACKEND_AMF ||
-                 cfg->backend == FF_BACKEND_QSV);
+                 cfg->backend == FF_BACKEND_AMF);
 
     FfEncoder *enc = (FfEncoder *)calloc(1, sizeof(FfEncoder));
     if (!enc) {
@@ -363,12 +400,18 @@ int ff_enc_create(
     enc->height = cfg->height;
     enc->is_hardware = is_hw;
     enc->is_p010 = cfg->is_p010;
+    enc->is_yuv444 = cfg->is_yuv444;
 
     int rc = 0;
-    int has_fallback_variant = (cfg->backend == FF_BACKEND_QSV || cfg->backend == FF_BACKEND_AMF) ? 1 : 0;
+    int max_attempts = 1;
+    if (cfg->backend == FF_BACKEND_NVENC) {
+        max_attempts = 3; /* 0: p3+ll+vbr+aq, 1: p1+ull+cbr, 2: p1+ull+cbr without RTV bind */
+    } else if (cfg->backend == FF_BACKEND_QSV || cfg->backend == FF_BACKEND_AMF) {
+        max_attempts = 2;
+    }
 
-    for (int attempt = 0; attempt <= has_fallback_variant; ++attempt) {
-        int variant = (has_fallback_variant && attempt == 0) ? 1 : 0;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        int variant = attempt;
 
         enc->ctx = avcodec_alloc_context3(av_codec);
         if (!enc->ctx) {
@@ -411,18 +454,30 @@ int ff_enc_create(
             }
             AVHWFramesContext *frames_ctx = (AVHWFramesContext *)hw_frames_ref->data;
             frames_ctx->format = AV_PIX_FMT_D3D11;
-            frames_ctx->sw_format = cfg->is_p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+            if (cfg->backend == FF_BACKEND_NVENC && cfg->is_yuv444) {
+                frames_ctx->sw_format = AV_PIX_FMT_BGRA;
+            } else {
+                frames_ctx->sw_format = cfg->is_p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+            }
             frames_ctx->width = (int)cfg->width;
             frames_ctx->height = (int)cfg->height;
             /* Use pooled ArraySize=1 surfaces via d3d11va_alloc_single; D3D11 rejects NV12 Texture2D arrays with RTV/SRV bind flags. */
             frames_ctx->initial_pool_size = 0;
 
             AVD3D11VAFramesContext *d3d_frames = (AVD3D11VAFramesContext *)frames_ctx->hwctx;
-            d3d_frames->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (cfg->backend == FF_BACKEND_NVENC && attempt >= 2) {
+                d3d_frames->BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            } else {
+                d3d_frames->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            }
 
             rc = av_hwframe_ctx_init(hw_frames_ref);
             if (rc < 0) {
                 av_buffer_unref(&hw_frames_ref);
+                if (attempt + 1 < max_attempts) {
+                    avcodec_free_context(&enc->ctx);
+                    continue;
+                }
                 set_err(err_buf, err_cap, "av_hwframe_ctx_init failed", rc);
                 ff_enc_destroy(enc);
                 return FF_STATUS_ERR_INIT;
@@ -434,6 +489,8 @@ int ff_enc_create(
             ff_enc_destroy(enc);
             return FF_STATUS_ERR_INIT;
 #endif
+        } else if (cfg->backend == FF_BACKEND_QSV || cfg->backend == FF_BACKEND_MF) {
+            enc->ctx->pix_fmt = AV_PIX_FMT_NV12;
         } else {
             enc->ctx->pix_fmt = AV_PIX_FMT_YUV420P;
         }
@@ -443,7 +500,7 @@ int ff_enc_create(
             break;
         }
 
-        if (attempt < has_fallback_variant) {
+        if (attempt + 1 < max_attempts) {
             avcodec_free_context(&enc->ctx);
             continue;
         }
@@ -461,7 +518,10 @@ int ff_enc_create(
     }
 
     if (!is_hw) {
-        enc->frame->format = AV_PIX_FMT_YUV420P;
+        enc->frame->format =
+            (cfg->backend == FF_BACKEND_QSV || cfg->backend == FF_BACKEND_MF)
+                ? AV_PIX_FMT_NV12
+                : AV_PIX_FMT_YUV420P;
         enc->frame->width = (int)cfg->width;
         enc->frame->height = (int)cfg->height;
         rc = av_frame_get_buffer(enc->frame, 32);
@@ -619,15 +679,25 @@ int ff_enc_encode_nv12(
         );
     }
 
-    uint32_t cw = w / 2;
     uint32_t ch = h / 2;
-    for (uint32_t row = 0; row < ch; ++row) {
-        const uint8_t *src_uv = uv_ptr + (size_t)row * (size_t)uv_stride;
-        uint8_t *dst_u = enc->frame->data[1] + (size_t)row * (size_t)enc->frame->linesize[1];
-        uint8_t *dst_v = enc->frame->data[2] + (size_t)row * (size_t)enc->frame->linesize[2];
-        for (uint32_t col = 0; col < cw; ++col) {
-            dst_u[col] = src_uv[col * 2];
-            dst_v[col] = src_uv[col * 2 + 1];
+    if (enc->frame->format == AV_PIX_FMT_NV12) {
+        for (uint32_t row = 0; row < ch; ++row) {
+            memcpy(
+                enc->frame->data[1] + (size_t)row * (size_t)enc->frame->linesize[1],
+                uv_ptr + (size_t)row * (size_t)uv_stride,
+                w
+            );
+        }
+    } else {
+        uint32_t cw = w / 2;
+        for (uint32_t row = 0; row < ch; ++row) {
+            const uint8_t *src_uv = uv_ptr + (size_t)row * (size_t)uv_stride;
+            uint8_t *dst_u = enc->frame->data[1] + (size_t)row * (size_t)enc->frame->linesize[1];
+            uint8_t *dst_v = enc->frame->data[2] + (size_t)row * (size_t)enc->frame->linesize[2];
+            for (uint32_t col = 0; col < cw; ++col) {
+                dst_u[col] = src_uv[col * 2];
+                dst_v[col] = src_uv[col * 2 + 1];
+            }
         }
     }
 
@@ -651,22 +721,23 @@ int ff_enc_reconfigure_bitrate(
     char      *err_buf,
     size_t     err_cap
 ) {
+    (void)fps;
     if (!enc || !enc->ctx) {
         set_err(err_buf, err_cap, "invalid encoder handle", 0);
         return FF_STATUS_ERR_RUNTIME;
     }
+    /* Never mutate time_base or framerate on a live AVCodecContext (NVENC/AMF reject or corrupt
+       rate control when time_base changes mid-stream). Only adjust bitrate & VBV budget. */
     enc->ctx->bit_rate = (int64_t)bitrate_bps;
-    enc->ctx->rc_max_rate = (int64_t)bitrate_bps;
-    if (fps > 0) {
-        int64_t vbv_bits = ((int64_t)bitrate_bps / (int64_t)fps) * 3 / 2;
-        if (vbv_bits < 65536) {
-            vbv_bits = 65536;
+    enc->ctx->rc_max_rate = ((int64_t)bitrate_bps * 115) / 100;
+    {
+        int64_t vbv_bits = (int64_t)bitrate_bps / 10;
+        if (vbv_bits < 131072) {
+            vbv_bits = 131072;
         }
-        if (vbv_bits > 200000000) {
-            vbv_bits = 200000000;
+        if (vbv_bits > 80000000) {
+            vbv_bits = 80000000;
         }
-        enc->ctx->framerate = (AVRational){ (int)fps, 1 };
-        enc->ctx->time_base = (AVRational){ 1, (int)fps };
         enc->ctx->rc_buffer_size = (int)vbv_bits;
     }
     return FF_STATUS_OK;
@@ -824,7 +895,11 @@ int ff_dec_create(
         return FF_STATUS_ERR_INIT;
 #endif
     } else {
-        dec->ctx->thread_count = 2;
+        int cpus = av_cpu_count();
+        int threads = cpus / 2;
+        if (threads < 4) threads = 4;
+        if (threads > 8) threads = 8;
+        dec->ctx->thread_count = threads;
         dec->ctx->thread_type = FF_THREAD_SLICE;
     }
 
@@ -898,10 +973,11 @@ int ff_dec_decode(
     out_frame->width = (uint32_t)dec->frame->width;
     out_frame->height = (uint32_t)dec->frame->height;
     out_frame->pts_us = (dec->frame->pts != AV_NOPTS_VALUE) ? dec->frame->pts : pts_us;
+    /* FluxDesk SDR pipelines always encode BT.709 Full Range; encoders like OpenH264/QSV/MF
+       may omit the VUI full_range flag (yielding AVCOL_RANGE_UNSPECIFIED), so only treat
+       frames as limited range when explicitly tagged AVCOL_RANGE_MPEG. */
     out_frame->is_full_range =
-        (dec->frame->color_range == AVCOL_RANGE_JPEG || dec->frame->format == AV_PIX_FMT_YUVJ420P)
-            ? 1
-            : 0;
+        (dec->frame->color_range != AVCOL_RANGE_MPEG) ? 1 : 0;
 
 #ifdef _WIN32
     if (dec->frame->format == AV_PIX_FMT_D3D11) {
@@ -957,6 +1033,18 @@ int ff_dec_decode(
         out_frame->uv_plane = dec->uv_scratch;
         out_frame->y_stride = (uint32_t)dec->frame->linesize[0];
         out_frame->uv_stride = uv_stride;
+        return FF_STATUS_OK;
+    }
+
+    if (dec->frame->format == AV_PIX_FMT_YUV444P || dec->frame->format == AV_PIX_FMT_YUVJ444P) {
+        out_frame->is_d3d11 = 0;
+        out_frame->is_yuv444 = 1;
+        out_frame->y_plane = dec->frame->data[0];
+        out_frame->u_plane = dec->frame->data[1];
+        out_frame->v_plane = dec->frame->data[2];
+        out_frame->y_stride = (uint32_t)dec->frame->linesize[0];
+        out_frame->u_stride = (uint32_t)dec->frame->linesize[1];
+        out_frame->v_stride = (uint32_t)dec->frame->linesize[2];
         return FF_STATUS_OK;
     }
 

@@ -5,7 +5,8 @@ use anyhow::{Context, Result, bail};
 use fluxdesk_capture::{CapturePixelFormat, CaptureRotation};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+    D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
@@ -216,8 +217,59 @@ struct TargetSlot {
 
 /// Create a multithread-protected D3D11 device with video support on the default hardware adapter.
 pub fn create_video_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    create_video_d3d11_device_for_vendor(None)
+}
+
+/// Create a multithread-protected D3D11 video device pinned to a specific GPU PCI vendor ID
+/// (e.g. `0x10DE` NVIDIA, `0x1002` AMD, `0x8086` Intel) for dual-GPU / Optimus hosts.
+/// Falls back to the default hardware adapter when `preferred_vendor_id` is `None`.
+pub fn create_video_d3d11_device_for_vendor(
+    preferred_vendor_id: Option<u32>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     let levels = [D3D_FEATURE_LEVEL_11_0];
+
+    if let Some(vendor_id) = preferred_vendor_id {
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx += 1;
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if desc.VendorId != vendor_id {
+                continue;
+            }
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            let hr = unsafe {
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    flags,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            };
+            if hr.is_ok() {
+                if let (Some(device), Some(context)) = (device, context) {
+                    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                        unsafe {
+                            let _ = mt.SetMultithreadProtected(true);
+                        }
+                    }
+                    return Ok((device, context));
+                }
+            }
+        }
+        bail!("no D3D11 hardware adapter found for vendor 0x{vendor_id:04X}");
+    }
+
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
     unsafe {
@@ -244,29 +296,181 @@ pub fn create_video_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)
     Ok((device, context))
 }
 
+/// Enumerate all hardware DXGI GPU adapters (excluding Microsoft Basic Render Driver unless alone).
+pub fn enumerate_hardware_gpus() -> Vec<GpuAdapterInfo> {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    let mut seen_luids = std::collections::HashSet::new();
+    let mut idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+        idx += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        let luid_key = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+        if !seen_luids.insert(luid_key) {
+            continue;
+        }
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let description = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver_ver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+        let v0 = ((driver_ver >> 48) & 0xFFFF) as u16;
+        let v1 = ((driver_ver >> 32) & 0xFFFF) as u16;
+        let v2 = ((driver_ver >> 16) & 0xFFFF) as u16;
+        let v3 = (driver_ver & 0xFFFF) as u16;
+        all.push(GpuAdapterInfo {
+            description,
+            vendor_id: format!("0x{:04X}", desc.VendorId),
+            device_id: format!("0x{:04X}", desc.DeviceId),
+            driver_version: format!("{v0}.{v1}.{v2}.{v3}"),
+        });
+    }
+    let hw: Vec<GpuAdapterInfo> = all
+        .iter()
+        .filter(|g| !g.vendor_id.eq_ignore_ascii_case("0x1414"))
+        .cloned()
+        .collect();
+    if hw.is_empty() { all } else { hw }
+}
+
 /// Query primary DXGI GPU vendor/device IDs and UMD driver version for capability cache fingerprinting.
 pub fn query_primary_gpu_info() -> Option<GpuAdapterInfo> {
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let adapter = unsafe { factory.EnumAdapters1(0) }.ok()?;
-    let desc = unsafe { adapter.GetDesc1() }.ok()?;
-    let end = desc
-        .Description
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(desc.Description.len());
-    let description = String::from_utf16_lossy(&desc.Description[..end]);
-    let driver_ver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
-    let v0 = ((driver_ver >> 48) & 0xFFFF) as u16;
-    let v1 = ((driver_ver >> 32) & 0xFFFF) as u16;
-    let v2 = ((driver_ver >> 16) & 0xFFFF) as u16;
-    let v3 = (driver_ver & 0xFFFF) as u16;
+    enumerate_hardware_gpus().into_iter().next()
+}
 
-    Some(GpuAdapterInfo {
-        description,
-        vendor_id: format!("0x{:04X}", desc.VendorId),
-        device_id: format!("0x{:04X}", desc.DeviceId),
-        driver_version: format!("{v0}.{v1}.{v2}.{v3}"),
-    })
+/// Cross-adapter BGRA staging bridge for Optimus/dual-GPU laptops where DXGI capture runs on
+/// Intel/AMD iGPU (Adapter 0) while NVENC runs on the discrete NVIDIA GPU (Adapter 1).
+pub struct CrossAdapterBridge {
+    src_dev_raw: usize,
+    width: u32,
+    height: u32,
+    src_staging: ID3D11Texture2D,
+    dst_tex: ID3D11Texture2D,
+    cpu_buf: Vec<u8>,
+}
+
+impl CrossAdapterBridge {
+    pub fn transfer(
+        slot: &mut Option<Self>,
+        src_dev: &ID3D11Device,
+        src_ctx: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        dst_dev: &ID3D11Device,
+        dst_ctx: &ID3D11DeviceContext,
+    ) -> Result<ID3D11Texture2D> {
+        let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut sdesc) };
+        let src_dev_raw = src_dev.as_raw() as usize;
+        let needs_init = slot.as_ref().is_none_or(|b| {
+            b.src_dev_raw != src_dev_raw || b.width != sdesc.Width || b.height != sdesc.Height
+        });
+        if needs_init {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: sdesc.Width,
+                Height: sdesc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: sdesc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut src_staging = None;
+            unsafe { src_dev.CreateTexture2D(&staging_desc, None, Some(&mut src_staging)) }
+                .context("CreateTexture2D(cross-adapter src staging) failed")?;
+            let dst_desc = D3D11_TEXTURE2D_DESC {
+                Width: sdesc.Width,
+                Height: sdesc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: sdesc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let mut dst_tex = None;
+            unsafe { dst_dev.CreateTexture2D(&dst_desc, None, Some(&mut dst_tex)) }
+                .context("CreateTexture2D(cross-adapter dst) failed")?;
+            *slot = Some(Self {
+                src_dev_raw,
+                width: sdesc.Width,
+                height: sdesc.Height,
+                src_staging: src_staging.context("missing src_staging")?,
+                dst_tex: dst_tex.context("missing dst_tex")?,
+                cpu_buf: Vec::new(),
+            });
+        }
+        let bridge = slot.as_mut().unwrap();
+        let bpp = if sdesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            8usize
+        } else {
+            4usize
+        };
+        let row_bytes = (bridge.width as usize) * bpp;
+        let total_bytes = row_bytes * (bridge.height as usize);
+        bridge.cpu_buf.resize(total_bytes, 0);
+
+        let src_mt = src_dev.cast::<ID3D11Multithread>().ok();
+        unsafe {
+            if let Some(mt) = &src_mt {
+                mt.Enter();
+            }
+            src_ctx.CopyResource(&bridge.src_staging, src_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let map_res = src_ctx
+                .Map(&bridge.src_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("Map(cross-adapter staging) failed");
+            if map_res.is_ok() {
+                let pitch = mapped.RowPitch as usize;
+                let base = mapped.pData as *const u8;
+                for row in 0..(bridge.height as usize) {
+                    std::ptr::copy_nonoverlapping(
+                        base.add(row * pitch),
+                        bridge.cpu_buf.as_mut_ptr().add(row * row_bytes),
+                        row_bytes,
+                    );
+                }
+                src_ctx.Unmap(&bridge.src_staging, 0);
+            }
+            if let Some(mt) = &src_mt {
+                mt.Leave();
+            }
+            map_res?;
+        }
+
+        let dst_mt = dst_dev.cast::<ID3D11Multithread>().ok();
+        unsafe {
+            if let Some(mt) = &dst_mt {
+                mt.Enter();
+            }
+            dst_ctx.UpdateSubresource(
+                &bridge.dst_tex,
+                0,
+                None,
+                bridge.cpu_buf.as_ptr().cast(),
+                row_bytes as u32,
+                0,
+            );
+            if let Some(mt) = &dst_mt {
+                mt.Leave();
+            }
+        }
+        Ok(bridge.dst_tex.clone())
+    }
 }
 
 /// Single-pass D3D11 Compute Shader preprocessor performing GPU scaling, rotation,

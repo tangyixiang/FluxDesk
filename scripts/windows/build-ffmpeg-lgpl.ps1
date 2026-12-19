@@ -21,9 +21,9 @@ if ([string]::IsNullOrWhiteSpace($WorkDir)) {
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
 
-$NvCodecHeadersTag = "n12.1.14.0"
-$NvCodecHeadersVersion = "12.1.14.0"
-$BuildStamp = "$FfmpegVersion-nv$NvCodecHeadersVersion"
+$NvCodecHeadersTag = "n11.1.5.3"
+$NvCodecHeadersVersion = "11.1.5.3"
+$BuildStamp = "$FfmpegVersion-nv$NvCodecHeadersVersion-mf"
 
 $VersionStamp = Join-Path $OutDir ".ffmpeg-version"
 $InstalledVersion = if (Test-Path $VersionStamp) { (Get-Content $VersionStamp -Raw).Trim() } else { "" }
@@ -153,9 +153,9 @@ sed -i 's/grep -q \^Microsoft/grep -qi Microsoft/g; s/grep \^Microsoft/grep -i M
   --enable-shared --disable-static \
   --disable-programs --disable-doc --disable-everything \
   --disable-network --disable-avdevice --disable-avformat --disable-avfilter --disable-swresample --disable-swscale \
-  --enable-d3d11va --enable-nvenc --enable-amf --enable-libvpl \
+  --enable-d3d11va --enable-nvenc --enable-amf --enable-libvpl --enable-mediafoundation \
   --enable-libopenh264 --enable-libvpx \
-  --enable-encoder=h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,libopenh264,libvpx_vp9 \
+  --enable-encoder=h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,h264_mf,hevc_mf,libopenh264,libvpx_vp9 \
   --enable-decoder=h264,hevc,vp9,libvpx_vp9 \
   --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2 \
   --enable-parser=h264,hevc,vp9 \

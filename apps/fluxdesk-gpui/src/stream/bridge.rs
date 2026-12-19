@@ -6,7 +6,9 @@ use fluxdesk_core::{
     DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, StreamUiState,
     VideoScaleMode,
 };
-use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, StreamProfile};
+use fluxdesk_proto::{
+    ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, StreamProfile, SystemCursorKind,
+};
 use tokio::sync::{mpsc, watch};
 
 use super::video_renderer::NativeVideoRenderer;
@@ -37,11 +39,12 @@ pub struct StreamBridge {
     cursor_shape: Mutex<Option<CursorShapeUpdate>>,
     coalescer: Mutex<MouseCoalescer>,
     meta: Mutex<Option<ActiveStreamMeta>>,
+    /// Stateless client-coordinate overlay bounding rects `[x, y, w, h]` for native hit-testing.
+    overlay_rects: Mutex<Vec<[f32; 4]>>,
     pub cursor_seq: AtomicU64,
     pub game_mode: AtomicBool,
     pub remote_cursor_hidden: AtomicBool,
     pub pointer_lock_manual: AtomicBool,
-    pub cursor_over_overlay: AtomicBool,
     pub intercept_shortcuts: AtomicBool,
     pub stream_hwnd: AtomicIsize,
     pub render_us_ema: AtomicU32,
@@ -49,6 +52,7 @@ pub struct StreamBridge {
     cached_video_h: AtomicU32,
     native_host_w: AtomicU32,
     native_host_h: AtomicU32,
+    host_dpi_scale_pct: AtomicU32,
     cached_client_w: AtomicU32,
     cached_client_h: AtomicU32,
     scale_mode: AtomicU8,
@@ -69,11 +73,11 @@ impl StreamBridge {
             cursor_shape: Mutex::new(None),
             coalescer: Mutex::new(MouseCoalescer::new(std::time::Duration::from_millis(3))),
             meta: Mutex::new(None),
+            overlay_rects: Mutex::new(Vec::new()),
             cursor_seq: AtomicU64::new(0),
             game_mode: AtomicBool::new(false),
             remote_cursor_hidden: AtomicBool::new(false),
             pointer_lock_manual: AtomicBool::new(false),
-            cursor_over_overlay: AtomicBool::new(false),
             intercept_shortcuts: AtomicBool::new(true),
             stream_hwnd: AtomicIsize::new(0),
             render_us_ema: AtomicU32::new(0),
@@ -81,6 +85,7 @@ impl StreamBridge {
             cached_video_h: AtomicU32::new(0),
             native_host_w: AtomicU32::new(0),
             native_host_h: AtomicU32::new(0),
+            host_dpi_scale_pct: AtomicU32::new(100),
             cached_client_w: AtomicU32::new(0),
             cached_client_h: AtomicU32::new(0),
             scale_mode: AtomicU8::new(VideoScaleMode::Contain.to_u8()),
@@ -89,7 +94,9 @@ impl StreamBridge {
     }
 
     pub fn set_active_meta(&self, meta: Option<ActiveStreamMeta>) {
-        self.cursor_over_overlay.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = self.overlay_rects.lock() {
+            g.clear();
+        }
         if let Some(ref m) = meta {
             self.game_mode.store(m.game_mode, Ordering::Relaxed);
             self.scale_mode.store(m.scale_mode.to_u8(), Ordering::Relaxed);
@@ -98,12 +105,15 @@ impl StreamBridge {
             self.pointer_lock_manual.store(false, Ordering::Relaxed);
             self.native_host_w.store(m.negotiated.capture_width, Ordering::Relaxed);
             self.native_host_h.store(m.negotiated.capture_height, Ordering::Relaxed);
+            self.host_dpi_scale_pct
+                .store(u32::from(m.negotiated.host_dpi_scale_pct.max(100)), Ordering::Relaxed);
         } else {
             self.game_mode.store(false, Ordering::Relaxed);
             self.remote_cursor_hidden.store(false, Ordering::Relaxed);
             self.pointer_lock_manual.store(false, Ordering::Relaxed);
             self.native_host_w.store(0, Ordering::Relaxed);
             self.native_host_h.store(0, Ordering::Relaxed);
+            self.host_dpi_scale_pct.store(100, Ordering::Relaxed);
             if let Ok(mut g) = self.cursor_shape.lock() {
                 *g = None;
             }
@@ -197,11 +207,40 @@ impl StreamBridge {
         super::video_renderer::compute_video_rect(view_w, view_h, vw, vh, self.scale_mode())
     }
 
-    /// Cursor bitmap scale factor matching the remote desktop's rendered size inside this window.
-    /// DXGI always captures cursor bitmaps at the host's native display DPI/resolution, not the
-    /// downscaled video encode resolution, so scale against native_host dimensions.
+    pub fn set_overlay_rects(&self, rects: Vec<[f32; 4]>) {
+        if let Ok(mut g) = self.overlay_rects.lock() {
+            *g = rects;
+        }
+    }
+
+    /// Stateless hit-test against active floating overlay rects (in logical window pixels).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn cursor_scale(&self, client_w: u32, client_h: u32) -> f32 {
+    pub fn point_in_overlay(&self, x: f32, y: f32) -> bool {
+        if let Ok(g) = self.overlay_rects.lock() {
+            for r in g.iter() {
+                if x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3] {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn sync_ui_state(&self, st: &StreamUiState) {
+        if st.capture_size.0 > 0 && st.capture_size.1 > 0 {
+            self.native_host_w.store(st.capture_size.0, Ordering::Relaxed);
+            self.native_host_h.store(st.capture_size.1, Ordering::Relaxed);
+        }
+        if st.host_dpi_scale_pct >= 100 {
+            self.host_dpi_scale_pct
+                .store(u32::from(st.host_dpi_scale_pct), Ordering::Relaxed);
+        }
+    }
+
+    /// Cursor bitmap scale factor matching the remote desktop's rendered size and compensating
+    /// for host-vs-client DPI ratio so custom cursors never bloat 2x-3x across mismatched DPIs.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn cursor_scale(&self, client_w: u32, client_h: u32, client_dpi_scale: f32) -> f32 {
         let nw = self.native_host_w.load(Ordering::Relaxed);
         let nh = self.native_host_h.load(Ordering::Relaxed);
         let vw = self.cached_video_w.load(Ordering::Relaxed);
@@ -218,7 +257,10 @@ impl StreamBridge {
         let (_, _, draw_w, draw_h) = self.video_rect(client_w, client_h);
         let sx = draw_w / (host_w.max(1) as f32);
         let sy = draw_h / (host_h.max(1) as f32);
-        sx.min(sy).clamp(0.35, 1.0)
+        let draw_scale = sx.min(sy);
+        let host_dpi = (self.host_dpi_scale_pct.load(Ordering::Relaxed).max(100) as f32) / 100.0;
+        let client_dpi = client_dpi_scale.clamp(1.0, 3.0);
+        (draw_scale * (client_dpi / host_dpi)).clamp(0.45, 1.35)
     }
 
     /// Directly render decoded video frames onto the native video swapchain/layer.
@@ -245,7 +287,17 @@ impl StreamBridge {
     }
 
     /// Store latest remote hardware cursor shape and wake the attached stream HWND to refresh it.
-    pub fn emit_cursor(&self, shape: CursorShapeUpdate) {
+    pub fn emit_cursor(&self, mut shape: CursorShapeUpdate) {
+        let game_mode = self.game_mode.load(Ordering::Relaxed);
+        let manual_lock = self.pointer_lock_manual.load(Ordering::Relaxed);
+        // Never hide the user's desktop cursor during normal office/desktop control
+        // (e.g. Windows "hide pointer while typing" or transient DXGI cursor gaps).
+        if !shape.visible && !game_mode && !manual_lock {
+            return;
+        }
+        if shape.visible && shape.system_cursor.is_none() && shape.rgba32.is_empty() {
+            shape.system_cursor = Some(SystemCursorKind::Arrow);
+        }
         let hidden = !shape.visible;
         let prev_hidden = self.remote_cursor_hidden.swap(hidden, Ordering::Relaxed);
         if let Ok(mut g) = self.cursor_shape.lock() {

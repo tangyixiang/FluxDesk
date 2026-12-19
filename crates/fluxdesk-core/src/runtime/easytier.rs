@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use fluxdesk_platform::{ManagedChild, configure_background_command};
 use fluxdesk_proto::PortProtocol;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::config::EasyTierConfig;
 use crate::runtime::fs_util::{find_binary_recursive, find_near_executable};
@@ -103,9 +103,9 @@ impl EasyTierSupervisor {
             "-r",
             &self.rpc_portal,
             "-l",
-            &format!("tcp://0.0.0.0:{}", cfg.listener_port),
-            "-l",
             &format!("udp://0.0.0.0:{}", cfg.listener_port),
+            "-l",
+            &format!("tcp://0.0.0.0:{}", cfg.listener_port),
         ]);
 
         if let Some(ip) = cfg

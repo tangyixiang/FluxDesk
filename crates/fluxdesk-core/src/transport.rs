@@ -16,7 +16,8 @@ pub enum RouteKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamEndpoint {
-    pub quic_addr: String,
+    pub control_addr: String,
+    pub media_addr: String,
     pub route: RouteKind,
     pub is_wan_tunnel: bool,
 }
@@ -66,14 +67,42 @@ impl ForwardSessionGuard {
         }
     }
 
-    /// Opens a single UDP forward rule (`udp://127.0.0.1:<local>/<peer_vip>:<quic_port>`)
-    /// carrying the unified QUIC control + media connection over EasyTier `--no-tun`.
-    pub fn open_single_udp(
+    /// Opens a single TCP forward rule (`tcp://127.0.0.1:<local>/<peer_vip>:<port>`)
+    /// for standalone control actions (pairing, file transfer) over EasyTier `--no-tun`.
+    pub fn open_single_tcp(
         backend: Arc<Mutex<dyn PortForwardBackend>>,
         remote_virtual_ip: &str,
-        remote_quic_port: u16,
+        remote_port: u16,
     ) -> Result<(Self, String)> {
-        Self::open_single(backend, PortProtocol::Udp, remote_virtual_ip, remote_quic_port)
+        Self::open_single(backend, PortProtocol::Tcp, remote_virtual_ip, remote_port)
+    }
+
+    /// Opens dual TCP (control) + UDP (media) forward rules over EasyTier `--no-tun`
+    /// returning `(guard, local_tcp_control_addr, local_udp_media_addr)`.
+    pub fn open_dual_control_media(
+        backend: Arc<Mutex<dyn PortForwardBackend>>,
+        remote_virtual_ip: &str,
+        remote_control_port: u16,
+        remote_media_port: u16,
+    ) -> Result<(Self, String, String)> {
+        let tcp_dst = format!("{remote_virtual_ip}:{remote_control_port}");
+        let udp_dst = format!("{remote_virtual_ip}:{remote_media_port}");
+        let (tcp_bind, udp_bind) = {
+            let mut sup = backend
+                .lock()
+                .map_err(|_| anyhow::anyhow!("port-forward backend lock poisoned"))?;
+            let tcp_bind = sup.ensure_port_forward(PortProtocol::Tcp, &tcp_dst)?;
+            let udp_bind = sup.ensure_port_forward(PortProtocol::Udp, &udp_dst)?;
+            (tcp_bind, udp_bind)
+        };
+        let guard = Self {
+            backend: Some(backend),
+            rules: vec![
+                (PortProtocol::Tcp, tcp_bind.clone(), tcp_dst),
+                (PortProtocol::Udp, udp_bind.clone(), udp_dst),
+            ],
+        };
+        Ok((guard, tcp_bind, udp_bind))
     }
 
     fn open_single(
@@ -160,20 +189,32 @@ mod tests {
     }
 
     #[test]
-    fn forward_guard_reuses_cached_rule_without_removing_on_drop() {
+    fn forward_guard_reuses_cached_dual_rules_without_removing_on_drop() {
         let backend_impl = Arc::new(Mutex::new(TestForwardBackend::default()));
         let backend: Arc<Mutex<dyn PortForwardBackend>> = backend_impl.clone();
 
-        let (g1, addr1) =
-            ForwardSessionGuard::open_single_udp(backend.clone(), "10.126.126.1", 17900).unwrap();
+        let (g1, tcp1, udp1) = ForwardSessionGuard::open_dual_control_media(
+            backend.clone(),
+            "10.126.126.1",
+            17900,
+            17900,
+        )
+        .unwrap();
         drop(g1);
-        let (g2, addr2) =
-            ForwardSessionGuard::open_single_udp(backend, "10.126.126.1", 17900).unwrap();
+        let (g2, tcp2, udp2) = ForwardSessionGuard::open_dual_control_media(
+            backend,
+            "10.126.126.1",
+            17900,
+            17900,
+        )
+        .unwrap();
         drop(g2);
 
-        assert_eq!(addr1, addr2);
+        assert_eq!(tcp1, tcp2);
+        assert_eq!(udp1, udp2);
+        assert_ne!(tcp1, udp1);
         let guard = backend_impl.lock().unwrap();
-        assert_eq!(guard.add_calls, 1);
+        assert_eq!(guard.add_calls, 2);
         assert_eq!(guard.remove_calls, 0);
     }
 }

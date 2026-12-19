@@ -180,6 +180,40 @@ impl VideoDecoder for FfmpegDecoder {
             })));
         }
 
+        if out.is_yuv444 != 0 {
+            if out.y_plane.is_null()
+                || out.u_plane.is_null()
+                || out.v_plane.is_null()
+                || out.width == 0
+                || out.height == 0
+            {
+                return Err(MediaError::RuntimeFailed {
+                    backend: self.config.backend,
+                    detail: "CPU YUV444 decoder returned empty planes".to_string(),
+                });
+            }
+            let y_stride = out.y_stride as usize;
+            let u_stride = out.u_stride as usize;
+            let v_stride = out.v_stride as usize;
+            let h = out.height as usize;
+            let y_plane = unsafe { std::slice::from_raw_parts(out.y_plane, y_stride * h) }.to_vec();
+            let u_plane = unsafe { std::slice::from_raw_parts(out.u_plane, u_stride * h) }.to_vec();
+            let v_plane = unsafe { std::slice::from_raw_parts(out.v_plane, v_stride * h) }.to_vec();
+            drop(keepalive);
+            return Ok(Some(DecodedVideoFrame::CpuYuv444 {
+                y_plane,
+                u_plane,
+                v_plane,
+                y_stride,
+                u_stride,
+                v_stride,
+                width: out.width,
+                height: out.height,
+                pts_us: out.pts_us.max(0) as u64,
+                is_full_range: out.is_full_range != 0,
+            }));
+        }
+
         if out.y_plane.is_null() || out.uv_plane.is_null() || out.width == 0 || out.height == 0 {
             return Err(MediaError::RuntimeFailed {
                 backend: self.config.backend,

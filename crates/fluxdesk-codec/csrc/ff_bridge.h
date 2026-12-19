@@ -22,6 +22,7 @@ enum {
     FF_BACKEND_VPX      = 5,
     FF_BACKEND_D3D11VA  = 6,
     FF_BACKEND_SW       = 7,
+    FF_BACKEND_MF       = 8,
 };
 
 enum {
@@ -44,7 +45,8 @@ typedef struct FfEncConfig {
     uint32_t fps;
     uint32_t bitrate_bps;
     int32_t  is_p010;
-    void    *d3d11_device; /* ID3D11Device* for HW backends; NULL for SW */
+    int32_t  is_yuv444;
+    void    *d3d11_device; /* ID3D11Device* for HW backends; NULL for SW/MF */
 } FfEncConfig;
 
 typedef struct FfEncPacket {
@@ -65,13 +67,18 @@ typedef struct FfDecConfig {
 
 typedef struct FfDecFrame {
     int32_t        is_d3d11;
+    int32_t        is_yuv444;
     void          *d3d11_texture;     /* ID3D11Texture2D* when is_d3d11 != 0 */
     uint32_t       array_slice;
     void          *keepalive_avframe; /* AVFrame* freed via ff_frame_unref */
-    const uint8_t *y_plane;           /* CPU NV12 Y plane (valid until next decode/destroy) */
+    const uint8_t *y_plane;           /* CPU NV12/YUV444P Y plane (valid until next decode/destroy) */
     const uint8_t *uv_plane;          /* CPU NV12 UV plane (valid until next decode/destroy) */
+    const uint8_t *u_plane;           /* CPU YUV444P U plane when is_yuv444 != 0 */
+    const uint8_t *v_plane;           /* CPU YUV444P V plane when is_yuv444 != 0 */
     uint32_t       y_stride;
     uint32_t       uv_stride;
+    uint32_t       u_stride;
+    uint32_t       v_stride;
     uint32_t       width;
     uint32_t       height;
     int64_t        pts_us;

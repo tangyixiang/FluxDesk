@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 fluxdesk-platform = { path = "../fluxdesk-platform" }
+fluxdesk-proto = { path = "../fluxdesk-proto" }
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -32,4 +33,5 @@ windows = { workspace = true, features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
 ] }
