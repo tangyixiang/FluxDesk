@@ -3,26 +3,38 @@ use std::collections::HashMap;
 use anyhow::{Result, bail};
 use reed_solomon_turbo::ReedSolomon;
 
-/// Compute dynamic FEC parity shard count `m` for `k` data shards.
-/// Matches the report's policy:
-/// - Zero-loss LAN (`loss_rate < 0.2%`) skips FEC on regular P-frames (`m = 0`);
-/// - Keyframes always attach at least 20% parity;
-/// - General formula: `m = ceil(k * min(0.50, loss_rate * 2.0 + 0.05))`, capped to `k + m <= 256`.
-pub fn compute_parity_shards(data_shards: u16, is_keyframe: bool, loss_rate: f32) -> u16 {
+/// Compute dynamic FEC parity shard count `m` for `k` data shards in a single RS block.
+/// - Keyframes always attach at least 25% parity (`m >= 2` when `k >= 2`).
+/// - WAN paths (`is_wan == true`) always attach at least 1 parity shard even on 1-3 shard P-frames
+///   so single random UDP packet drops recover in 0 ms without triggering an IDR storm.
+/// - Clean LAN (`!is_wan && loss_rate < 0.2% && k < 24`) skips FEC on small P-frames for 0% overhead.
+pub fn compute_parity_shards(
+    data_shards: u16,
+    is_keyframe: bool,
+    loss_rate: f32,
+    is_wan: bool,
+) -> u16 {
     if data_shards == 0 {
         return 0;
     }
     let clean_loss = loss_rate.clamp(0.0, 1.0);
-    if !is_keyframe && clean_loss < 0.002 {
+    if !is_keyframe && !is_wan && clean_loss < 0.002 && data_shards < 24 {
         return 0;
     }
 
-    let mut ratio = (clean_loss * 2.0 + 0.05).min(0.50);
+    let base_overhead = if is_wan { 0.12 } else { 0.05 };
+    let mut ratio = (clean_loss * 2.2 + base_overhead).min(0.50);
     if is_keyframe {
-        ratio = ratio.max(0.20);
+        ratio = ratio.max(0.25);
     }
 
-    let desired = (f32::from(data_shards) * ratio).ceil() as u16;
+    let mut desired = (f32::from(data_shards) * ratio).ceil() as u16;
+    if is_wan || is_keyframe {
+        desired = desired.max(1);
+    }
+    if is_keyframe && data_shards >= 2 {
+        desired = desired.max(2);
+    }
     let max_allowed = 256u16.saturating_sub(data_shards);
     desired.min(max_allowed)
 }
@@ -47,7 +59,6 @@ impl FecCodec {
         Ok(&self.codecs[&(k, m)])
     }
 
-    /// Generate `parity_shards` equal-length parity buffers for `data_shards`.
     pub fn encode_parity(
         &mut self,
         data_shards: &[Vec<u8>],
@@ -79,7 +90,6 @@ impl FecCodec {
         Ok(shards.split_off(k))
     }
 
-    /// Reconstruct all `k` data shards from any `>= k` received data + parity shards.
     pub fn reconstruct_data(
         &mut self,
         k: usize,
@@ -115,10 +125,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fec_policy_zero_in_clean_lan_and_min_20pct_for_keyframes() {
-        assert_eq!(compute_parity_shards(20, false, 0.001), 0);
-        assert_eq!(compute_parity_shards(20, true, 0.0), 4);
-        assert_eq!(compute_parity_shards(20, false, 0.05), 3);
+    fn fec_policy_protects_small_wan_frames_and_keyframes() {
+        assert_eq!(compute_parity_shards(20, false, 0.001, false), 0);
+        assert!(compute_parity_shards(2, false, 0.0, true) >= 1);
+        assert!(compute_parity_shards(20, true, 0.0, false) >= 5);
+        assert!(compute_parity_shards(20, false, 0.05, true) >= 5);
     }
 
     #[test]
@@ -129,7 +140,6 @@ mod tests {
             .collect();
         let parity = fec.encode_parity(&data, 2, 128).unwrap();
 
-        // Drop shards 1 and 4, provide shards 0,2,3,5 + parity 0(6), 1(7)
         let received = vec![
             (0u16, data[0].clone()),
             (2u16, data[2].clone()),

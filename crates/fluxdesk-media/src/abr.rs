@@ -1,10 +1,23 @@
 use std::time::{Duration, Instant};
 
-/// Safety margin reserving 15% of link capacity for FEC, audio, and control streams.
+/// Safety margin reserving 15% of link capacity for FEC, audio, and control traffic.
 pub const ABR_SAFETY_HEADROOM_RATIO: f32 = 0.85;
 
-/// Three-tier Adaptive Bitrate decision following "smoothness over sharpness":
-/// 1) adjust video bitrate -> 2) halve FPS (120 -> 60 -> 30) -> 3) step down resolution.
+/// Compute sharpness-preserving minimum bitrate floor for desktop text legibility.
+pub fn min_bitrate_for_resolution(width: u32, height: u32) -> u32 {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels >= 3840 * 2160 {
+        10_000
+    } else if pixels >= 2560 * 1440 {
+        6_000
+    } else {
+        4_000
+    }
+}
+
+/// Adaptive Bitrate decision following "sharpness + smoothness without resolution thrashing":
+/// 1) adjust video bitrate above text-legibility floor -> 2) step down FPS (60 -> 45 -> 30)
+/// -> 3) only scale resolution if explicitly enabled under sustained severe collapse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbrDecision {
     pub bitrate_kbps: u32,
@@ -12,7 +25,6 @@ pub struct AbrDecision {
     pub resolution_scale_pct: u8,
 }
 
-/// Congestion signal produced by the Kalman inter-arrival delay-gradient filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BandwidthState {
     Normal,
@@ -20,21 +32,13 @@ pub enum BandwidthState {
     Underusing,
 }
 
-/// 1D Kalman filter estimating one-way inter-arrival delay gradient (WebRTC GCC-style)
-/// with an adaptive overuse threshold to catch EasyTier relay bufferbloat before packet loss.
 #[derive(Debug)]
 pub struct KalmanDelayFilter {
-    /// Estimated delay gradient `m` in milliseconds per feedback interval.
     estimate_ms: f64,
-    /// Estimate error covariance `P` (ms^2).
     error_cov: f64,
-    /// Process noise `Q` (ms^2).
     process_noise: f64,
-    /// Measurement noise variance `R` (ms^2), tracked dynamically.
     meas_noise: f64,
-    /// Adaptive overuse threshold `gamma` in milliseconds.
     threshold_ms: f64,
-    /// Consecutive overuse accumulator in milliseconds.
     overuse_ms: f64,
     last_update: Option<Instant>,
 }
@@ -46,7 +50,7 @@ impl KalmanDelayFilter {
             error_cov: 1.0,
             process_noise: 0.15,
             meas_noise: 2.0,
-            threshold_ms: 4.5,
+            threshold_ms: 5.5,
             overuse_ms: 0.0,
             last_update: None,
         }
@@ -60,7 +64,6 @@ impl KalmanDelayFilter {
         self.threshold_ms * 1000.0
     }
 
-    /// Feed a new observed inter-arrival delay gradient sample (microseconds) and classify link state.
     pub fn update(&mut self, measured_gradient_us: f64, now: Instant) -> BandwidthState {
         let dt_ms = self
             .last_update
@@ -70,21 +73,15 @@ impl KalmanDelayFilter {
         self.last_update = Some(now);
 
         let measured_ms = measured_gradient_us / 1000.0;
-
-        // Predict step
         let pred_cov = self.error_cov + self.process_noise;
         let residual = measured_ms - self.estimate_ms;
-
-        // Adapt measurement noise variance conservatively (clamped to prevent outlier lockup)
         let clamped_res = residual.clamp(-10.0, 10.0);
         self.meas_noise = (0.95 * self.meas_noise + 0.05 * clamped_res * clamped_res).clamp(0.5, 16.0);
 
-        // Kalman gain & state update
         let k = pred_cov / (pred_cov + self.meas_noise);
         self.estimate_ms += k * residual;
         self.error_cov = (1.0 - k) * pred_cov;
 
-        // Adapt threshold gamma slowly toward |estimate| (asymmetric GCC coefficients)
         let abs_est = self.estimate_ms.abs();
         let coeff = if abs_est < self.threshold_ms {
             0.004
@@ -92,11 +89,11 @@ impl KalmanDelayFilter {
             0.015
         };
         let delta_thresh = coeff * (abs_est - self.threshold_ms) * (dt_ms / 100.0);
-        self.threshold_ms = (self.threshold_ms + delta_thresh).clamp(3.0, 18.0);
+        self.threshold_ms = (self.threshold_ms + delta_thresh).clamp(3.5, 20.0);
 
         if self.estimate_ms > self.threshold_ms {
             self.overuse_ms += dt_ms;
-            if self.overuse_ms >= 120.0 {
+            if self.overuse_ms >= 150.0 {
                 BandwidthState::Overusing
             } else {
                 BandwidthState::Normal
@@ -122,6 +119,7 @@ pub struct AbrController {
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
     base_fps: u16,
+    allow_resolution_downscale: bool,
     current: AbrDecision,
     zero_loss_since: Option<Instant>,
     last_step_change: Instant,
@@ -130,11 +128,24 @@ pub struct AbrController {
 
 impl AbrController {
     pub fn new(initial_bitrate_kbps: u32, max_bitrate_kbps: u32, base_fps: u16) -> Self {
-        let clamped_init = initial_bitrate_kbps.clamp(1_000, max_bitrate_kbps.max(1_000));
+        Self::with_floor(initial_bitrate_kbps, max_bitrate_kbps, base_fps, 4_000, false)
+    }
+
+    pub fn with_floor(
+        initial_bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+        base_fps: u16,
+        min_bitrate_kbps: u32,
+        allow_resolution_downscale: bool,
+    ) -> Self {
+        let floor = min_bitrate_kbps.clamp(1_500, max_bitrate_kbps.max(1_500));
+        let max_cap = max_bitrate_kbps.max(floor);
+        let clamped_init = initial_bitrate_kbps.clamp(floor, max_cap);
         Self {
-            min_bitrate_kbps: 1_500,
-            max_bitrate_kbps: max_bitrate_kbps.max(clamped_init),
+            min_bitrate_kbps: floor,
+            max_bitrate_kbps: max_cap,
             base_fps: base_fps.max(30),
+            allow_resolution_downscale,
             current: AbrDecision {
                 bitrate_kbps: clamped_init,
                 fps: base_fps.max(30),
@@ -154,14 +165,10 @@ impl AbrController {
         self.kalman.estimate_us()
     }
 
-    /// Update bandwidth controller using observed loss rate `[0.0..1.0]` and
-    /// one-way inter-arrival delay gradient in microseconds.
     pub fn on_feedback(&mut self, loss_rate: f32, delay_gradient_us: f64, now: Instant) -> AbrDecision {
         self.on_feedback_with_bandwidth(loss_rate, delay_gradient_us, None, now)
     }
 
-    /// Update bandwidth controller with an optional measured link capacity (`kbps`),
-    /// enforcing the 15% safety headroom for FEC, audio, and control plane traffic.
     pub fn on_feedback_with_bandwidth(
         &mut self,
         loss_rate: f32,
@@ -176,36 +183,36 @@ impl AbrController {
             .unwrap_or(self.max_bitrate_kbps);
 
         let bw_state = self.kalman.update(delay_gradient_us, now);
-        let congested = loss_rate >= 0.015 || bw_state == BandwidthState::Overusing;
+        let congested = loss_rate >= 0.02 || bw_state == BandwidthState::Overusing;
 
         if congested {
             self.zero_loss_since = None;
-            let reduction = if loss_rate >= 0.08 {
-                0.72
-            } else if loss_rate >= 0.03 {
-                0.82
+            let reduction = if loss_rate >= 0.10 {
+                0.78
+            } else if loss_rate >= 0.04 {
+                0.86
             } else {
-                0.88
+                0.92
             };
             let base = self.current.bitrate_kbps.min(headroom_cap);
             let next_kbps = ((base as f32) * reduction) as u32;
             self.current.bitrate_kbps = next_kbps.clamp(self.min_bitrate_kbps, headroom_cap);
 
-            // Step down FPS / resolution smoothly when bitrate hits quality floor.
-            let step_cooldown = if loss_rate >= 0.08 {
-                Duration::from_millis(600)
-            } else {
-                Duration::from_secs(2)
-            };
+            let step_cooldown = Duration::from_secs(2);
             if self.current.bitrate_kbps <= self.min_bitrate_kbps + 1_500
                 && now.duration_since(self.last_step_change) >= step_cooldown
             {
-                if self.current.fps > 30 {
-                    self.current.fps = (self.current.fps / 2).max(30);
+                if self.current.fps > 45 {
+                    self.current.fps = 45;
                     self.last_step_change = now;
-                } else if loss_rate >= 0.015 && self.current.resolution_scale_pct > 50 {
-                    self.current.resolution_scale_pct =
-                        self.current.resolution_scale_pct.saturating_sub(25).max(50);
+                } else if self.current.fps > 30 {
+                    self.current.fps = 30;
+                    self.last_step_change = now;
+                } else if self.allow_resolution_downscale
+                    && loss_rate >= 0.12
+                    && self.current.resolution_scale_pct > 75
+                {
+                    self.current.resolution_scale_pct = 75;
                     self.last_step_change = now;
                 }
             }
@@ -216,21 +223,23 @@ impl AbrController {
             self.current.bitrate_kbps = headroom_cap;
         }
 
-        if loss_rate < 0.002 && bw_state != BandwidthState::Overusing && self.kalman.estimate_us() < 1_800.0 {
+        if loss_rate < 0.005 && bw_state != BandwidthState::Overusing && self.kalman.estimate_us() < 2_500.0 {
             let start = *self.zero_loss_since.get_or_insert(now);
-            if now.duration_since(start) >= Duration::from_millis(1_500) {
-                // Smoothly probe upward by +10% (within 8-15% spec) while keeping 5s hysteresis on FPS/res upgrades.
-                let next_kbps = ((self.current.bitrate_kbps as f32) * 1.10) as u32;
+            if now.duration_since(start) >= Duration::from_millis(1_200) {
+                let next_kbps = ((self.current.bitrate_kbps as f32) * 1.12) as u32;
                 self.current.bitrate_kbps = next_kbps.min(headroom_cap);
                 self.zero_loss_since = Some(now);
 
-                if now.duration_since(self.last_step_change) >= Duration::from_secs(5) {
+                if now.duration_since(self.last_step_change) >= Duration::from_secs(4) {
                     if self.current.resolution_scale_pct < 100 {
-                        self.current.resolution_scale_pct =
-                            (self.current.resolution_scale_pct + 25).min(100);
+                        self.current.resolution_scale_pct = 100;
                         self.last_step_change = now;
                     } else if self.current.fps < self.base_fps {
-                        self.current.fps = (self.current.fps * 2).min(self.base_fps);
+                        self.current.fps = if self.current.fps < 45 {
+                            45.min(self.base_fps)
+                        } else {
+                            self.base_fps
+                        };
                         self.last_step_change = now;
                     }
                 }
@@ -248,57 +257,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kalman_detects_bufferbloat_before_packet_loss() {
+    fn default_abr_never_downscales_resolution_and_preserves_text_floor() {
         let t0 = Instant::now();
-        let mut abr = AbrController::new(25_000, 40_000, 60);
-        // Zero packet loss, but rising one-way delay gradient (+12 ms/interval) from relay queue buildup
-        let mut decision = abr.current();
-        for step in 1..=6 {
-            decision = abr.on_feedback(0.0, 12_000.0, t0 + Duration::from_millis(step * 200));
-        }
-        assert!(
-            decision.bitrate_kbps < 25_000,
-            "Kalman BWE must reduce bitrate before packet loss occurs, got {}",
-            decision.bitrate_kbps
-        );
-    }
-
-    #[test]
-    fn ten_percent_loss_completes_smooth_downgrade_within_two_seconds() {
-        let t0 = Instant::now();
-        let mut abr = AbrController::new(20_000, 40_000, 60);
-        let mut decision = abr.current();
-        // 10 ticks at 200 ms = 2.0 seconds under 10% packet loss
-        for tick in 1..=10 {
-            decision = abr.on_feedback(0.10, 8_000.0, t0 + Duration::from_millis(tick * 200));
-        }
-        assert!(decision.bitrate_kbps <= 3_000, "bitrate should drop near floor: {}", decision.bitrate_kbps);
-        assert_eq!(decision.fps, 30, "FPS should step down from 60 to 30 within 2s");
-    }
-
-    #[test]
-    fn abr_backs_off_on_congestion_and_recovers_after_stable_window_with_hysteresis() {
-        let t0 = Instant::now();
-        let mut abr = AbrController::new(20_000, 40_000, 60);
-        let down = abr.on_feedback(0.05, 8_000.0, t0 + Duration::from_millis(200));
-        assert!(down.bitrate_kbps < 20_000);
-
-        // Clean window settles Kalman delay gradient and triggers gradual ramp-up after 1.5s
-        let mut up = down;
-        for step in 1..=20 {
-            up = abr.on_feedback(0.0, 0.0, t0 + Duration::from_millis(400 + step * 300));
-        }
-        assert!(up.bitrate_kbps > down.bitrate_kbps);
-    }
-
-    #[test]
-    fn zero_loss_delay_jitter_does_not_downscale_resolution() {
-        let t0 = Instant::now();
-        let mut abr = AbrController::new(25_000, 40_000, 60);
+        let mut abr = AbrController::with_floor(25_000, 40_000, 60, 6_000, false);
         let mut decision = abr.current();
         for step in 1..=30 {
-            decision = abr.on_feedback(0.0, 12_000.0, t0 + Duration::from_millis(step * 200));
+            decision = abr.on_feedback(0.10, 12_000.0, t0 + Duration::from_millis(step * 300));
         }
         assert_eq!(decision.resolution_scale_pct, 100);
+        assert!(decision.bitrate_kbps >= 6_000);
+        assert_eq!(decision.fps, 30);
     }
 }

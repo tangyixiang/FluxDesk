@@ -11,15 +11,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use fluxdesk_proto::{
-        DEFAULT_QUIC_PORT, DeviceIdentity, MediaCapabilities, NodeCapabilities, OsKind,
-        RuntimeVersions,
+        ControlMessage, DEFAULT_SERVICE_PORT, DeviceIdentity, MediaCapabilities, NodeCapabilities,
+        OsKind, RuntimeVersions,
     };
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::mux::{
-        QuicPathProfile, QuicServer, ReliableChannelKind, UnifiedQuicSession,
-        connect_quic_session, receive_file_over_quic, send_file_on_quic_conn,
+        ControlServer, ControlSession, connect_control_session, receive_file_over_tcp,
+        send_file_over_tcp,
     };
 
     fn test_caps(device_id: &str, quic_port: u16) -> NodeCapabilities {
@@ -39,11 +39,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_transfer_over_quic_mtls() {
+    async fn file_transfer_over_mtls_tcp() {
         let host_id = DeviceIdentity::generate();
         let ctrl_id = DeviceIdentity::generate();
-        let host_caps = test_caps(host_id.device_id(), DEFAULT_QUIC_PORT);
-        let ctrl_caps = test_caps(ctrl_id.device_id(), DEFAULT_QUIC_PORT);
+        let host_caps = test_caps(host_id.device_id(), DEFAULT_SERVICE_PORT);
+        let ctrl_caps = test_caps(ctrl_id.device_id(), DEFAULT_SERVICE_PORT);
 
         let unique = uuid::Uuid::new_v4().to_string();
         let base_tmp = std::env::temp_dir().join(format!("fluxdesk-ft-{unique}"));
@@ -53,10 +53,10 @@ mod tests {
         let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
         std::fs::write(&src_file, &payload).unwrap();
 
-        let (sess_tx, sess_rx) = oneshot::channel::<UnifiedQuicSession>();
+        let (sess_tx, sess_rx) = oneshot::channel::<ControlSession>();
         let sess_tx = Arc::new(Mutex::new(Some(sess_tx)));
 
-        let srv = QuicServer::start(
+        let srv = ControlServer::start(
             &host_id,
             "host-node",
             0,
@@ -73,41 +73,48 @@ mod tests {
         .unwrap();
         let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), srv.listen_addr().port());
 
-        let (_ep, cli_sess) = connect_quic_session(
+        let mut cli_sess = connect_control_session(
             &ctrl_id,
             Some(host_id.device_id().to_string()),
             addr,
-            QuicPathProfile::LanDirect,
+            false,
             ctrl_caps,
             "ft-net",
             "ft-secret",
         )
         .await
         .unwrap();
-        let host_sess = sess_rx.await.unwrap();
+        let mut host_sess = sess_rx.await.unwrap();
 
         let rx_dir_srv = rx_dir.clone();
         let srv_task = tokio::spawn(async move {
-            let (send, mut recv) = host_sess.connection.accept_bi().await.unwrap();
-            let mut tag = [0u8; 1];
-            recv.read_exact(&mut tag).await.unwrap();
-            assert_eq!(
-                ReliableChannelKind::from_u8(tag[0]),
-                Some(ReliableChannelKind::FileTransfer)
-            );
-            receive_file_over_quic(send, recv, &rx_dir_srv, "ctrl-node", |_| {})
-                .await
-                .unwrap()
+            let ControlMessage::FileOffer {
+                transfer_id,
+                file_name,
+                total_bytes,
+                sha256,
+            } = host_sess.recv_control().await.unwrap()
+            else {
+                panic!("expected FileOffer");
+            };
+            receive_file_over_tcp(
+                &mut host_sess,
+                transfer_id,
+                file_name,
+                total_bytes,
+                sha256,
+                &rx_dir_srv,
+                "ctrl-node",
+                |_| {},
+            )
+            .await
+            .unwrap()
         });
 
         let mut updates = Vec::new();
-        let rec = send_file_on_quic_conn(
-            &cli_sess.connection,
-            &src_file,
-            "host-node",
-            25_000,
-            |r| updates.push(r),
-        )
+        let rec = send_file_over_tcp(&mut cli_sess, &src_file, "host-node", 25_000, |r| {
+            updates.push(r)
+        })
         .await
         .unwrap();
         assert_eq!(rec.status, TransferStatus::Verified);

@@ -131,6 +131,9 @@ pub struct CapturedPointerShape {
     pub hotspot_y: i16,
     pub visible: bool,
     pub rgba32: Vec<u8>,
+    /// Recognized OS standard cursor ID (when matched via `GetCursorInfo`), allowing the client
+    /// to render a crisp local system cursor via `LoadCursorW` without bitmap scaling artifacts.
+    pub system_cursor: Option<fluxdesk_proto::SystemCursorKind>,
 }
 
 /// Output produced by a single capture tick.

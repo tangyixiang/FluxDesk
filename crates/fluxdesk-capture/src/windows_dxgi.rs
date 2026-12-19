@@ -1,7 +1,9 @@
 use std::mem::size_of;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use fluxdesk_proto::SystemCursorKind;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
@@ -25,6 +27,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSORINFO, GetCursorInfo, HCURSOR, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
+    IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    IDC_UPARROW, IDC_WAIT, LoadCursorW,
 };
 use windows::core::Interface;
 
@@ -202,6 +209,7 @@ impl ScreenCapturer for DxgiDesktopCapturer {
                                 hotspot_y: 0,
                                 visible,
                                 rgba32: Vec::new(),
+                                system_cursor: None,
                             });
                         }
                     }
@@ -543,16 +551,20 @@ fn extract_pointer_shape(
     } else {
         shape_info.Height
     };
+    let system_cursor = detect_windows_system_cursor();
     let raw = &scratch[..(required as usize).min(scratch.len())];
-    let rgba32 = convert_pointer_to_rgba32(&shape_info, raw)?;
-    let hash = hash_pointer_state(
-        &rgba32,
+    let raw_rgba32 = convert_pointer_to_rgba32(&shape_info, raw)?;
+    // Trim transparent outer padding on custom bitmaps so 64x64 / 96x96 padded OS cursors
+    // never blow up in size on the client. For recognized system cursors we still keep the
+    // trimmed fallback bitmap (or empty) in case a non-Windows client wants a bitmap.
+    let (w, h, hx, hy, rgba32) = trim_transparent_cursor_padding(
         shape_info.Width as u16,
         actual_height as u16,
         shape_info.HotSpot.x as i16,
         shape_info.HotSpot.y as i16,
-        visible,
+        raw_rgba32,
     );
+    let hash = hash_pointer_state(&rgba32, w, h, hx, hy, visible, system_cursor);
     if hash == *last_hash {
         return None;
     }
@@ -560,13 +572,127 @@ fn extract_pointer_shape(
 
     Some(CapturedPointerShape {
         shape_hash: hash,
-        width: shape_info.Width as u16,
-        height: actual_height as u16,
-        hotspot_x: shape_info.HotSpot.x as i16,
-        hotspot_y: shape_info.HotSpot.y as i16,
+        width: w,
+        height: h,
+        hotspot_x: hx,
+        hotspot_y: hy,
         visible,
         rgba32,
+        system_cursor,
     })
+}
+
+fn detect_windows_system_cursor() -> Option<SystemCursorKind> {
+    static STANDARD_HANDLES: OnceLock<Vec<(isize, SystemCursorKind)>> = OnceLock::new();
+    let table = STANDARD_HANDLES.get_or_init(|| {
+        let pairs = [
+            (IDC_ARROW, SystemCursorKind::Arrow),
+            (IDC_IBEAM, SystemCursorKind::IBeam),
+            (IDC_HAND, SystemCursorKind::Hand),
+            (IDC_WAIT, SystemCursorKind::Wait),
+            (IDC_APPSTARTING, SystemCursorKind::AppStarting),
+            (IDC_CROSS, SystemCursorKind::Cross),
+            (IDC_SIZEALL, SystemCursorKind::SizeAll),
+            (IDC_SIZENWSE, SystemCursorKind::SizeNwSe),
+            (IDC_SIZENESW, SystemCursorKind::SizeNeSw),
+            (IDC_SIZEWE, SystemCursorKind::SizeWe),
+            (IDC_SIZENS, SystemCursorKind::SizeNs),
+            (IDC_NO, SystemCursorKind::No),
+            (IDC_HELP, SystemCursorKind::Help),
+            (IDC_UPARROW, SystemCursorKind::UpArrow),
+        ];
+        let mut out = Vec::with_capacity(pairs.len());
+        for (idc, kind) in pairs {
+            if let Ok(h) = unsafe { LoadCursorW(None, idc) } {
+                if !h.is_invalid() {
+                    out.push((h.0 as isize, kind));
+                }
+            }
+        }
+        out
+    });
+
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err() || ci.hCursor == HCURSOR::default() {
+        return None;
+    }
+    let cur = ci.hCursor.0 as isize;
+    table
+        .iter()
+        .find_map(|&(h, kind)| if h == cur { Some(kind) } else { None })
+}
+
+fn trim_transparent_cursor_padding(
+    width: u16,
+    height: u16,
+    hotspot_x: i16,
+    hotspot_y: i16,
+    rgba32: Vec<u8>,
+) -> (u16, u16, i16, i16, Vec<u8>) {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    if w == 0 || h == 0 || rgba32.len() < w * h * 4 {
+        return (width, height, hotspot_x, hotspot_y, rgba32);
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut any_visible = false;
+    for y in 0..h {
+        for x in 0..w {
+            let a = rgba32[(y * w + x) * 4 + 3];
+            if a > 0 {
+                any_visible = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+    if !any_visible {
+        return (width, height, hotspot_x, hotspot_y, rgba32);
+    }
+
+    // Ensure the hotspot stays inside the cropped bounding box.
+    let hx_u = hotspot_x.clamp(0, (w - 1) as i16) as usize;
+    let hy_u = hotspot_y.clamp(0, (h - 1) as i16) as usize;
+    min_x = min_x.min(hx_u);
+    min_y = min_y.min(hy_u);
+    max_x = max_x.max(hx_u);
+    max_y = max_y.max(hy_u);
+
+    let nw = max_x - min_x + 1;
+    let nh = max_y - min_y + 1;
+    if nw == w && nh == h {
+        return (width, height, hotspot_x, hotspot_y, rgba32);
+    }
+
+    let mut cropped = Vec::with_capacity(nw * nh * 4);
+    for y in min_y..=max_y {
+        let start = (y * w + min_x) * 4;
+        cropped.extend_from_slice(&rgba32[start..start + nw * 4]);
+    }
+    (
+        nw as u16,
+        nh as u16,
+        hotspot_x - min_x as i16,
+        hotspot_y - min_y as i16,
+        cropped,
+    )
 }
 
 fn hash_pointer_state(
@@ -576,8 +702,10 @@ fn hash_pointer_state(
     hotspot_x: i16,
     hotspot_y: i16,
     visible: bool,
+    system_cursor: Option<SystemCursorKind>,
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let sys_tag = system_cursor.map(|k| (k as u8).wrapping_add(1)).unwrap_or(0);
     for &b in rgba32 {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -588,7 +716,7 @@ fn hash_pointer_state(
         .chain(height.to_le_bytes())
         .chain(hotspot_x.to_le_bytes())
         .chain(hotspot_y.to_le_bytes())
-        .chain([u8::from(visible)])
+        .chain([u8::from(visible), sys_tag])
     {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);

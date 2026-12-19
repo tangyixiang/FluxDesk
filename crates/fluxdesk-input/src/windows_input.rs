@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use fluxdesk_proto::{CursorShapeUpdate, InputEvent, OsKind};
+use fluxdesk_proto::{CursorShapeUpdate, InputEvent, OsKind, SystemCursorKind};
 use tracing::warn;
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::core::BOOL;
@@ -21,7 +21,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, GetSystemMetrics, HCURSOR, HICON, ICONINFO,
+    CreateIconIndirect, DestroyIcon, GetSystemMetrics, HCURSOR, HICON, ICONINFO, IDC_APPSTARTING,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT, LoadCursorW, SM_CXCURSOR,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursor,
 };
 
@@ -408,6 +410,13 @@ impl WindowsCursorCache {
         if !shape.visible {
             return CursorLookup::Hidden;
         }
+        // Standard OS cursors are rendered natively via `LoadCursorW` so they always match
+        // the local Windows DPI & theme at 0 ms with zero bitmap scaling distortion.
+        if let Some(kind) = shape.system_cursor {
+            if let Some(hcursor) = load_system_cursor(kind) {
+                return CursorLookup::Handle(hcursor);
+            }
+        }
         let clamped = if scale.is_finite() {
             scale.clamp(0.25, 2.5)
         } else {
@@ -461,6 +470,28 @@ impl Drop for WindowsCursorCache {
     }
 }
 
+fn load_system_cursor(kind: SystemCursorKind) -> Option<HCURSOR> {
+    let idc = match kind {
+        SystemCursorKind::Arrow => IDC_ARROW,
+        SystemCursorKind::IBeam => IDC_IBEAM,
+        SystemCursorKind::Hand => IDC_HAND,
+        SystemCursorKind::Wait => IDC_WAIT,
+        SystemCursorKind::AppStarting => IDC_APPSTARTING,
+        SystemCursorKind::Cross => IDC_CROSS,
+        SystemCursorKind::SizeAll => IDC_SIZEALL,
+        SystemCursorKind::SizeNwSe => IDC_SIZENWSE,
+        SystemCursorKind::SizeNeSw => IDC_SIZENESW,
+        SystemCursorKind::SizeWe => IDC_SIZEWE,
+        SystemCursorKind::SizeNs => IDC_SIZENS,
+        SystemCursorKind::No => IDC_NO,
+        SystemCursorKind::Help => IDC_HELP,
+        SystemCursorKind::UpArrow => IDC_UPARROW,
+    };
+    unsafe { LoadCursorW(None, idc) }
+        .ok()
+        .filter(|h| !h.is_invalid())
+}
+
 fn resample_cursor_rgba(
     shape: &CursorShapeUpdate,
     scale: f32,
@@ -471,18 +502,22 @@ fn resample_cursor_rgba(
         return None;
     }
 
+    let sys_cursor_px = (unsafe { GetSystemMetrics(SM_CXCURSOR) }).clamp(24, 96) as f32;
+    let min_dim = (sys_cursor_px * 0.5).clamp(16.0, 32.0);
+    let max_dim = (sys_cursor_px * 1.6).clamp(48.0, 96.0);
     let raw_dw = (src_w as f32 * scale).round();
     let raw_dh = (src_h as f32 * scale).round();
-    // Enforce sensible Windows pointer floor/ceiling while preserving aspect ratio.
-    let fit_factor = if raw_dw.max(raw_dh) < 16.0 {
-        16.0 / (src_w.max(src_h) as f32)
-    } else if raw_dw.max(raw_dh) > 96.0 {
-        96.0 / (src_w.max(src_h) as f32)
+    // Enforce sensible Windows pointer floor/ceiling relative to local SM_CXCURSOR.
+    let fit_factor = if raw_dw.max(raw_dh) < min_dim {
+        min_dim / (src_w.max(src_h) as f32)
+    } else if raw_dw.max(raw_dh) > max_dim {
+        max_dim / (src_w.max(src_h) as f32)
     } else {
         scale
     };
-    let dst_w = ((src_w as f32 * fit_factor).round() as i32).clamp(1, 96);
-    let dst_h = ((src_h as f32 * fit_factor).round() as i32).clamp(1, 96);
+    let max_i32 = max_dim.round() as i32;
+    let dst_w = ((src_w as f32 * fit_factor).round() as i32).clamp(1, max_i32);
+    let dst_h = ((src_h as f32 * fit_factor).round() as i32).clamp(1, max_i32);
     let hx = ((f32::from(shape.hotspot_x.max(0)) * (dst_w as f32 / src_w as f32)).round() as i32)
         .clamp(0, dst_w - 1) as u32;
     let hy = ((f32::from(shape.hotspot_y.max(0)) * (dst_h as f32 / src_h as f32)).round() as i32)
@@ -597,6 +632,8 @@ mod tests {
             hotspot_y: 8,
             visible: true,
             rgba32: vec![0xff; 64 * 64 * 4],
+            system_cursor: None,
+            host_dpi_scale_pct: 100,
         };
         let (w, h, hx, hy, rgba) = resample_cursor_rgba(&shape, 0.5).expect("resample cursor");
         assert_eq!((w, h), (32, 32));

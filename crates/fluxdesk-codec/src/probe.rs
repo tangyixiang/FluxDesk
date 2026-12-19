@@ -16,8 +16,8 @@ use crate::bitstream::{
 };
 use crate::{DecoderConfig, EncoderConfig, create_decoder, create_encoder};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 5;
-const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(8);
+pub const CACHE_SCHEMA_VERSION: u32 = 7;
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(12);
 const SMOKE_ENCODE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +30,8 @@ pub struct CodecCapabilityCache {
     pub driver_version: String,
     pub encoders: Vec<CodecCapability>,
     pub decoders: Vec<CodecCapability>,
+    #[serde(default)]
+    pub probe_diagnostics: Vec<String>,
 }
 
 struct EnvFingerprint {
@@ -56,6 +58,7 @@ pub fn parse_backend_name(raw: &str) -> Option<MediaBackend> {
         "nvenc" | "ffmpeg_nvenc" => Some(MediaBackend::FfmpegNvenc),
         "amf" | "ffmpeg_amf" => Some(MediaBackend::FfmpegAmf),
         "qsv" | "ffmpeg_qsv" => Some(MediaBackend::FfmpegQsv),
+        "mf" | "mft" | "ffmpeg_mf" => Some(MediaBackend::FfmpegMf),
         "openh264" | "ffmpeg_openh264" => Some(MediaBackend::FfmpegOpenH264),
         "vpx" | "vp9" | "ffmpeg_vpx" => Some(MediaBackend::FfmpegVpx),
         "d3d11va" | "ffmpeg_d3d11va" => Some(MediaBackend::FfmpegD3d11va),
@@ -70,6 +73,7 @@ pub fn backend_cli_name(backend: MediaBackend) -> &'static str {
         MediaBackend::FfmpegNvenc => "ffmpeg_nvenc",
         MediaBackend::FfmpegAmf => "ffmpeg_amf",
         MediaBackend::FfmpegQsv => "ffmpeg_qsv",
+        MediaBackend::FfmpegMf => "ffmpeg_mf",
         MediaBackend::FfmpegOpenH264 => "ffmpeg_openh264",
         MediaBackend::FfmpegVpx => "ffmpeg_vpx",
         MediaBackend::FfmpegD3d11va => "ffmpeg_d3d11va",
@@ -158,8 +162,9 @@ pub fn load_or_probe_capabilities(cache_path_override: Option<&Path>) -> CodecCa
 /// Run real 1-frame smoke tests in the current process without reading or writing cache.
 pub fn run_probe_in_process_no_cache(backend_filter: Option<MediaBackend>) -> CodecCapabilityCache {
     let env_fp = gather_env_fingerprint();
-    let encoders = probe_encoders_live(&env_fp, backend_filter);
-    let decoders = probe_decoders_live(backend_filter);
+    let mut diagnostics = Vec::new();
+    let encoders = probe_encoders_live(&env_fp, backend_filter, &mut diagnostics);
+    let decoders = probe_decoders_live(backend_filter, &mut diagnostics);
     CodecCapabilityCache {
         schema_version: CACHE_SCHEMA_VERSION,
         fingerprint: env_fp.fingerprint,
@@ -169,6 +174,7 @@ pub fn run_probe_in_process_no_cache(backend_filter: Option<MediaBackend>) -> Co
         driver_version: env_fp.driver_version,
         encoders,
         decoders,
+        probe_diagnostics: diagnostics,
     }
 }
 
@@ -252,6 +258,7 @@ fn probe_with_isolation(env_fp: &EnvFingerprint) -> CodecCapabilityCache {
     warn!("full codec probe subprocess failed/crashed; isolating backends individually");
     let mut encoders = Vec::new();
     let mut decoders = Vec::new();
+    let mut diagnostics = Vec::new();
     for &backend in all_platform_backends() {
         let part_file = tmp_dir.join(format!(
             "fluxdesk-probe-{}-{}.json",
@@ -262,12 +269,12 @@ fn probe_with_isolation(env_fp: &EnvFingerprint) -> CodecCapabilityCache {
             Ok(part) => {
                 encoders.extend(part.encoders);
                 decoders.extend(part.decoders);
+                diagnostics.extend(part.probe_diagnostics);
             }
             Err(err) => {
-                warn!(
-                    "isolated probe for {:?} crashed or failed ({err:#}); marking unavailable",
-                    backend
-                );
+                let msg = format!("{backend:?}: isolated probe crashed/failed ({err:#})");
+                warn!("{msg}");
+                diagnostics.push(msg);
             }
         }
         let _ = std::fs::remove_file(&part_file);
@@ -285,6 +292,7 @@ fn probe_with_isolation(env_fp: &EnvFingerprint) -> CodecCapabilityCache {
         driver_version: env_fp.driver_version.clone(),
         encoders,
         decoders,
+        probe_diagnostics: diagnostics,
     }
 }
 
@@ -361,6 +369,7 @@ fn all_platform_backends() -> &'static [MediaBackend] {
             MediaBackend::FfmpegNvenc,
             MediaBackend::FfmpegAmf,
             MediaBackend::FfmpegQsv,
+            MediaBackend::FfmpegMf,
             MediaBackend::FfmpegOpenH264,
             MediaBackend::FfmpegVpx,
             MediaBackend::FfmpegD3d11va,
@@ -388,21 +397,35 @@ fn gather_env_fingerprint() -> EnvFingerprint {
         .unwrap_or((1920, 1080));
 
     #[cfg(target_os = "windows")]
-    let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) =
-        match crate::windows::query_primary_gpu_info() {
-            Some(info) => (
-                info.description,
-                info.vendor_id,
-                info.device_id,
-                info.driver_version,
-            ),
-            None => (
+    let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = {
+        let gpus = crate::windows::enumerate_hardware_gpus();
+        if gpus.is_empty() {
+            (
                 "Unknown Windows GPU".to_string(),
                 "0x0000".to_string(),
                 "0x0000".to_string(),
                 "0.0.0.0".to_string(),
-            ),
-        };
+            )
+        } else {
+            let desc = gpus
+                .iter()
+                .map(|g| g.description.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let first = &gpus[0];
+            let all_drivers = gpus
+                .iter()
+                .map(|g| format!("{}:{}:{}", g.vendor_id, g.device_id, g.driver_version))
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                desc,
+                first.vendor_id.clone(),
+                first.device_id.clone(),
+                all_drivers,
+            )
+        }
+    };
 
     #[cfg(target_os = "macos")]
     let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = {
@@ -469,6 +492,8 @@ fn encoder_candidates() -> &'static [(VideoCodec, MediaBackend, bool, u8)] {
             (VideoCodec::H264, MediaBackend::FfmpegNvenc, true, 20),
             (VideoCodec::H264, MediaBackend::FfmpegAmf, true, 22),
             (VideoCodec::H264, MediaBackend::FfmpegQsv, true, 24),
+            (VideoCodec::Hevc, MediaBackend::FfmpegMf, true, 30),
+            (VideoCodec::H264, MediaBackend::FfmpegMf, true, 35),
             (VideoCodec::H264, MediaBackend::FfmpegOpenH264, false, 90),
             (VideoCodec::Vp9, MediaBackend::FfmpegVpx, false, 95),
         ]
@@ -513,8 +538,9 @@ fn decoder_candidates() -> &'static [(VideoCodec, MediaBackend, bool, u8)] {
 fn probe_encoders_live(
     env_fp: &EnvFingerprint,
     backend_filter: Option<MediaBackend>,
+    diagnostics: &mut Vec<String>,
 ) -> Vec<CodecCapability> {
-    let mut caps = Vec::new();
+    let mut caps: Vec<CodecCapability> = Vec::new();
     let pw = (env_fp.primary_width & !1).max(2);
     let ph = (env_fp.primary_height & !1).max(2);
 
@@ -522,7 +548,20 @@ fn probe_encoders_live(
         if backend_filter.is_some_and(|f| f != backend) {
             continue;
         }
-        if !smoke_test_encoder(codec, backend, 1920, 1080) {
+        // FfmpegMf is strictly a fallback for GPUs whose native hardware encoder (NVENC/AMF/QSV)
+        // failed; skip probing vendor MFTs when a native hardware encoder already passed for this codec.
+        if backend == MediaBackend::FfmpegMf
+            && backend_filter.is_none()
+            && caps
+                .iter()
+                .any(|c| c.codec == codec && c.is_hardware && c.backend != MediaBackend::FfmpegMf)
+        {
+            continue;
+        }
+        if let Err(reason) = smoke_test_encoder(codec, backend, 1920, 1080, false) {
+            if is_hardware {
+                diagnostics.push(format!("{codec:?}/{backend:?}: {reason}"));
+            }
             continue;
         }
 
@@ -543,7 +582,7 @@ fn probe_encoders_live(
             if tw <= max_w && th <= max_h {
                 continue;
             }
-            if smoke_test_encoder(codec, backend, tw, th)
+            if smoke_test_encoder(codec, backend, tw, th, false).is_ok()
                 && (u64::from(tw) * u64::from(th)) >= (u64::from(max_w) * u64::from(max_h))
             {
                 max_w = tw;
@@ -551,10 +590,13 @@ fn probe_encoders_live(
             }
         }
 
+        let supports_yuv444 = backend == MediaBackend::FfmpegNvenc
+            && smoke_test_encoder(codec, backend, 1920, 1080, true).is_ok();
+
         let max_fps = if is_hardware { 60 } else { 30 };
         info!(
-            "probe encoder passed: {:?} ({:?}) max={}x{}@{}fps",
-            codec, backend, max_w, max_h, max_fps
+            "probe encoder passed: {:?} ({:?}) max={}x{}@{}fps yuv444={}",
+            codec, backend, max_w, max_h, max_fps, supports_yuv444
         );
         caps.push(CodecCapability {
             codec,
@@ -564,13 +606,17 @@ fn probe_encoders_live(
             max_height: max_h,
             max_fps,
             priority,
+            supports_yuv444,
         });
     }
     caps
 }
 
-fn probe_decoders_live(backend_filter: Option<MediaBackend>) -> Vec<CodecCapability> {
-    let mut caps = Vec::new();
+fn probe_decoders_live(
+    backend_filter: Option<MediaBackend>,
+    diagnostics: &mut Vec<String>,
+) -> Vec<CodecCapability> {
+    let mut caps: Vec<CodecCapability> = Vec::new();
     for &(codec, backend, is_hardware, priority) in decoder_candidates() {
         if backend_filter.is_some_and(|f| f != backend) {
             continue;
@@ -580,11 +626,17 @@ fn probe_decoders_live(backend_filter: Option<MediaBackend>) -> Vec<CodecCapabil
                 if smoke_test_decoder_clip(codec, backend, 1920, 1080, PROBE_CLIP_H264_1080P) {
                     (3840, 2160)
                 } else {
+                    if is_hardware {
+                        diagnostics.push(format!("decode {codec:?}/{backend:?}: failed 1080p smoke clip"));
+                    }
                     continue;
                 }
             }
             VideoCodec::Hevc => {
                 if !smoke_test_decoder_clip(codec, backend, 1920, 1080, PROBE_CLIP_HEVC_1080P) {
+                    if is_hardware {
+                        diagnostics.push(format!("decode {codec:?}/{backend:?}: failed 1080p smoke clip"));
+                    }
                     continue;
                 }
                 if smoke_test_decoder_clip(codec, backend, 3840, 2160, PROBE_CLIP_HEVC_4K) {
@@ -603,9 +655,12 @@ fn probe_decoders_live(backend_filter: Option<MediaBackend>) -> Vec<CodecCapabil
         };
 
         let max_fps = if is_hardware { 60 } else { 30 };
+        // FFmpeg software H.264/HEVC decoders natively decode YUV 4:4:4; D3D11VA does not.
+        let supports_yuv444 =
+            backend == MediaBackend::FfmpegSw && matches!(codec, VideoCodec::H264 | VideoCodec::Hevc);
         info!(
-            "probe decoder passed: {:?} ({:?}) max={}x{}",
-            codec, backend, max_w, max_h
+            "probe decoder passed: {:?} ({:?}) max={}x{} yuv444={}",
+            codec, backend, max_w, max_h, supports_yuv444
         );
         caps.push(CodecCapability {
             codec,
@@ -615,12 +670,19 @@ fn probe_decoders_live(backend_filter: Option<MediaBackend>) -> Vec<CodecCapabil
             max_height: max_h,
             max_fps,
             priority,
+            supports_yuv444,
         });
     }
     caps
 }
 
-fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, height: u32) -> bool {
+fn smoke_test_encoder(
+    codec: VideoCodec,
+    backend: MediaBackend,
+    width: u32,
+    height: u32,
+    yuv444: bool,
+) -> std::result::Result<(), String> {
     let mut enc = match create_encoder(EncoderConfig {
         codec,
         backend,
@@ -629,18 +691,14 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
         fps: 60,
         bitrate_kbps: 8_000,
         hdr: false,
+        yuv444,
     }) {
         Ok(enc) => enc,
         Err(err) => {
-            warn!(
-                "probe encoder create failed: {:?} ({:?}) {}x{}: {}",
-                codec, backend, width, height, err
-            );
-            eprintln!(
-                "probe encoder create failed: {:?} ({:?}) {}x{}: {}",
-                codec, backend, width, height, err
-            );
-            return false;
+            let msg = format!("create failed {}x{} yuv444={}: {}", width, height, yuv444, err);
+            warn!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+            eprintln!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+            return Err(msg);
         }
     };
 
@@ -649,15 +707,10 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
     let mut packet = match enc.encode(&frame, true) {
         Ok(p) => p,
         Err(err) => {
-            warn!(
-                "probe encoder encode failed: {:?} ({:?}) {}x{}: {}",
-                codec, backend, width, height, err
-            );
-            eprintln!(
-                "probe encoder encode failed: {:?} ({:?}) {}x{}: {}",
-                codec, backend, width, height, err
-            );
-            return false;
+            let msg = format!("encode failed {}x{}: {}", width, height, err);
+            warn!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+            eprintln!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+            return Err(msg);
         }
     };
     let mut pumped_second = false;
@@ -669,8 +722,6 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
                 break;
             }
             Ok(None) => {
-                // Some hardware encoders (e.g. AMD AMF UVE) hold 1 frame in their pipeline
-                // until the next frame arrives.
                 if !pumped_second && start.elapsed() >= Duration::from_millis(30) {
                     pumped_second = true;
                     let frame2 = make_solid_bgra_frame(width, height, 16_667);
@@ -681,52 +732,42 @@ fn smoke_test_encoder(codec: VideoCodec, backend: MediaBackend, width: u32, heig
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            let msg = format!(
-                                "probe encoder second-frame pump failed: {:?} ({:?}) {}x{}: {}",
-                                codec, backend, width, height, err
-                            );
-                            warn!("{msg}");
-                            eprintln!("{msg}");
-                            return false;
+                            let msg = format!("second-frame pump failed {}x{}: {}", width, height, err);
+                            warn!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+                            eprintln!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+                            return Err(msg);
                         }
                     }
                 }
             }
             Err(err) => {
-                let msg = format!(
-                    "probe encoder drain failed: {:?} ({:?}) {}x{}: {}",
-                    codec, backend, width, height, err
-                );
-                warn!("{msg}");
-                eprintln!("{msg}");
-                return false;
+                let msg = format!("drain failed {}x{}: {}", width, height, err);
+                warn!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+                eprintln!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+                return Err(msg);
             }
         }
     }
     let Some(pkt) = packet else {
-        let msg = format!(
-            "probe encoder timed out without packet: {:?} ({:?}) {}x{}",
-            codec, backend, width, height
-        );
-        warn!("{msg}");
-        eprintln!("{msg}");
-        return false;
+        let msg = format!("timed out without packet {}x{}", width, height);
+        warn!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+        eprintln!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+        return Err(msg);
     };
     let valid = pkt.is_keyframe && validate_keyframe_bitstream(codec, &pkt.data);
     if !valid {
         let msg = format!(
-            "probe encoder produced invalid/non-keyframe packet: {:?} ({:?}) {}x{} is_keyframe={} bytes={}",
-            codec,
-            backend,
+            "invalid/non-keyframe packet {}x{} is_keyframe={} bytes={}",
             width,
             height,
             pkt.is_keyframe,
             pkt.data.len()
         );
-        warn!("{msg}");
-        eprintln!("{msg}");
+        warn!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+        eprintln!("probe encoder {:?} ({:?}): {}", codec, backend, msg);
+        return Err(msg);
     }
-    valid
+    Ok(())
 }
 
 fn smoke_test_decoder_clip(
@@ -742,6 +783,7 @@ fn smoke_test_decoder_clip(
         width,
         height,
         hdr: false,
+        yuv444: false,
     }) else {
         return false;
     };
@@ -761,6 +803,7 @@ fn smoke_test_vp9_decoder(backend: MediaBackend) -> bool {
         fps: 30,
         bitrate_kbps: 1_500,
         hdr: false,
+        yuv444: false,
     }) else {
         return false;
     };
@@ -804,6 +847,7 @@ mod tests {
             max_height: 1080,
             max_fps: 30,
             priority: 90,
+            supports_yuv444: false,
         }
     }
 
@@ -818,6 +862,7 @@ mod tests {
             driver_version: "31.0".to_string(),
             encoders: vec![dummy_sw_cap(VideoCodec::H264, MediaBackend::FfmpegOpenH264)],
             decoders: vec![dummy_sw_cap(VideoCodec::H264, MediaBackend::FfmpegSw)],
+            probe_diagnostics: Vec::new(),
         };
         assert!(!is_cache_usable(&cache, "fp1"));
 
@@ -835,6 +880,7 @@ mod tests {
             max_height: 2160,
             max_fps: 60,
             priority: 20,
+            supports_yuv444: false,
         });
         if cfg!(target_os = "windows") {
             assert!(!is_cache_usable(&cache, "fp1"));
@@ -849,6 +895,7 @@ mod tests {
             max_height: 2160,
             max_fps: 60,
             priority: 10,
+            supports_yuv444: true,
         });
         assert!(is_cache_usable(&cache, "fp1"));
         assert!(should_persist_cache(&cache));

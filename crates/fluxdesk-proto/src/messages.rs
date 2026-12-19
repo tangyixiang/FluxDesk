@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,6 +50,7 @@ pub enum MediaBackend {
     FfmpegNvenc,
     FfmpegAmf,
     FfmpegQsv,
+    FfmpegMf,
     FfmpegOpenH264,
     FfmpegVpx,
     // Client decode backends
@@ -68,6 +69,8 @@ pub struct CodecCapability {
     pub max_height: u32,
     pub max_fps: u16,
     pub priority: u8,
+    #[serde(default)]
+    pub supports_yuv444: bool,
 }
 
 /// Node media capabilities with strictly separated encoder and decoder tables.
@@ -92,6 +95,10 @@ impl Default for MediaCapabilities {
     }
 }
 
+fn default_dpi_scale_pct() -> u16 {
+    100
+}
+
 /// Negotiated single-tier streaming profile decoupling capture size from encode size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamProfile {
@@ -106,6 +113,10 @@ pub struct StreamProfile {
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hdr: bool,
+    #[serde(default)]
+    pub yuv444: bool,
+    #[serde(default = "default_dpi_scale_pct")]
+    pub host_dpi_scale_pct: u16,
     pub audio_opus_frame_ms: u8,
     pub mtu: u16,
 }
@@ -166,6 +177,12 @@ pub struct StreamRequestSpec {
     pub use_virtual_display: bool,
     pub enable_clipboard_sync: bool,
     pub enable_audio: bool,
+    #[serde(default)]
+    pub match_client_resolution: bool,
+    #[serde(default)]
+    pub client_viewport_width: Option<u32>,
+    #[serde(default)]
+    pub client_viewport_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +225,26 @@ pub enum InputEvent {
     },
 }
 
+/// Standard OS cursor semantic identifier so standard pointers render natively at local DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemCursorKind {
+    Arrow,
+    IBeam,
+    Wait,
+    Cross,
+    UpArrow,
+    SizeNwSe,
+    SizeNeSw,
+    SizeWe,
+    SizeNs,
+    SizeAll,
+    No,
+    Hand,
+    AppStarting,
+    Help,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorShapeUpdate {
     pub shape_hash: u64,
@@ -217,6 +254,10 @@ pub struct CursorShapeUpdate {
     pub hotspot_y: i16,
     pub visible: bool,
     pub rgba32: Vec<u8>,
+    #[serde(default)]
+    pub system_cursor: Option<SystemCursorKind>,
+    #[serde(default = "default_dpi_scale_pct")]
+    pub host_dpi_scale_pct: u16,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -297,6 +338,9 @@ pub enum ControlMessage {
         active_profile: StreamProfile,
         available_tiers: usize,
         virtual_display_id: Option<String>,
+        media_port: u16,
+        media_token: u64,
+        media_key: [u8; 32],
     },
     StreamFailed {
         session_id: String,
@@ -393,5 +437,12 @@ pub enum ControlMessage {
     },
     InputBlockedByUipi {
         active: bool,
+    },
+    RequestDisplayMatch {
+        width: u32,
+        height: u32,
+    },
+    SwitchYuv444 {
+        enable: bool,
     },
 }

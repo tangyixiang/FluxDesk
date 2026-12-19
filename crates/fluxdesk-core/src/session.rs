@@ -16,8 +16,7 @@ use crate::config::{AppConfig, StreamPreset, TransportMode};
 use crate::control::{TransferRecord, spawn_clipboard_watcher};
 use crate::discovery::DeviceSnapshot;
 use crate::mux::{
-    QuicPathProfile, UnifiedQuicSession, connect_quic_session, send_file_on_quic_conn,
-    send_file_over_quic,
+    ClientMediaChannel, ControlSession, connect_control_session, send_file_over_tcp,
 };
 use crate::pipeline::{
     ClientPipelineParams, CursorShapeSink, DecodedFrameSink, LiveStreamHudStats, StreamPhase,
@@ -34,7 +33,7 @@ pub struct PendingPairRequest {
     pub pin: String,
 }
 
-/// Holds live resources for an active single-port QUIC remote desktop session and enforces RAII teardown.
+/// Holds live resources for an active v4 (mTLS-TCP control + AEAD UDP media) remote desktop session.
 pub struct ActiveStreamSession {
     pub device_id: String,
     pub device_name: String,
@@ -48,9 +47,7 @@ pub struct ActiveStreamSession {
     pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
     pub ui_state: watch::Receiver<StreamUiState>,
     pub audio_muted: Arc<AtomicBool>,
-    quic_connection: quinn::Connection,
     _stream_guard: ForwardSessionGuard,
-    quic_endpoint: Option<quinn::Endpoint>,
     clipboard_task: Option<tokio::task::JoinHandle<()>>,
     media_task: Option<tokio::task::JoinHandle<()>>,
     active_sessions: Arc<Mutex<usize>>,
@@ -76,24 +73,20 @@ impl ActiveStreamSession {
         self.audio_muted.load(Ordering::Relaxed)
     }
 
-    /// Gracefully signal `EndStream` over QUIC Stream 0 and wait briefly for the pipeline
-    /// to flush before tearing down the endpoint, ensuring clean host teardown on reconnects.
+    /// Gracefully signal `EndStream` over mTLS-TCP and wait briefly for flush before teardown.
     pub async fn close(&mut self) {
         self.ended.store(true, Ordering::Relaxed);
         let _ = self.ctrl_cmd_tx.send(ControlMessage::EndStream {
             session_id: self.session_id.clone(),
         });
         if let Some(mut task) = self.media_task.take() {
-            match tokio::time::timeout(std::time::Duration::from_millis(80), &mut task).await {
+            match tokio::time::timeout(Duration::from_millis(80), &mut task).await {
                 Ok(_) => {}
                 Err(_) => task.abort(),
             }
         }
         if let Some(task) = self.clipboard_task.take() {
             task.abort();
-        }
-        if let Some(ep) = self.quic_endpoint.take() {
-            ep.close(0u32.into(), b"session closed");
         }
         if !self.session_released {
             self.session_released = true;
@@ -103,21 +96,16 @@ impl ActiveStreamSession {
         }
     }
 
-    /// Update displayed route transparently when EasyTier upgrades Relay -> P2P without
-    /// interrupting the existing QUIC connection.
+    /// Update displayed route transparently when EasyTier upgrades Relay -> P2P.
     pub fn update_observed_route(&mut self, route: RouteKind) {
-        if self.endpoint.is_wan_tunnel && matches!(route, RouteKind::EasyTierP2p | RouteKind::EasyTierRelay) {
+        if self.endpoint.is_wan_tunnel
+            && matches!(route, RouteKind::EasyTierP2p | RouteKind::EasyTierRelay)
+        {
             self.endpoint.route = route;
             if let Ok(mut hud) = self.hud_stats.lock() {
                 hud.route = Some(route);
             }
         }
-    }
-
-    /// Clone the underlying QUIC connection handle so in-stream drag-and-drop file transfers
-    /// multiplex onto Stream 2+ without opening a redundant connection.
-    pub fn quic_connection_clone(&self) -> quinn::Connection {
-        self.quic_connection.clone()
     }
 
     pub fn send_input(&self, event: InputEvent) {
@@ -138,25 +126,6 @@ impl ActiveStreamSession {
     pub fn snapshot_ui_state(&self) -> StreamUiState {
         self.ui_state.borrow().clone()
     }
-
-    /// Send a file over Stream 2+ of this live QUIC connection paced to <= 20% video budget.
-    pub async fn send_file_on_session<F>(
-        &self,
-        file_path: &Path,
-        on_progress: F,
-    ) -> Result<TransferRecord>
-    where
-        F: FnMut(TransferRecord),
-    {
-        send_file_on_quic_conn(
-            &self.quic_connection,
-            file_path,
-            &self.device_name,
-            self.negotiated.bitrate_kbps,
-            on_progress,
-        )
-        .await
-    }
 }
 
 impl Drop for ActiveStreamSession {
@@ -171,9 +140,6 @@ impl Drop for ActiveStreamSession {
         if let Some(task) = self.clipboard_task.take() {
             task.abort();
         }
-        if let Some(ep) = self.quic_endpoint.take() {
-            ep.close(0u32.into(), b"session closed");
-        }
         if !self.session_released {
             self.session_released = true;
             if let Ok(mut count) = self.active_sessions.lock() {
@@ -183,7 +149,7 @@ impl Drop for ActiveStreamSession {
     }
 }
 
-/// Pair with a remote peer over unified single-port QUIC (mTLS + Stream 0).
+/// Pair with a remote peer over mTLS-TCP control channel.
 pub async fn pair_with_peer(
     identity: &DeviceIdentity,
     device: &DeviceSnapshot,
@@ -191,12 +157,13 @@ pub async fn pair_with_peer(
     local_caps: NodeCapabilities,
     forward_backend: Option<Arc<Mutex<dyn PortForwardBackend>>>,
 ) -> Result<()> {
-    let (_guard, _ep, mut sess, _endpoint) = connect_quic_parallel(
+    let (_guard, mut sess, _endpoint) = connect_transport_parallel(
         identity,
         device,
         cfg,
         local_caps.clone(),
         forward_backend,
+        false,
     )
     .await?;
 
@@ -226,7 +193,8 @@ pub async fn pair_with_peer(
     }
 }
 
-/// Open a single-port unified QUIC streaming session with parallel LAN (<=80ms) vs EasyTier probing.
+/// Open a v4 remote desktop streaming session (mTLS-TCP control + AEAD native UDP media)
+/// with parallel LAN (<=80ms) vs EasyTier probing.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_stream_session(
     identity: &DeviceIdentity,
@@ -239,18 +207,27 @@ pub async fn start_stream_session(
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
 ) -> Result<ActiveStreamSession> {
-    let (stream_guard, quic_endpoint, mut quic_session, endpoint) = connect_quic_parallel(
+    let (stream_guard, mut control_session, mut endpoint) = connect_transport_parallel(
         identity,
         device,
         cfg,
         local_caps.clone(),
-        forward_backend,
+        forward_backend.clone(),
+        true,
     )
     .await?;
 
+    let local_primary_display = local_caps
+        .displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| local_caps.displays.first());
+    let client_vp_w = local_primary_display.map(|d| d.width);
+    let client_vp_h = local_primary_display.map(|d| d.height);
+
     let session_id = uuid::Uuid::new_v4().to_string();
     let preferred_codec = parse_codec_preference(&preset.video_codec);
-    quic_session
+    control_session
         .send_control(&ControlMessage::PrepareStream {
             session_id: session_id.clone(),
             spec: StreamRequestSpec {
@@ -266,24 +243,64 @@ pub async fn start_stream_session(
                 use_virtual_display: cfg.host.auto_virtual_display,
                 enable_clipboard_sync: preset.clipboard_sync,
                 enable_audio: preset.enable_audio,
+                match_client_resolution: preset.match_client_resolution && preset.width.is_none(),
+                client_viewport_width: client_vp_w,
+                client_viewport_height: client_vp_h,
             },
             client_decoders: local_caps.media.decoders.clone(),
             prefer_compat_mode: cfg.host.compat_mode,
         })
         .await?;
 
-    let (session_epoch, negotiated, available_tiers) = match quic_session.recv_control().await? {
-        ControlMessage::StreamReady {
-            session_epoch,
-            active_profile,
-            available_tiers,
-            ..
-        } => (session_epoch, active_profile, available_tiers),
-        ControlMessage::StreamFailed { reason, .. } => {
-            bail!("remote host failed to prepare stream: {reason}");
+    let (session_epoch, negotiated, available_tiers, media_port, media_token, media_key) =
+        match control_session.recv_control().await? {
+            ControlMessage::StreamReady {
+                session_epoch,
+                active_profile,
+                available_tiers,
+                media_port,
+                media_token,
+                media_key,
+                ..
+            } => (
+                session_epoch,
+                active_profile,
+                available_tiers,
+                media_port,
+                media_token,
+                media_key,
+            ),
+            ControlMessage::StreamFailed { reason, .. } => {
+                bail!("remote host failed to prepare stream: {reason}");
+            }
+            other => bail!("unexpected response to PrepareStream: {other:?}"),
+        };
+
+    // Resolve UDP media destination (same port on LAN IP, or EasyTier local UDP forward).
+    let media_addr: SocketAddr = if !endpoint.is_wan_tunnel {
+        let mut ctrl_sa: SocketAddr = endpoint.control_addr.parse()?;
+        if media_port != 0 {
+            ctrl_sa.set_port(media_port);
         }
-        other => bail!("unexpected response to PrepareStream: {other:?}"),
+        endpoint.media_addr = ctrl_sa.to_string();
+        ctrl_sa
+    } else {
+        endpoint
+            .media_addr
+            .parse()
+            .with_context(|| format!("invalid EasyTier local UDP media addr {}", endpoint.media_addr))?
     };
+
+    let media_channel = ClientMediaChannel::connect(media_addr, media_token, media_key).await?;
+    let init_rtt = media_channel
+        .handshake(Duration::from_secs(4))
+        .await
+        .with_context(|| format!("UDP media handshake failed ({media_addr})"))?;
+    info!(
+        "UDP media plane connected to {} (rtt={:.1}ms)",
+        media_addr,
+        init_rtt.as_secs_f32() * 1000.0
+    );
 
     if let Ok(mut count) = active_sessions.lock() {
         *count += 1;
@@ -311,11 +328,12 @@ pub async fn start_stream_session(
         available_tiers,
         &negotiated,
     ));
-    let remote_displays = quic_session.peer_capabilities.displays.clone();
-    let remote_virtual_display_supported = quic_session.peer_capabilities.virtual_display_supported;
-    let quic_connection = quic_session.connection.clone();
+    let remote_displays = control_session.peer_capabilities.displays.clone();
+    let remote_virtual_display_supported =
+        control_session.peer_capabilities.virtual_display_supported;
     let media_task = spawn_client_media_pipeline(
-        quic_session,
+        control_session,
+        media_channel,
         ClientPipelineParams::new(
             negotiated.clone(),
             session_epoch,
@@ -336,13 +354,14 @@ pub async fn start_stream_session(
     );
 
     info!(
-        "unified QUIC stream active with {} via {:?} ({:?} {}x{}@{})",
+        "v4 TCP+UDP stream active with {} via {:?} ({:?} {}x{}@{} yuv444={})",
         device.hostname,
         endpoint.route,
         negotiated.codec,
         negotiated.encode_width,
         negotiated.encode_height,
-        negotiated.fps
+        negotiated.fps,
+        negotiated.yuv444
     );
 
     Ok(ActiveStreamSession {
@@ -358,9 +377,7 @@ pub async fn start_stream_session(
         hud_stats,
         ui_state: ui_state_rx,
         audio_muted,
-        quic_connection,
         _stream_guard: stream_guard,
-        quic_endpoint: Some(quic_endpoint),
         clipboard_task,
         media_task: Some(media_task),
         active_sessions,
@@ -370,9 +387,7 @@ pub async fn start_stream_session(
     })
 }
 
-/// Make-Before-Break promotion from an active EasyTier WAN tunnel to a newly discovered
-/// local LAN direct QUIC path. Probes the LAN address in the background, verifies mTLS,
-/// and resumes the stream session seamlessly so the caller can drop the old EasyTier session.
+/// Make-Before-Break promotion from EasyTier WAN tunnel to newly discovered local LAN direct path.
 #[allow(clippy::too_many_arguments)]
 pub async fn promote_stream_to_lan(
     identity: &DeviceIdentity,
@@ -394,13 +409,13 @@ pub async fn promote_stream_to_lan(
     } else {
         Some(device.device_id.clone())
     };
-    let (quic_endpoint, mut quic_session) = tokio::time::timeout(
+    let mut control_session = tokio::time::timeout(
         Duration::from_millis(800),
-        connect_quic_session(
+        connect_control_session(
             identity,
             expected_peer,
             lan_addr,
-            QuicPathProfile::LanDirect,
+            false,
             local_caps.clone(),
             &cfg.easytier.network_name,
             &cfg.easytier.network_secret,
@@ -410,7 +425,7 @@ pub async fn promote_stream_to_lan(
     .context("LAN direct Make-Before-Break probe timed out")??;
 
     let preferred_codec = parse_codec_preference(&preset.video_codec);
-    quic_session
+    control_session
         .send_control(&ControlMessage::PrepareStream {
             session_id: session_id.to_string(),
             spec: StreamRequestSpec {
@@ -426,31 +441,56 @@ pub async fn promote_stream_to_lan(
                 use_virtual_display: cfg.host.auto_virtual_display,
                 enable_clipboard_sync: preset.clipboard_sync,
                 enable_audio: preset.enable_audio,
+                match_client_resolution: preset.match_client_resolution && preset.width.is_none(),
+                client_viewport_width: None,
+                client_viewport_height: None,
             },
             client_decoders: local_caps.media.decoders.clone(),
             prefer_compat_mode: cfg.host.compat_mode,
         })
         .await?;
 
-    let (session_epoch, negotiated, available_tiers) = match quic_session.recv_control().await? {
-        ControlMessage::StreamReady {
-            session_epoch,
-            active_profile,
-            available_tiers,
-            ..
-        } => (session_epoch, active_profile, available_tiers),
-        ControlMessage::StreamFailed { reason, .. } => {
-            bail!("LAN promotion rejected by host: {reason}");
-        }
-        other => bail!("unexpected response during LAN promotion: {other:?}"),
-    };
+    let (session_epoch, negotiated, available_tiers, media_port, media_token, media_key) =
+        match control_session.recv_control().await? {
+            ControlMessage::StreamReady {
+                session_epoch,
+                active_profile,
+                available_tiers,
+                media_port,
+                media_token,
+                media_key,
+                ..
+            } => (
+                session_epoch,
+                active_profile,
+                available_tiers,
+                media_port,
+                media_token,
+                media_key,
+            ),
+            ControlMessage::StreamFailed { reason, .. } => {
+                bail!("LAN promotion rejected by host: {reason}");
+            }
+            other => bail!("unexpected response during LAN promotion: {other:?}"),
+        };
+
+    let mut media_sa = lan_addr;
+    if media_port != 0 {
+        media_sa.set_port(media_port);
+    }
+    let media_channel = ClientMediaChannel::connect(media_sa, media_token, media_key).await?;
+    media_channel
+        .handshake(Duration::from_secs(2))
+        .await
+        .context("LAN promotion UDP handshake failed")?;
 
     if let Ok(mut count) = active_sessions.lock() {
         *count += 1;
     }
 
     let endpoint = StreamEndpoint {
-        quic_addr: lan_addr.to_string(),
+        control_addr: lan_addr.to_string(),
+        media_addr: media_sa.to_string(),
         route: RouteKind::LanDirect,
         is_wan_tunnel: false,
     };
@@ -476,11 +516,12 @@ pub async fn promote_stream_to_lan(
         available_tiers,
         &negotiated,
     ));
-    let remote_displays = quic_session.peer_capabilities.displays.clone();
-    let remote_virtual_display_supported = quic_session.peer_capabilities.virtual_display_supported;
-    let quic_connection = quic_session.connection.clone();
+    let remote_displays = control_session.peer_capabilities.displays.clone();
+    let remote_virtual_display_supported =
+        control_session.peer_capabilities.virtual_display_supported;
     let media_task = spawn_client_media_pipeline(
-        quic_session,
+        control_session,
+        media_channel,
         ClientPipelineParams::new(
             negotiated.clone(),
             session_epoch,
@@ -518,9 +559,7 @@ pub async fn promote_stream_to_lan(
         hud_stats,
         ui_state: ui_state_rx,
         audio_muted,
-        quic_connection,
         _stream_guard: ForwardSessionGuard::empty(),
-        quic_endpoint: Some(quic_endpoint),
         clipboard_task,
         media_task: Some(media_task),
         active_sessions,
@@ -530,7 +569,7 @@ pub async fn promote_stream_to_lan(
     })
 }
 
-/// Send a file standalone over unified single-port QUIC Stream 2+ (paced <= 20% bandwidth quota).
+/// Send a file over a dedicated background mTLS-TCP connection (paced <= 20% bandwidth quota).
 pub async fn send_file_to_peer<F>(
     identity: &DeviceIdentity,
     device: &DeviceSnapshot,
@@ -543,10 +582,17 @@ pub async fn send_file_to_peer<F>(
 where
     F: FnMut(TransferRecord),
 {
-    let (_guard, _ep, sess, _endpoint) =
-        connect_quic_parallel(identity, device, cfg, local_caps, forward_backend).await?;
-    send_file_over_quic(
-        &sess,
+    let (_guard, mut sess, _endpoint) = connect_transport_parallel(
+        identity,
+        device,
+        cfg,
+        local_caps,
+        forward_backend,
+        false,
+    )
+    .await?;
+    send_file_over_tcp(
+        &mut sess,
         file_path,
         &device.hostname,
         cfg.stream_defaults.bitrate_kbps,
@@ -555,21 +601,16 @@ where
     .await
 }
 
-/// Probe LAN direct (80 ms preference window) vs EasyTier single-UDP forward in parallel.
-/// If LAN completes within 80 ms, locks `RouteKind::LanDirect` without opening an EasyTier forward.
-async fn connect_quic_parallel(
+/// Probe LAN direct (80 ms preference window) vs EasyTier dual TCP+UDP forward in parallel.
+async fn connect_transport_parallel(
     identity: &DeviceIdentity,
     device: &DeviceSnapshot,
     cfg: &AppConfig,
     local_caps: NodeCapabilities,
     forward_backend: Option<Arc<Mutex<dyn PortForwardBackend>>>,
-) -> Result<(
-    ForwardSessionGuard,
-    quinn::Endpoint,
-    UnifiedQuicSession,
-    StreamEndpoint,
-)> {
-    let remote_quic_port = device.quic_port;
+    open_media_udp: bool,
+) -> Result<(ForwardSessionGuard, ControlSession, StreamEndpoint)> {
+    let remote_port = device.quic_port;
     let expected_peer = if device.device_id.starts_with("et-") {
         None
     } else {
@@ -579,7 +620,7 @@ async fn connect_quic_parallel(
         device
             .lan_ipv4
             .as_ref()
-            .and_then(|ip| format!("{ip}:{remote_quic_port}").parse().ok())
+            .and_then(|ip| format!("{ip}:{remote_port}").parse().ok())
     } else {
         None
     };
@@ -589,92 +630,99 @@ async fn connect_quic_parallel(
         && forward_backend.is_some();
 
     if let Some(addr) = lan_addr {
-        let lan_fut = connect_quic_session(
+        let lan_fut = connect_control_session(
             identity,
             expected_peer.clone(),
             addr,
-            QuicPathProfile::LanDirect,
+            false,
             local_caps.clone(),
             &cfg.easytier.network_name,
             &cfg.easytier.network_secret,
         );
 
         if !has_easytier {
-            let (ep, sess) = lan_fut.await?;
+            let sess = lan_fut.await?;
             return Ok((
                 ForwardSessionGuard::empty(),
-                ep,
                 sess,
                 StreamEndpoint {
-                    quic_addr: addr.to_string(),
+                    control_addr: addr.to_string(),
+                    media_addr: addr.to_string(),
                     route: RouteKind::LanDirect,
                     is_wan_tunnel: false,
                 },
             ));
         }
 
-        // Parallel probing: give LAN an 80 ms head-start; if not ready, race EasyTier UDP concurrently.
         tokio::pin!(lan_fut);
         match tokio::time::timeout(LAN_PROBE_RACE_WINDOW, &mut lan_fut).await {
-            Ok(Ok((ep, sess))) => {
+            Ok(Ok(sess)) => {
                 return Ok((
                     ForwardSessionGuard::empty(),
-                    ep,
                     sess,
                     StreamEndpoint {
-                        quic_addr: addr.to_string(),
+                        control_addr: addr.to_string(),
+                        media_addr: addr.to_string(),
                         route: RouteKind::LanDirect,
                         is_wan_tunnel: false,
                     },
                 ));
             }
             Ok(Err(lan_err)) => {
-                warn!("LAN direct probe failed ({lan_err:#}); falling back to EasyTier single-UDP");
+                warn!("LAN direct TCP probe failed ({lan_err:#}); falling back to EasyTier");
             }
             Err(_) => {
-                // LAN did not finish within 80 ms; open EasyTier single UDP forward and race both.
                 if let (Some(vip), Some(backend)) = (&device.virtual_ipv4, forward_backend.clone())
                 {
-                    if let Ok((et_guard, local_udp)) =
-                        ForwardSessionGuard::open_single_udp(backend, vip, remote_quic_port)
-                    {
-                        if let Ok(et_addr) = local_udp.parse::<SocketAddr>() {
-                            let et_fut = connect_quic_session(
+                    let et_open = if open_media_udp {
+                        ForwardSessionGuard::open_dual_control_media(
+                            backend,
+                            vip,
+                            remote_port,
+                            remote_port,
+                        )
+                    } else {
+                        ForwardSessionGuard::open_single_tcp(backend, vip, remote_port)
+                            .map(|(g, tcp)| (g, tcp.clone(), tcp))
+                    };
+                    if let Ok((et_guard, local_tcp, local_udp)) = et_open {
+                        if let Ok(et_tcp_addr) = local_tcp.parse::<SocketAddr>() {
+                            let et_fut = connect_control_session(
                                 identity,
                                 expected_peer.clone(),
-                                et_addr,
-                                QuicPathProfile::EasyTierTunnel,
+                                et_tcp_addr,
+                                true,
                                 local_caps.clone(),
                                 &cfg.easytier.network_name,
                                 &cfg.easytier.network_secret,
                             );
                             tokio::pin!(et_fut);
                             tokio::select! {
-                                Ok((ep, sess)) = &mut lan_fut => {
+                                Ok(sess) = &mut lan_fut => {
                                     drop(et_guard);
                                     return Ok((
                                         ForwardSessionGuard::empty(),
-                                        ep,
                                         sess,
                                         StreamEndpoint {
-                                            quic_addr: addr.to_string(),
+                                            control_addr: addr.to_string(),
+                                            media_addr: addr.to_string(),
                                             route: RouteKind::LanDirect,
                                             is_wan_tunnel: false,
                                         },
                                     ));
                                 }
                                 res = &mut et_fut => {
-                                    let (ep, sess) = res?;
+                                    let sess = res?;
                                     let route = match device.route {
                                         RouteKind::EasyTierP2p => RouteKind::EasyTierP2p,
                                         _ => RouteKind::EasyTierRelay,
                                     };
                                     return Ok((
                                         et_guard,
-                                        ep,
                                         sess,
                                         StreamEndpoint {
-                                            quic_addr: local_udp,
+                                            control_addr: local_tcp,
+                                            media_addr: local_udp,
                                             route,
                                             is_wan_tunnel: true,
                                         },
@@ -684,14 +732,13 @@ async fn connect_quic_parallel(
                         }
                     }
                 }
-                // If EasyTier setup failed, await remaining LAN attempt.
-                let (ep, sess) = lan_fut.await?;
+                let sess = lan_fut.await?;
                 return Ok((
                     ForwardSessionGuard::empty(),
-                    ep,
                     sess,
                     StreamEndpoint {
-                        quic_addr: addr.to_string(),
+                        control_addr: addr.to_string(),
+                        media_addr: addr.to_string(),
                         route: RouteKind::LanDirect,
                         is_wan_tunnel: false,
                     },
@@ -711,15 +758,20 @@ async fn connect_quic_parallel(
         bail!("device {} has no reachable LAN or virtual IP", device.hostname);
     };
     let backend = forward_backend.context("EasyTier is not running")?;
-    let (guard, local_udp) = ForwardSessionGuard::open_single_udp(backend, vip, remote_quic_port)?;
-    let et_addr: SocketAddr = local_udp
+    let (guard, local_tcp, local_udp) = if open_media_udp {
+        ForwardSessionGuard::open_dual_control_media(backend, vip, remote_port, remote_port)?
+    } else {
+        let (g, tcp) = ForwardSessionGuard::open_single_tcp(backend, vip, remote_port)?;
+        (g, tcp.clone(), tcp)
+    };
+    let et_tcp_addr: SocketAddr = local_tcp
         .parse()
-        .with_context(|| format!("invalid EasyTier local UDP address {local_udp}"))?;
-    let (ep, sess) = connect_quic_session(
+        .with_context(|| format!("invalid EasyTier local TCP address {local_tcp}"))?;
+    let sess = connect_control_session(
         identity,
         expected_peer,
-        et_addr,
-        QuicPathProfile::EasyTierTunnel,
+        et_tcp_addr,
+        true,
         local_caps,
         &cfg.easytier.network_name,
         &cfg.easytier.network_secret,
@@ -731,10 +783,10 @@ async fn connect_quic_parallel(
     };
     Ok((
         guard,
-        ep,
         sess,
         StreamEndpoint {
-            quic_addr: local_udp,
+            control_addr: local_tcp,
+            media_addr: local_udp,
             route,
             is_wan_tunnel: true,
         },

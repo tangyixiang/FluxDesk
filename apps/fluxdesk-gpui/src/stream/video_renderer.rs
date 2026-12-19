@@ -123,23 +123,54 @@ struct VSOut {
     float2 uv : TEXCOORD0;
 };
 
+// 5-tap Catmull-Rom Bicubic filter on luma plane for crisp desktop text scaling.
+float sample_bicubic_y(float2 uv, float2 tex_size) {
+    float2 inv_size = 1.0 / max(tex_size, float2(1.0, 1.0));
+    float2 sample_pos = uv * tex_size;
+    float2 tc1 = floor(sample_pos - 0.5) + 0.5;
+    float2 f = sample_pos - tc1;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-4, 1e-4));
+
+    float2 tc0 = clamp((tc1 - 1.0) * inv_size, float2(0.0, 0.0), uv_max);
+    float2 tc3 = clamp((tc1 + 2.0) * inv_size, float2(0.0, 0.0), uv_max);
+    float2 tc12 = clamp((tc1 + offset12) * inv_size, float2(0.0, 0.0), uv_max);
+
+    float s0 = YTex.Sample(LinearClamp, float2(tc12.x, tc0.y)) * (w12.x * w0.y);
+    float s1 = YTex.Sample(LinearClamp, float2(tc0.x, tc12.y)) * (w0.x * w12.y);
+    float s2 = YTex.Sample(LinearClamp, float2(tc12.x, tc12.y)) * (w12.x * w12.y);
+    float s3 = YTex.Sample(LinearClamp, float2(tc3.x, tc12.y)) * (w3.x * w12.y);
+    float s4 = YTex.Sample(LinearClamp, float2(tc12.x, tc3.y)) * (w12.x * w3.y);
+    float wsum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+    return saturate((s0 + s1 + s2 + s3 + s4) / max(wsum, 1e-4));
+}
+
 float4 main(VSOut input) : SV_TARGET {
     float2 uv_clamped = clamp(input.uv, float2(0.0, 0.0), uv_max);
-    float y_raw = YTex.Sample(LinearClamp, uv_clamped);
+    uint tw = 1;
+    uint th = 1;
+    YTex.GetDimensions(tw, th);
+    float2 tex_size = float2((float)tw, (float)th);
+    float y_raw = sample_bicubic_y(uv_clamped, tex_size);
     if (sharpen != 0) {
-        uint tw = 1;
-        uint th = 1;
-        YTex.GetDimensions(tw, th);
-        float2 step_uv = float2(1.0 / max((float)tw, 1.0), 1.0 / max((float)th, 1.0));
+        float2 step_uv = 1.0 / max(tex_size, float2(1.0, 1.0));
         float yn = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(0.0, -step_uv.y), float2(0.0, 0.0), uv_max));
         float ys = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(0.0, step_uv.y), float2(0.0, 0.0), uv_max));
         float yw = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(-step_uv.x, 0.0), float2(0.0, 0.0), uv_max));
         float ye = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(step_uv.x, 0.0), float2(0.0, 0.0), uv_max));
         float ymin = min(y_raw, min(min(yn, ys), min(yw, ye)));
         float ymax = max(y_raw, max(max(yn, ys), max(yw, ye)));
-        float contrast = saturate(min(ymin, 1.0 - ymax) / max(ymax, 1e-3));
-        float lap = y_raw - 0.25 * (yn + ys + yw + ye);
-        y_raw = saturate(y_raw + lap * (0.45 * contrast));
+        float amp = sqrt(saturate(min(ymin, 1.0 - ymax) / max(ymax, 1e-3)));
+        float w = -0.12 * amp;
+        y_raw = saturate((y_raw + w * (yn + ys + yw + ye)) / max(1.0 + 4.0 * w, 1e-3));
     }
     float2 uv_raw = UVTex.Sample(LinearClamp, uv_clamped);
     float y = (is_full_range != 0)
@@ -148,6 +179,87 @@ float4 main(VSOut input) : SV_TARGET {
     float2 uv = (is_full_range != 0)
         ? (uv_raw - float2(0.5, 0.5))
         : ((uv_raw - float2(128.0 / 255.0, 128.0 / 255.0)) * (255.0 / 224.0));
+    float r = y + 1.5748 * uv.y;
+    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+    float b = y + 1.8556 * uv.x;
+    return float4(saturate(float3(r, g, b)), 1.0);
+}
+"#;
+
+    const HLSL_YUV444_TO_RGBA_PS: &str = r#"
+cbuffer VideoParams : register(b0) {
+    float2 uv_scale;
+    float2 uv_max;
+    uint is_full_range;
+    uint sharpen;
+    float2 _pad;
+};
+Texture2D<float> YTex : register(t0);
+Texture2D<float> UTex : register(t1);
+Texture2D<float> VTex : register(t2);
+SamplerState LinearClamp : register(s0);
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+float sample_bicubic_plane(Texture2D<float> tex, float2 uv, float2 tex_size) {
+    float2 inv_size = 1.0 / max(tex_size, float2(1.0, 1.0));
+    float2 sample_pos = uv * tex_size;
+    float2 tc1 = floor(sample_pos - 0.5) + 0.5;
+    float2 f = sample_pos - tc1;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-4, 1e-4));
+
+    float2 tc0 = clamp((tc1 - 1.0) * inv_size, float2(0.0, 0.0), uv_max);
+    float2 tc3 = clamp((tc1 + 2.0) * inv_size, float2(0.0, 0.0), uv_max);
+    float2 tc12 = clamp((tc1 + offset12) * inv_size, float2(0.0, 0.0), uv_max);
+
+    float s0 = tex.Sample(LinearClamp, float2(tc12.x, tc0.y)) * (w12.x * w0.y);
+    float s1 = tex.Sample(LinearClamp, float2(tc0.x, tc12.y)) * (w0.x * w12.y);
+    float s2 = tex.Sample(LinearClamp, float2(tc12.x, tc12.y)) * (w12.x * w12.y);
+    float s3 = tex.Sample(LinearClamp, float2(tc3.x, tc12.y)) * (w3.x * w12.y);
+    float s4 = tex.Sample(LinearClamp, float2(tc12.x, tc3.y)) * (w12.x * w3.y);
+    float wsum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+    return saturate((s0 + s1 + s2 + s3 + s4) / max(wsum, 1e-4));
+}
+
+float4 main(VSOut input) : SV_TARGET {
+    float2 uv_clamped = clamp(input.uv, float2(0.0, 0.0), uv_max);
+    uint tw = 1;
+    uint th = 1;
+    YTex.GetDimensions(tw, th);
+    float2 tex_size = float2((float)tw, (float)th);
+    float y_raw = sample_bicubic_plane(YTex, uv_clamped, tex_size);
+    if (sharpen != 0) {
+        float2 step_uv = 1.0 / max(tex_size, float2(1.0, 1.0));
+        float yn = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(0.0, -step_uv.y), float2(0.0, 0.0), uv_max));
+        float ys = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(0.0, step_uv.y), float2(0.0, 0.0), uv_max));
+        float yw = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(-step_uv.x, 0.0), float2(0.0, 0.0), uv_max));
+        float ye = YTex.Sample(LinearClamp, clamp(uv_clamped + float2(step_uv.x, 0.0), float2(0.0, 0.0), uv_max));
+        float ymin = min(y_raw, min(min(yn, ys), min(yw, ye)));
+        float ymax = max(y_raw, max(max(yn, ys), max(yw, ye)));
+        float amp = sqrt(saturate(min(ymin, 1.0 - ymax) / max(ymax, 1e-3)));
+        float w = -0.15 * amp;
+        y_raw = saturate((y_raw + w * (yn + ys + yw + ye)) / max(1.0 + 4.0 * w, 1e-3));
+    }
+    float u_raw = UTex.Sample(LinearClamp, uv_clamped);
+    float v_raw = VTex.Sample(LinearClamp, uv_clamped);
+    float y = (is_full_range != 0)
+        ? y_raw
+        : saturate((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
+    float2 uv = (is_full_range != 0)
+        ? (float2(u_raw, v_raw) - float2(0.5, 0.5))
+        : ((float2(u_raw, v_raw) - float2(128.0 / 255.0, 128.0 / 255.0)) * (255.0 / 224.0));
     float r = y + 1.5748 * uv.y;
     float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
     float b = y + 1.8556 * uv.x;
@@ -165,10 +277,18 @@ float4 main(VSOut input) : SV_TARGET {
         _pad: [f32; 2],
     }
 
-    pub(crate) fn compile_video_shaders() -> Result<(ID3DBlob, ID3DBlob)> {
+    pub(crate) fn compile_video_shaders() -> Result<(ID3DBlob, ID3DBlob, ID3DBlob)> {
         let vs_blob = compile_hlsl(HLSL_VIDEO_VS, b"main\0", b"vs_5_0\0")?;
         let ps_blob = compile_hlsl(HLSL_NV12_TO_RGBA_PS, b"main\0", b"ps_5_0\0")?;
-        Ok((vs_blob, ps_blob))
+        let ps444_blob = compile_hlsl(HLSL_YUV444_TO_RGBA_PS, b"main\0", b"ps_5_0\0")?;
+        Ok((vs_blob, ps_blob, ps444_blob))
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RenderSourceMode {
+        GpuNv12,
+        CpuNv12,
+        CpuYuv444,
     }
 
     struct PipelineState {
@@ -184,6 +304,7 @@ float4 main(VSOut input) : SV_TARGET {
         rtv: Option<ID3D11RenderTargetView>,
         vs: ID3D11VertexShader,
         ps: ID3D11PixelShader,
+        ps_yuv444: ID3D11PixelShader,
         sampler: ID3D11SamplerState,
         cbuffer: ID3D11Buffer,
         nv12_tex: Option<ID3D11Texture2D>,
@@ -195,7 +316,12 @@ float4 main(VSOut input) : SV_TARGET {
         cpu_y_srv: Option<ID3D11ShaderResourceView>,
         cpu_uv_srv: Option<ID3D11ShaderResourceView>,
         cpu_tex_size: (u32, u32),
-        use_cpu_srvs: bool,
+        cpu_u_tex: Option<ID3D11Texture2D>,
+        cpu_v_tex: Option<ID3D11Texture2D>,
+        cpu_u_srv: Option<ID3D11ShaderResourceView>,
+        cpu_v_srv: Option<ID3D11ShaderResourceView>,
+        cpu_444_size: (u32, u32),
+        source_mode: RenderSourceMode,
     }
 
     impl Drop for PipelineState {
@@ -303,6 +429,28 @@ float4 main(VSOut input) : SV_TARGET {
                     *y_stride,
                     uv_plane,
                     *uv_stride,
+                    *is_full_range,
+                )?,
+                DecodedVideoFrame::CpuYuv444 {
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    y_stride,
+                    u_stride,
+                    v_stride,
+                    width,
+                    height,
+                    is_full_range,
+                    ..
+                } => self.render_cpu_yuv444(
+                    *width,
+                    *height,
+                    y_plane,
+                    *y_stride,
+                    u_plane,
+                    *u_stride,
+                    v_plane,
+                    *v_stride,
                     *is_full_range,
                 )?,
             }
@@ -438,7 +586,7 @@ float4 main(VSOut input) : SV_TARGET {
                 }
             }
             if let Some(p) = self.pipeline.as_mut() {
-                p.use_cpu_srvs = false;
+                p.source_mode = RenderSourceMode::GpuNv12;
             }
             self.diag_last_sub = frame.subresource_index;
             self.diag_ok = self.diag_ok.saturating_add(1);
@@ -529,9 +677,65 @@ float4 main(VSOut input) : SV_TARGET {
                 }
                 upload_res?;
             }
-            p.use_cpu_srvs = true;
+            p.source_mode = RenderSourceMode::CpuNv12;
             self.video_w = width.max(1);
             self.video_h = height.max(1);
+            let uv_max_x = (1.0 - 0.5 / w as f32).max(0.0);
+            let uv_max_y = (1.0 - 0.5 / h as f32).max(0.0);
+            self.last_uv_scale = (1.0, 1.0);
+            self.last_uv_max = (uv_max_x, uv_max_y);
+            self.last_is_full_range = is_full_range;
+            self.draw_current_nv12(1.0, 1.0, uv_max_x, uv_max_y, is_full_range)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn render_cpu_yuv444(
+            &mut self,
+            width: u32,
+            height: u32,
+            y_plane: &[u8],
+            y_stride: usize,
+            u_plane: &[u8],
+            u_stride: usize,
+            v_plane: &[u8],
+            v_stride: usize,
+            is_full_range: bool,
+        ) -> Result<()> {
+            let w = width.max(2);
+            let h = height.max(2);
+            if y_stride < (w as usize)
+                || u_stride < (w as usize)
+                || v_stride < (w as usize)
+                || y_plane.len() < y_stride * (h as usize)
+                || u_plane.len() < u_stride * (h as usize)
+                || v_plane.len() < v_stride * (h as usize)
+            {
+                anyhow::bail!("invalid CpuYuv444 plane stride/length");
+            }
+            let p = self.pipeline.as_mut().context("video pipeline missing")?;
+            p.ensure_cpu_yuv444_textures(w, h)?;
+            let y_tex = p.cpu_y_tex.as_ref().context("cpu 444 y texture missing")?;
+            let u_tex = p.cpu_u_tex.as_ref().context("cpu 444 u texture missing")?;
+            let v_tex = p.cpu_v_tex.as_ref().context("cpu 444 v texture missing")?;
+
+            unsafe {
+                if let Some(mt) = &p.multithread {
+                    mt.Enter();
+                }
+                let upload_res = (|| -> Result<()> {
+                    upload_dynamic_plane(&p.context, y_tex, y_plane, y_stride, w as usize, h as usize)?;
+                    upload_dynamic_plane(&p.context, u_tex, u_plane, u_stride, w as usize, h as usize)?;
+                    upload_dynamic_plane(&p.context, v_tex, v_plane, v_stride, w as usize, h as usize)?;
+                    Ok(())
+                })();
+                if let Some(mt) = &p.multithread {
+                    mt.Leave();
+                }
+                upload_res?;
+            }
+            p.source_mode = RenderSourceMode::CpuYuv444;
+            self.video_w = w;
+            self.video_h = h;
             let uv_max_x = (1.0 - 0.5 / w as f32).max(0.0);
             let uv_max_y = (1.0 - 0.5 / h as f32).max(0.0);
             self.last_uv_scale = (1.0, 1.0);
@@ -549,13 +753,33 @@ float4 main(VSOut input) : SV_TARGET {
             is_full_range: bool,
         ) -> Result<()> {
             let p = self.pipeline.as_ref().context("video pipeline missing")?;
-            let (y_opt, uv_opt) = if p.use_cpu_srvs {
-                (p.cpu_y_srv.as_ref(), p.cpu_uv_srv.as_ref())
-            } else {
-                (p.y_srv.as_ref(), p.uv_srv.as_ref())
+            let Some(rtv) = p.rtv.as_ref() else {
+                anyhow::bail!("D3D11 render target missing");
             };
-            let (Some(y_srv), Some(uv_srv), Some(rtv)) = (y_opt, uv_opt, p.rtv.as_ref()) else {
-                anyhow::bail!("D3D11 NV12 shader resources or render target missing");
+            let is_yuv444 = p.source_mode == RenderSourceMode::CpuYuv444;
+            let srvs_to_bind: [Option<ID3D11ShaderResourceView>; 3] = match p.source_mode {
+                RenderSourceMode::GpuNv12 => {
+                    let (Some(y), Some(uv)) = (p.y_srv.as_ref(), p.uv_srv.as_ref()) else {
+                        anyhow::bail!("D3D11 GPU NV12 shader resources missing");
+                    };
+                    [Some(y.clone()), Some(uv.clone()), None]
+                }
+                RenderSourceMode::CpuNv12 => {
+                    let (Some(y), Some(uv)) = (p.cpu_y_srv.as_ref(), p.cpu_uv_srv.as_ref()) else {
+                        anyhow::bail!("D3D11 CPU NV12 shader resources missing");
+                    };
+                    [Some(y.clone()), Some(uv.clone()), None]
+                }
+                RenderSourceMode::CpuYuv444 => {
+                    let (Some(y), Some(u), Some(v)) = (
+                        p.cpu_y_srv.as_ref(),
+                        p.cpu_u_srv.as_ref(),
+                        p.cpu_v_srv.as_ref(),
+                    ) else {
+                        anyhow::bail!("D3D11 CPU YUV444 shader resources missing");
+                    };
+                    [Some(y.clone()), Some(u.clone()), Some(v.clone())]
+                }
             };
 
             if !p.waitable_object.is_invalid() {
@@ -613,15 +837,18 @@ float4 main(VSOut input) : SV_TARGET {
                     ctx.VSSetShader(&p.vs, None);
                     let cbufs = [Some(p.cbuffer.clone())];
                     ctx.VSSetConstantBuffers(0, Some(&cbufs));
-                    ctx.PSSetShader(&p.ps, None);
+                    if is_yuv444 {
+                        ctx.PSSetShader(&p.ps_yuv444, None);
+                    } else {
+                        ctx.PSSetShader(&p.ps, None);
+                    }
                     ctx.PSSetConstantBuffers(0, Some(&cbufs));
-                    let srvs = [Some(y_srv.clone()), Some(uv_srv.clone())];
-                    ctx.PSSetShaderResources(0, Some(&srvs));
+                    ctx.PSSetShaderResources(0, Some(&srvs_to_bind));
                     let samplers = [Some(p.sampler.clone())];
                     ctx.PSSetSamplers(0, Some(&samplers));
                     ctx.Draw(3, 0);
 
-                    let empty_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+                    let empty_srvs: [Option<ID3D11ShaderResourceView>; 3] = [None, None, None];
                     ctx.PSSetShaderResources(0, Some(&empty_srvs));
                     Ok(())
                 })();
@@ -689,7 +916,7 @@ float4 main(VSOut input) : SV_TARGET {
             };
 
             let rtv = create_backbuffer_rtv(&device, &swap_chain)?;
-            let (vs_blob, ps_blob) = compile_video_shaders()?;
+            let (vs_blob, ps_blob, ps444_blob) = compile_video_shaders()?;
             let vs = unsafe {
                 let slice = std::slice::from_raw_parts(
                     vs_blob.GetBufferPointer() as *const u8,
@@ -707,6 +934,15 @@ float4 main(VSOut input) : SV_TARGET {
                 let mut out = None;
                 device.CreatePixelShader(slice, None, Some(&mut out))?;
                 out.context("CreatePixelShader returned None")?
+            };
+            let ps_yuv444 = unsafe {
+                let slice = std::slice::from_raw_parts(
+                    ps444_blob.GetBufferPointer() as *const u8,
+                    ps444_blob.GetBufferSize(),
+                );
+                let mut out = None;
+                device.CreatePixelShader(slice, None, Some(&mut out))?;
+                out.context("CreatePixelShader(YUV444) returned None")?
             };
 
             let sampler = unsafe {
@@ -756,6 +992,7 @@ float4 main(VSOut input) : SV_TARGET {
                 rtv: Some(rtv),
                 vs,
                 ps,
+                ps_yuv444,
                 sampler,
                 cbuffer,
                 nv12_tex: None,
@@ -767,7 +1004,12 @@ float4 main(VSOut input) : SV_TARGET {
                 cpu_y_srv: None,
                 cpu_uv_srv: None,
                 cpu_tex_size: (0, 0),
-                use_cpu_srvs: false,
+                cpu_u_tex: None,
+                cpu_v_tex: None,
+                cpu_u_srv: None,
+                cpu_v_srv: None,
+                cpu_444_size: (0, 0),
+                source_mode: RenderSourceMode::GpuNv12,
             })
         }
 
@@ -905,6 +1147,58 @@ float4 main(VSOut input) : SV_TARGET {
             self.cpu_y_srv = Some(y_srv);
             self.cpu_uv_srv = Some(uv_srv);
             self.cpu_tex_size = (width, height);
+            Ok(())
+        }
+
+        fn ensure_cpu_yuv444_textures(&mut self, width: u32, height: u32) -> Result<()> {
+            if self.cpu_y_tex.is_some()
+                && self.cpu_u_tex.is_some()
+                && self.cpu_v_tex.is_some()
+                && self.cpu_444_size == (width, height)
+                && self.cpu_tex_size == (width, height)
+            {
+                return Ok(());
+            }
+            let make_r8 = |pw: u32, ph: u32| -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: pw,
+                    Height: ph,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                let tex = unsafe {
+                    let mut out = None;
+                    self.device.CreateTexture2D(&desc, None, Some(&mut out))?;
+                    out.context("CreateTexture2D(dynamic YUV444 plane) returned None")?
+                };
+                let srv = unsafe {
+                    let mut out = None;
+                    self.device
+                        .CreateShaderResourceView(&tex, None, Some(&mut out))?;
+                    out.context("CreateShaderResourceView(dynamic YUV444 plane) returned None")?
+                };
+                Ok((tex, srv))
+            };
+            let (y_tex, y_srv) = make_r8(width, height)?;
+            let (u_tex, u_srv) = make_r8(width, height)?;
+            let (v_tex, v_srv) = make_r8(width, height)?;
+            self.cpu_y_tex = Some(y_tex);
+            self.cpu_y_srv = Some(y_srv);
+            self.cpu_u_tex = Some(u_tex);
+            self.cpu_u_srv = Some(u_srv);
+            self.cpu_v_tex = Some(v_tex);
+            self.cpu_v_srv = Some(v_srv);
+            self.cpu_tex_size = (width, height);
+            self.cpu_444_size = (width, height);
             Ok(())
         }
     }
@@ -1623,6 +1917,46 @@ fragment float4 p010_fs(
                         *is_full_range,
                     )?;
                 }
+                DecodedVideoFrame::CpuYuv444 {
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    y_stride,
+                    u_stride,
+                    v_stride,
+                    width,
+                    height,
+                    is_full_range,
+                    ..
+                } => {
+                    let w = (*width & !1).max(2);
+                    let h = (*height & !1).max(2);
+                    let uv_w = (w / 2) as usize;
+                    let uv_h = (h / 2) as usize;
+                    let mut uv_interleaved = vec![128u8; uv_w * 2 * uv_h];
+                    for row in 0..uv_h {
+                        let u_row = (row * 2) * *u_stride;
+                        let v_row = (row * 2) * *v_stride;
+                        let dst_row = row * uv_w * 2;
+                        for col in 0..uv_w {
+                            let sx = col * 2;
+                            if u_row + sx < u_plane.len() && v_row + sx < v_plane.len() {
+                                uv_interleaved[dst_row + col * 2] = u_plane[u_row + sx];
+                                uv_interleaved[dst_row + col * 2 + 1] = v_plane[v_row + sx];
+                            }
+                        }
+                    }
+                    self.video_size = (w, h);
+                    self.render_cpu_nv12(
+                        w,
+                        h,
+                        y_plane,
+                        *y_stride,
+                        &uv_interleaved,
+                        uv_w * 2,
+                        *is_full_range,
+                    )?;
+                }
             }
             let elapsed = t0.elapsed().as_micros() as u32;
             let prev = self.render_us_ema.load(Ordering::Relaxed);
@@ -2093,7 +2427,8 @@ impl NativeVideoRenderer {
             DecodedVideoFrame::CvPixelBuffer { width, height, .. } => {
                 self.last_video_size = ((*width).max(1), (*height).max(1));
             }
-            DecodedVideoFrame::CpuNv12 { width, height, .. } => {
+            DecodedVideoFrame::CpuNv12 { width, height, .. }
+            | DecodedVideoFrame::CpuYuv444 { width, height, .. } => {
                 self.last_video_size = ((*width).max(1), (*height).max(1));
             }
         }
@@ -2181,10 +2516,11 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn nv12_video_shaders_compile() {
-        let (vs, ps) = win32_impl::compile_video_shaders().expect("compile shaders");
+        let (vs, ps, ps444) = win32_impl::compile_video_shaders().expect("compile shaders");
         unsafe {
             assert!(vs.GetBufferSize() > 0);
             assert!(ps.GetBufferSize() > 0);
+            assert!(ps444.GetBufferSize() > 0);
         }
     }
 

@@ -9,7 +9,7 @@ use fluxdesk_core::{
 use fluxdesk_proto::{ControlMessage, DisplayInfo, InputEvent, MediaBackend, VideoCodec};
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::backend::{BackendCommand, BackendHandle};
 use crate::components::icon;
@@ -48,6 +48,7 @@ pub struct StreamViewport {
     game_mode: bool,
     scale_mode: VideoScaleMode,
     sharpen: bool,
+    match_client_resolution: bool,
     selected_native_res: bool,
     active_display_id: Option<String>,
     active_display_index: u32,
@@ -130,6 +131,7 @@ fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
             MediaBackend::FfmpegD3d11va => 5,
             MediaBackend::FfmpegSw => 6,
             MediaBackend::MacosVt => 7,
+            MediaBackend::FfmpegMf => 8,
         }
     };
     let (rx_fps, render_fps) = if overlay_visible {
@@ -309,15 +311,11 @@ impl StreamViewport {
                     let mut should_notify = false;
                     if let Some(st) = view.bridge.snapshot_ui_state() {
                         let visible = should_show_diagnostic_overlay(&st);
-                        if (view.diag_overlay_visible && !visible)
-                            || (view.ui_state.input_uipi_blocked && !st.input_uipi_blocked)
-                        {
-                            view.set_overlay_hovered(false);
-                            if view.diag_overlay_visible && !visible {
-                                view.diag_copied = false;
-                            }
+                        if view.diag_overlay_visible && !visible {
+                            view.diag_copied = false;
                         }
                         view.diag_overlay_visible = visible;
+                        view.bridge.sync_ui_state(&st);
                         view.meta.negotiated.codec = st.codec;
                         view.meta.negotiated.capture_width = st.capture_size.0;
                         view.meta.negotiated.capture_height = st.capture_size.1;
@@ -326,6 +324,7 @@ impl StreamViewport {
                         view.meta.negotiated.fps = st.fps;
                         view.meta.negotiated.host_backend = st.host_backend;
                         view.meta.negotiated.client_backend = st.client_backend;
+                        view.meta.negotiated.yuv444 = st.yuv444;
                         let fp = ui_fingerprint(&st, visible);
                         if fp != view.last_ui_fingerprint {
                             view.last_ui_fingerprint = fp;
@@ -358,6 +357,11 @@ impl StreamViewport {
         let audio_muted = meta.audio_muted.load(Ordering::Relaxed);
         let manual_pointer_lock = bridge.pointer_lock_manual.load(Ordering::Relaxed);
         let intercept_shortcuts = bridge.intercept_shortcuts.load(Ordering::Relaxed);
+        let match_client_resolution = backend
+            .snapshot
+            .lock()
+            .map(|s| s.config.stream_defaults.match_client_resolution)
+            .unwrap_or(true);
         let (selected_native_res, preset_display_id) = backend
             .snapshot
             .lock()
@@ -402,6 +406,7 @@ impl StreamViewport {
             game_mode,
             scale_mode,
             sharpen,
+            match_client_resolution,
             selected_native_res,
             active_display_id,
             active_display_index,
@@ -449,25 +454,39 @@ impl StreamViewport {
         }
     }
 
-    fn set_overlay_hovered(&mut self, hovered: bool) {
-        let prev = self
-            .bridge
-            .cursor_over_overlay
-            .swap(hovered, Ordering::Relaxed);
-        if prev != hovered {
-            info!(
-                "stream overlay hover changed: hovered={} pointer_locked={}",
-                hovered,
-                self.bridge.is_pointer_locked()
-            );
+    fn sync_overlay_rects(&self, window: &Window, bar_visible: bool) {
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width);
+        let vh = f32::from(vp.height);
+        let mut rects = Vec::with_capacity(4);
+        if bar_visible {
+            if !self.pill_expanded {
+                let w = 260.0;
+                rects.push([(vw - w) * 0.5 + self.bar_offset_x, 8.0, w, 28.0]);
+            } else {
+                let w = 560.0;
+                rects.push([(vw - w) * 0.5 + self.bar_offset_x, 12.0, w, 38.0]);
+                if let Some(pop) = self.active_popover {
+                    let (pw, ph) = match pop {
+                        ActivePopover::Display => (340.0, 480.0),
+                        ActivePopover::Input => (280.0, 260.0),
+                        ActivePopover::More => (250.0, 180.0),
+                    };
+                    rects.push([(vw - pw) * 0.5 + self.bar_offset_x, 56.0, pw, ph]);
+                }
+            }
         }
-        if let Some(att) = &self.attachment {
-            att.refresh_pointer_lock();
+        if self.show_hud {
+            rects.push([(vw - 242.0).max(0.0), 58.0, 228.0, 160.0]);
         }
-        #[cfg(target_os = "macos")]
-        if let Some(att) = &mut self.macos_attachment {
-            att.refresh_pointer_lock();
+        if self.ui_state.input_uipi_blocked {
+            let w = 520.0;
+            rects.push([(vw - w) * 0.5, 56.0, w, 36.0]);
         }
+        if should_show_diagnostic_overlay(&self.ui_state) {
+            rects.push([(vw - 360.0) * 0.5, (vh - 260.0) * 0.5, 360.0, 260.0]);
+        }
+        self.bridge.set_overlay_rects(rects);
     }
 
     fn toggle_pointer_lock(&mut self) {
@@ -676,9 +695,7 @@ impl StreamViewport {
     }
 
     fn handle_mouse_move(&self, event: &MouseMoveEvent, window: &Window) {
-        if self.bridge.cursor_over_overlay.load(Ordering::Relaxed)
-            || self.bridge.is_pointer_locked()
-        {
+        if self.bridge.is_pointer_locked() {
             return;
         }
         let (x, y) = self.map_abs_coords(event.position, window);
@@ -704,11 +721,6 @@ impl StreamViewport {
             MouseButton::Navigate(NavigationDirection::Forward) => 4,
         };
         let mask = 1u8 << code;
-        if self.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
-            if pressed || (self.remote_buttons_down & mask) == 0 {
-                return;
-            }
-        }
         if pressed {
             self.remote_buttons_down |= mask;
         } else {
@@ -731,9 +743,6 @@ impl StreamViewport {
     }
 
     fn handle_wheel(&self, event: &ScrollWheelEvent) {
-        if self.bridge.cursor_over_overlay.load(Ordering::Relaxed) {
-            return;
-        }
         self.bridge.flush_mouse_before_action();
         let (dx, dy) = match event.delta {
             ScrollDelta::Lines(pt) => (
@@ -911,6 +920,7 @@ impl Render for StreamViewport {
         };
         let bar_visible =
             !self.is_fullscreen || self.fullscreen_bar_revealed || self.active_popover.is_some();
+        self.sync_overlay_rects(window, bar_visible);
 
         let mut root = div()
             .id("stream-viewport-root")
@@ -933,9 +943,7 @@ impl Render for StreamViewport {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle);
-                    if !this.bridge.cursor_over_overlay.load(Ordering::Relaxed)
-                        && this.active_popover.is_some()
-                    {
+                    if this.active_popover.is_some() {
                         this.active_popover = None;
                         cx.notify();
                     }
@@ -1044,7 +1052,6 @@ impl Render for StreamViewport {
                     .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
                         if *hovered && !this.fullscreen_bar_revealed {
                             this.fullscreen_bar_revealed = true;
-                            this.set_overlay_hovered(true);
                             cx.notify();
                         }
                     })),
@@ -1076,7 +1083,6 @@ impl Render for StreamViewport {
                             .items_center()
                             .gap(px(7.0))
                             .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
-                                this.set_overlay_hovered(*hovered);
                                 if this.is_fullscreen && !hovered && this.active_popover.is_none()
                                 {
                                     this.fullscreen_bar_revealed = false;
@@ -1084,6 +1090,11 @@ impl Render for StreamViewport {
                                 }
                             }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pill_expanded = true;
                                 cx.notify();
@@ -1127,7 +1138,6 @@ impl Render for StreamViewport {
                             .items_center()
                             .gap(px(3.0))
                             .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
-                                this.set_overlay_hovered(*hovered);
                                 if this.is_fullscreen && !hovered && this.active_popover.is_none()
                                 {
                                     this.fullscreen_bar_revealed = false;
@@ -1135,6 +1145,11 @@ impl Render for StreamViewport {
                                 }
                             }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             // Grip for horizontal dragging
                             .child(
                                 div()
@@ -1267,7 +1282,6 @@ impl Render for StreamViewport {
                                 cx.listener(|this, _, _, cx| {
                                     this.pill_expanded = false;
                                     this.active_popover = None;
-                                    this.set_overlay_hovered(false);
                                     cx.notify();
                                 }),
                             ))
@@ -1321,10 +1335,10 @@ impl Render for StreamViewport {
                             .border_color(theme::amber())
                             .text_size(px(12.0))
                             .text_color(theme::text_primary())
-                            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                                this.set_overlay_hovered(*hovered);
-                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child("被控端当前前景为管理员窗口，请以管理员身份运行或安装 FluxDesk 服务以恢复输入控制"),
                     ),
             );
@@ -1367,10 +1381,10 @@ impl Render for StreamViewport {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                        this.set_overlay_hovered(*hovered);
-                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(hud_kv("链路", route_label))
                     .child(hud_kv("延迟", rtt_str))
                     .child(hud_kv(
@@ -1508,6 +1522,9 @@ impl StreamViewport {
             ));
         }
 
+        let yuv444_active = self.meta.negotiated.yuv444;
+        let match_res = self.match_client_resolution;
+
         div()
             .id("pop-display-panel")
             .w(px(336.0))
@@ -1519,15 +1536,52 @@ impl StreamViewport {
             .flex()
             .flex_col()
             .gap(px(11.0))
-            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                this.set_overlay_hovered(*hovered);
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(pop_section("显示器", disp_chips))
             .child(pop_section("分辨率", res_chips))
             .child(pop_section("帧率", fps_chips))
             .child(pop_section("码率", bitrate_chips))
             .child(pop_section("缩放比例", scale_chips))
+            .child(pop_toggle_row(
+                "自适应分辨率",
+                "pop-match-res",
+                match_res,
+                cx.listener(move |this, _, window, cx| {
+                    let next = !match_res;
+                    this.match_client_resolution = next;
+                    if next {
+                        let scale = window.scale_factor();
+                        let vp = window.viewport_size();
+                        let w = ((f32::from(vp.width) * scale).round() as u32).max(640);
+                        let h = ((f32::from(vp.height) * scale).round() as u32).max(480);
+                        this.bridge.send_control_cmd(ControlMessage::RequestDisplayMatch {
+                            width: w,
+                            height: h,
+                        });
+                    } else {
+                        this.bridge.send_control_cmd(ControlMessage::RequestDisplayMatch {
+                            width: 0,
+                            height: 0,
+                        });
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(pop_toggle_row(
+                "真彩 4:4:4",
+                "pop-yuv444",
+                yuv444_active,
+                cx.listener(move |this, _, _, cx| {
+                    this.bridge
+                        .send_control_cmd(ControlMessage::SwitchYuv444 {
+                            enable: !yuv444_active,
+                        });
+                    cx.notify();
+                }),
+            ))
             .child(pop_toggle_row(
                 "文字锐利增强",
                 "pop-sharpen",
@@ -1569,10 +1623,10 @@ impl StreamViewport {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                this.set_overlay_hovered(*hovered);
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(pop_toggle_row(
                 "拦截本地系统快捷键",
                 "pop-in-shortcuts",
@@ -1645,10 +1699,10 @@ impl StreamViewport {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                this.set_overlay_hovered(*hovered);
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("pop-more-sendfile")
@@ -1735,10 +1789,10 @@ impl StreamViewport {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .on_hover(cx.listener(|this, hovered: &bool, _w, _cx| {
-                this.set_overlay_hovered(*hovered);
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()

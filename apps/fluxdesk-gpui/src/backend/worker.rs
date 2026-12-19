@@ -498,27 +498,12 @@ async fn dispatch_command(
         BackendCommand::SendFile { device, path } => {
             let eng_arc = Arc::clone(engine);
             let snap = Arc::clone(snapshot);
-            // Reuse active QUIC Stream 2+ (<=20% budget) if currently streaming to this peer.
-            let live_conn = active_stream.lock().ok().and_then(|g| {
-                g.as_ref().and_then(|sess| {
-                    if sess.device_id == device.device_id || sess.device_name == device.hostname {
-                        Some((sess.quic_connection_clone(), sess.negotiated.bitrate_kbps))
-                    } else {
-                        None
-                    }
-                })
-            });
             tokio::spawn(async move {
                 let name = device.hostname.clone();
                 set_status(&snap, format!("正在向 {name} 发送文件..."));
                 let res = {
                     let eng = eng_arc.read().await;
-                    if let Some((conn, budget_kbps)) = live_conn {
-                        eng.send_file_on_connection(&conn, &name, budget_kbps, &path)
-                            .await
-                    } else {
-                        eng.send_file(&device, &path).await
-                    }
+                    eng.send_file(&device, &path).await
                 };
                 match res {
                     Ok(rec) => set_status(
