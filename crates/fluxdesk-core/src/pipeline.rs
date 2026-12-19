@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -736,7 +736,7 @@ pub fn spawn_host_media_pipeline(
     let pacer_notify_udp = Arc::clone(&pacer_notify);
     let enc_cmd_udp = enc_cmd_tx.clone();
     let loss_udp = Arc::clone(&live_loss_bps);
-    let _rtt_udp = Arc::clone(&host_rtt_us);
+    let rtt_udp = Arc::clone(&host_rtt_us);
     let epoch_udp = Arc::clone(&active_epoch);
     let media_tx_pong = media_tx.clone();
     let udp_read_task = tokio::spawn(async move {
@@ -773,6 +773,9 @@ pub fn spawn_host_media_pipeline(
             } else if let Some(twcc) = decode_twcc_feedback_datagram(&bytes) {
                 let loss_rate_pct = (f32::from(twcc.loss_rate_bps)) / 100.0;
                 loss_udp.store(u32::from(twcc.loss_rate_bps), Ordering::Relaxed);
+                if twcc.rtt_us >= 500 && twcc.rtt_us <= 2_000_000 {
+                    rtt_udp.store(twcc.rtt_us, Ordering::Relaxed);
+                }
                 let _ = enc_cmd_udp.send(HostEncoderCmd::AbrFeedback {
                     loss_rate_pct,
                     delay_gradient_us: twcc.delay_gradient_us,
@@ -1263,6 +1266,41 @@ fn active_encoder_bounds(
     )
 }
 
+struct CaptureMailbox {
+    latest_frame: Option<fluxdesk_capture::CapturedFrame>,
+    latest_cap_us: u32,
+    cap_count: u32,
+    fresh: bool,
+    reconfig_req: Option<CaptureConfig>,
+    reconfig_done_gen: u64,
+    closed: bool,
+}
+
+fn request_capture_reconfig(
+    mailbox: &Arc<(Mutex<CaptureMailbox>, Condvar)>,
+    cfg: CaptureConfig,
+) {
+    let (lock, cvar) = &**mailbox;
+    if let Ok(mut guard) = lock.lock() {
+        let target_gen = guard.reconfig_done_gen.wrapping_add(1);
+        guard.reconfig_req = Some(cfg);
+        guard.latest_frame = None;
+        guard.fresh = false;
+        cvar.notify_all();
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while guard.reconfig_done_gen < target_gen && !guard.closed {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok((g, _)) = cvar.wait_timeout(guard, rem) else {
+                break;
+            };
+            guard = g;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_host_capture_encode_loop(
     media_tx: HostMediaSender,
@@ -1292,12 +1330,119 @@ fn run_host_capture_encode_loop(
     let mut current_tier_idx = 0usize;
     let mut negotiated = tiers[0].clone();
     let is_wan = !matches!(route, RouteKind::LanDirect);
-    let mut capturer = create_default_capturer(CaptureConfig {
+    let initial_capturer = create_default_capturer(CaptureConfig {
         display_id: spec.display_id.clone(),
         target_fps: u32::from(negotiated.fps),
         capture_cursor_separately: true,
         allow_wgc_fallback: true,
     })?;
+
+    // Decoupled capture mailbox + thread: capture never blocks on encoding, cursor updates
+    // are emitted immediately, and double-buffered GPU staging textures avoid frame races.
+    let capture_mailbox = Arc::new((
+        Mutex::new(CaptureMailbox {
+            latest_frame: None,
+            latest_cap_us: 0,
+            cap_count: 0,
+            fresh: false,
+            reconfig_req: None,
+            reconfig_done_gen: 0,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    let capture_dpi_pct = Arc::new(AtomicU32::new(u32::from(
+        negotiated.host_dpi_scale_pct.max(100),
+    )));
+    let capture_game_mode = spec.game_mode;
+    let capture_thread = {
+        let mb = Arc::clone(&capture_mailbox);
+        let ctrl_cap = ctrl_out_tx.clone();
+        let shutdown_cap = Arc::clone(&shutdown);
+        let dpi_cap = Arc::clone(&capture_dpi_pct);
+        std::thread::Builder::new()
+            .name("fluxdesk-host-capture".to_string())
+            .spawn(move || {
+                let _ = attach_thread_to_active_input_desktop();
+                let mut capturer = initial_capturer;
+                let (lock, cvar) = &*mb;
+                while !shutdown_cap.load(Ordering::Relaxed) {
+                    let pending_reconfig = {
+                        let Ok(mut g) = lock.lock() else {
+                            break;
+                        };
+                        if g.closed {
+                            break;
+                        }
+                        g.reconfig_req.take()
+                    };
+                    if let Some(cfg) = pending_reconfig {
+                        match create_default_capturer(cfg.clone()) {
+                            Ok(next_cap) => {
+                                capturer = next_cap;
+                            }
+                            Err(err) => {
+                                warn!("capture thread recreate failed, trying reconfigure: {err:#}");
+                                let _ = capturer.reconfigure(cfg);
+                            }
+                        }
+                        if let Ok(mut g) = lock.lock() {
+                            g.latest_frame = None;
+                            g.fresh = false;
+                            g.reconfig_done_gen = g.reconfig_done_gen.wrapping_add(1);
+                            cvar.notify_all();
+                        }
+                        continue;
+                    }
+
+                    let t0 = Instant::now();
+                    let tick = match capturer.acquire_next(8) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            warn!("capture thread acquire_next error: {err:#}");
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                    };
+                    let cap_us = t0.elapsed().as_micros() as u32;
+
+                    if let Some(shape) = tick.pointer_shape {
+                        let _ = ctrl_cap.send(ControlMessage::CursorShape(CursorShapeUpdate {
+                            shape_hash: shape.shape_hash,
+                            width: shape.width,
+                            height: shape.height,
+                            hotspot_x: shape.hotspot_x,
+                            hotspot_y: shape.hotspot_y,
+                            visible: shape.visible,
+                            rgba32: shape.rgba32,
+                            system_cursor: shape.system_cursor,
+                            host_dpi_scale_pct: dpi_cap.load(Ordering::Relaxed) as u16,
+                        }));
+                    }
+                    if capture_game_mode {
+                        if let Some(relative) = tick.pointer_locked_hint {
+                            let _ = ctrl_cap.send(ControlMessage::Input(
+                                InputEvent::PointerModeChanged { relative },
+                            ));
+                        }
+                    }
+                    if let Some(frame) = tick.frame {
+                        if let Ok(mut g) = lock.lock() {
+                            g.latest_frame = Some(frame);
+                            g.latest_cap_us = cap_us;
+                            g.cap_count = g.cap_count.saturating_add(1);
+                            g.fresh = true;
+                            cvar.notify_one();
+                        }
+                    }
+                }
+                if let Ok(mut g) = lock.lock() {
+                    g.closed = true;
+                    cvar.notify_all();
+                }
+            })
+            .ok()
+    };
 
     let max_route_payload = if is_wan {
         EASYTIER_SAFE_PAYLOAD_BYTES
@@ -1336,7 +1481,7 @@ fn run_host_capture_encode_loop(
 
     let mut last_frame: Option<fluxdesk_capture::CapturedFrame> = None;
     let mut has_unencoded_fresh = false;
-    let mut last_encoded_at: Option<Instant> = None;
+    let mut next_encode_deadline: Option<Instant> = None;
     let mut last_fresh_pts_us: u64 = 0;
     let mut last_frame_update_at = Instant::now();
     let mut last_idle_refine_at = Instant::now();
@@ -1649,16 +1794,18 @@ fn run_host_capture_encode_loop(
                                     host_caps.displays = displays;
                                 }
                             }
-                            if let Ok(next_cap) = create_default_capturer(CaptureConfig {
-                                display_id: spec.display_id.clone(),
-                                target_fps: u32::from(negotiated.fps),
-                                capture_cursor_separately: true,
-                                allow_wgc_fallback: true,
-                            }) {
-                                capturer = next_cap;
-                                last_frame = None;
-                                has_unencoded_fresh = false;
-                            }
+                            request_capture_reconfig(
+                                &capture_mailbox,
+                                CaptureConfig {
+                                    display_id: spec.display_id.clone(),
+                                    target_fps: u32::from(negotiated.fps),
+                                    capture_cursor_separately: true,
+                                    allow_wgc_fallback: true,
+                                },
+                            );
+                            last_frame = None;
+                            has_unencoded_fresh = false;
+                            next_encode_deadline = None;
                             let target_disp = spec
                                 .display_id
                                 .as_deref()
@@ -1686,6 +1833,10 @@ fn run_host_capture_encode_loop(
                                 negotiated.encode_height = enc_h;
                                 negotiated.host_dpi_scale_pct =
                                     (disp.scale_factor.clamp(0.5, 4.0) * 100.0).round() as u16;
+                                capture_dpi_pct.store(
+                                    u32::from(negotiated.host_dpi_scale_pct.max(100)),
+                                    Ordering::Relaxed,
+                                );
                                 encoder = None;
                                 if let Ok(next_enc) = (encoder_factory)(EncoderConfig {
                                     codec: negotiated.codec,
@@ -1760,75 +1911,76 @@ fn run_host_capture_encode_loop(
                         }
                         let _ = host_input_tx
                             .send(HostInputCmd::SetActiveDisplay(Some(resolved.clone())));
-                        match create_default_capturer(CaptureConfig {
-                            display_id: Some(resolved.clone()),
-                            target_fps: u32::from(negotiated.fps),
-                            capture_cursor_separately: true,
-                            allow_wgc_fallback: true,
+                        request_capture_reconfig(
+                            &capture_mailbox,
+                            CaptureConfig {
+                                display_id: Some(resolved.clone()),
+                                target_fps: u32::from(negotiated.fps),
+                                capture_cursor_separately: true,
+                                allow_wgc_fallback: true,
+                            },
+                        );
+                        spec.display_id = Some(resolved.clone());
+                        last_frame = None;
+                        has_unencoded_fresh = false;
+                        next_encode_deadline = None;
+                        if let Some(disp) = host_caps
+                            .displays
+                            .iter()
+                            .find(|d| d.id.eq_ignore_ascii_case(resolved))
+                        {
+                            let cap_w = (disp.width.max(320) + 1) & !1;
+                            let cap_h = (disp.height.max(180) + 1) & !1;
+                            let (max_enc_w, max_enc_h) = active_encoder_bounds(
+                                &host_caps,
+                                &client_decoders,
+                                &negotiated,
+                            );
+                            let (enc_w, enc_h) = fit_within_bounds(
+                                cap_w,
+                                cap_h,
+                                max_enc_w,
+                                max_enc_h,
+                            );
+                            negotiated.capture_width = cap_w;
+                            negotiated.capture_height = cap_h;
+                            negotiated.encode_width = enc_w;
+                            negotiated.encode_height = enc_h;
+                            negotiated.host_dpi_scale_pct =
+                                (disp.scale_factor.clamp(0.5, 4.0) * 100.0).round() as u16;
+                            capture_dpi_pct.store(
+                                u32::from(negotiated.host_dpi_scale_pct.max(100)),
+                                Ordering::Relaxed,
+                            );
+                        }
+                        encoder = None;
+                        if let Ok(next_enc) = (encoder_factory)(EncoderConfig {
+                            codec: negotiated.codec,
+                            backend: negotiated.host_backend,
+                            width: negotiated.encode_width,
+                            height: negotiated.encode_height,
+                            fps: u32::from(negotiated.fps.max(15)),
+                            bitrate_kbps: negotiated.bitrate_kbps,
+                            hdr: negotiated.hdr,
+                            yuv444: negotiated.yuv444,
                         }) {
-                            Ok(next_cap) => {
-                                capturer = next_cap;
-                                spec.display_id = Some(resolved.clone());
-                                last_frame = None;
-                                has_unencoded_fresh = false;
-                                if let Some(disp) = host_caps
-                                    .displays
-                                    .iter()
-                                    .find(|d| d.id.eq_ignore_ascii_case(resolved))
-                                {
-                                    let cap_w = (disp.width.max(320) + 1) & !1;
-                                    let cap_h = (disp.height.max(180) + 1) & !1;
-                                    let (max_enc_w, max_enc_h) = active_encoder_bounds(
-                                        &host_caps,
-                                        &client_decoders,
-                                        &negotiated,
-                                    );
-                                    let (enc_w, enc_h) = fit_within_bounds(
-                                        cap_w,
-                                        cap_h,
-                                        max_enc_w,
-                                        max_enc_h,
-                                    );
-                                    negotiated.capture_width = cap_w;
-                                    negotiated.capture_height = cap_h;
-                                    negotiated.encode_width = enc_w;
-                                    negotiated.encode_height = enc_h;
-                                    negotiated.host_dpi_scale_pct =
-                                        (disp.scale_factor.clamp(0.5, 4.0) * 100.0).round() as u16;
-                                }
-                                encoder = None;
-                                if let Ok(next_enc) = (encoder_factory)(EncoderConfig {
-                                    codec: negotiated.codec,
-                                    backend: negotiated.host_backend,
-                                    width: negotiated.encode_width,
-                                    height: negotiated.encode_height,
-                                    fps: u32::from(negotiated.fps.max(15)),
-                                    bitrate_kbps: negotiated.bitrate_kbps,
-                                    hdr: negotiated.hdr,
-                                    yuv444: negotiated.yuv444,
-                                }) {
-                                    encoder = Some(next_enc);
-                                    let next_epoch =
-                                        active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-                                    packetizer.set_session_epoch(next_epoch);
-                                    if let Ok(mut ring) = nack_ring.lock() {
-                                        ring.clear();
-                                    }
-                                    if let Ok(mut p) = pacer.lock() {
-                                        p.clear_video();
-                                    }
-                                    need_idr = true;
-                                    last_idr_sent_at = None;
-                                    abr_state.reset(&negotiated, Instant::now());
-                                    let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
-                                        session_epoch: next_epoch,
-                                        profile: negotiated.clone(),
-                                    });
-                                }
+                            encoder = Some(next_enc);
+                            let next_epoch =
+                                active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                            packetizer.set_session_epoch(next_epoch);
+                            if let Ok(mut ring) = nack_ring.lock() {
+                                ring.clear();
                             }
-                            Err(err) => {
-                                warn!("host SwitchDisplay failed for {resolved}: {err:#}");
+                            if let Ok(mut p) = pacer.lock() {
+                                p.clear_video();
                             }
+                            need_idr = true;
+                            last_idr_sent_at = None;
+                            abr_state.reset(&negotiated, Instant::now());
+                            let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
+                                session_epoch: next_epoch,
+                                profile: negotiated.clone(),
+                            });
                         }
                     }
                 }
@@ -1927,52 +2079,77 @@ fn run_host_capture_encode_loop(
             continue;
         }
 
-        let t_cap0 = Instant::now();
-        let cap_timeout_ms = 16;
-        let tick = capturer.acquire_next(cap_timeout_ms)?;
-        let cap_us = t_cap0.elapsed().as_micros() as u32;
+        // Drift-free phase-locked pacing against decoupled capture mailbox.
+        let base_period = Duration::from_micros(1_000_000 / u64::from(negotiated.fps.max(15)));
+        let frame_period = if is_wan && (rtt_severe_now || abr_state.is_rtt_severe(cur_rtt_ms)) {
+            base_period.max(Duration::from_millis(33))
+        } else {
+            base_period
+        };
 
-        if let Some(shape) = tick.pointer_shape {
-            let _ = ctrl_out_tx.send(ControlMessage::CursorShape(CursorShapeUpdate {
-                shape_hash: shape.shape_hash,
-                width: shape.width,
-                height: shape.height,
-                hotspot_x: shape.hotspot_x,
-                hotspot_y: shape.hotspot_y,
-                visible: shape.visible,
-                rgba32: shape.rgba32,
-                system_cursor: shape.system_cursor,
-                host_dpi_scale_pct: negotiated.host_dpi_scale_pct,
-            }));
-        }
-        if let Some(relative) = tick.pointer_locked_hint {
-            let _ = ctrl_out_tx.send(ControlMessage::Input(InputEvent::PointerModeChanged {
-                relative,
-            }));
-        }
+        let now = Instant::now();
+        let wait_until_slot = if need_idr {
+            Duration::ZERO
+        } else {
+            next_encode_deadline
+                .map(|dl| dl.saturating_duration_since(now))
+                .unwrap_or(Duration::ZERO)
+        };
 
-        if let Some(fresh_frame) = tick.frame {
+        let (pulled_frame, pulled_cap_us, pulled_cap_count) = {
+            let (lock, cvar) = &*capture_mailbox;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            if !guard.fresh && !has_unencoded_fresh && !need_idr {
+                let wait_dur = wait_until_slot.max(Duration::from_millis(8));
+                if let Ok((g, _)) = cvar.wait_timeout(guard, wait_dur) {
+                    guard = g;
+                } else {
+                    break;
+                }
+            } else if !wait_until_slot.is_zero() {
+                drop(guard);
+                std::thread::sleep(wait_until_slot.min(Duration::from_millis(8)));
+                guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+            }
+            let cnt = guard.cap_count;
+            guard.cap_count = 0;
+            let cap_us = guard.latest_cap_us;
+            let frame = if guard.fresh {
+                guard.fresh = false;
+                guard.latest_frame.take()
+            } else {
+                None
+            };
+            (frame, cap_us, cnt)
+        };
+
+        if pulled_cap_count > 0 {
+            diag_cap = diag_cap.saturating_add(pulled_cap_count);
+            cap_samples.push(pulled_cap_us);
+        }
+        if let Some(fresh_frame) = pulled_frame {
             last_fresh_pts_us = fresh_frame.pts_us();
             last_frame_update_at = Instant::now();
             last_idle_refine_at = last_frame_update_at;
             idle_refine_remaining = IDLE_REFINE_FRAMES;
             last_frame = Some(fresh_frame);
             has_unencoded_fresh = true;
-            diag_cap = diag_cap.saturating_add(1);
-            cap_samples.push(cap_us);
         }
-        let base_interval = Duration::from_micros(900_000 / u64::from(negotiated.fps.max(15)));
-        let target_frame_interval = if is_wan && (rtt_severe_now || abr_state.is_rtt_severe(cur_rtt_ms))
-        {
-            base_interval.max(Duration::from_millis(33))
-        } else {
-            base_interval
-        };
-        let pacing_ready =
-            need_idr || last_encoded_at.is_none_or(|t| t.elapsed() >= target_frame_interval);
+
+        let now_enc = Instant::now();
+        let pacing_ready = need_idr || next_encode_deadline.is_none_or(|dl| now_enc >= dl);
         let frame_to_encode = if has_unencoded_fresh && pacing_ready {
             has_unencoded_fresh = false;
-            last_encoded_at = Some(Instant::now());
+            next_encode_deadline = match next_encode_deadline {
+                Some(prev) if prev + frame_period > now_enc => Some(prev + frame_period),
+                _ => Some(now_enc + frame_period),
+            };
             last_frame.as_ref()
         } else if !has_unencoded_fresh {
             let should_refine = !need_idr
@@ -1990,7 +2167,7 @@ fn run_host_capture_encode_loop(
                     let delta_us = (last_frame_update_at.elapsed().as_micros() as u64).max(1);
                     frame.set_pts_us(last_fresh_pts_us.saturating_add(delta_us));
                 }
-                last_encoded_at = Some(Instant::now());
+                next_encode_deadline = Some(now_enc + frame_period);
                 last_frame.as_ref()
             } else {
                 None
@@ -2192,6 +2369,17 @@ fn run_host_capture_encode_loop(
         }
     }
 
+    {
+        let (lock, cvar) = &*capture_mailbox;
+        if let Ok(mut g) = lock.lock() {
+            g.closed = true;
+            cvar.notify_all();
+        }
+    }
+    if let Some(handle) = capture_thread {
+        let _ = handle.join();
+    }
+
     Ok(())
 }
 
@@ -2325,9 +2513,21 @@ fn spawn_client_decode_worker(
                     Duration::from_millis(250)
                 };
                 let rtt_dur = Duration::from_micros(u64::from(shared_rtt_us.load(Ordering::Relaxed)));
-                let gap_timeout = rtt_dur
-                    .saturating_mul(2)
-                    .clamp(Duration::from_millis(80), Duration::from_millis(220));
+                let is_wan_decode = !matches!(route, RouteKind::LanDirect);
+                let gap_timeout = if is_wan_decode {
+                    rtt_dur
+                        .saturating_mul(5)
+                        .clamp(Duration::from_millis(130), Duration::from_millis(260))
+                } else {
+                    rtt_dur
+                        .saturating_mul(3)
+                        .clamp(Duration::from_millis(80), Duration::from_millis(160))
+                };
+                let gap_idr_cooldown = if is_wan_decode {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(250)
+                };
 
                 match decode_rx.recv_timeout(recv_wait) {
                     Ok(ClientDecodeCmd::Destroy) => {
@@ -2459,7 +2659,7 @@ fn spawn_client_decode_worker(
                                 awaiting_keyframe = true;
                                 gap_started_at = None;
                                 dec.flush();
-                                if last_gap_idr_at.elapsed() >= Duration::from_millis(250) {
+                                if last_gap_idr_at.elapsed() >= gap_idr_cooldown {
                                     last_gap_idr_at = Instant::now();
                                     let _ = decode_ev_tx.send(ClientDecodeEvent::RequestKeyFrame {
                                         epoch: worker_epoch,
@@ -2550,7 +2750,7 @@ fn spawn_client_decode_worker(
                                     awaiting_keyframe = true;
                                     gap_started_at = None;
                                     dec.flush();
-                                    if last_gap_idr_at.elapsed() >= Duration::from_millis(250) {
+                                    if last_gap_idr_at.elapsed() >= gap_idr_cooldown {
                                         last_gap_idr_at = Instant::now();
                                         let _ = decode_ev_tx.send(
                                             ClientDecodeEvent::RequestKeyFrame {
@@ -3517,6 +3717,7 @@ pub fn spawn_client_media_pipeline(
                             delay_gradient_us: st.delay_gradient_us.round() as i32,
                             delivered_kbps: st.delivered_kbps,
                             highest_transport_seq: st.highest_transport_seq,
+                            rtt_us,
                         });
                         let _ = media.try_send_datagram(&twcc);
                         let _ = ctrl_out_tx.send(ControlMessage::ReceiverFeedback {

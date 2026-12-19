@@ -6,7 +6,9 @@ use fluxdesk_core::{
     DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, StreamUiState,
     VideoScaleMode,
 };
-use fluxdesk_proto::{ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, StreamProfile};
+use fluxdesk_proto::{
+    ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, StreamProfile, SystemCursorKind,
+};
 use tokio::sync::{mpsc, watch};
 
 use super::video_renderer::NativeVideoRenderer;
@@ -285,7 +287,17 @@ impl StreamBridge {
     }
 
     /// Store latest remote hardware cursor shape and wake the attached stream HWND to refresh it.
-    pub fn emit_cursor(&self, shape: CursorShapeUpdate) {
+    pub fn emit_cursor(&self, mut shape: CursorShapeUpdate) {
+        let game_mode = self.game_mode.load(Ordering::Relaxed);
+        let manual_lock = self.pointer_lock_manual.load(Ordering::Relaxed);
+        // Never hide the user's desktop cursor during normal office/desktop control
+        // (e.g. Windows "hide pointer while typing" or transient DXGI cursor gaps).
+        if !shape.visible && !game_mode && !manual_lock {
+            return;
+        }
+        if shape.visible && shape.system_cursor.is_none() && shape.rgba32.is_empty() {
+            shape.system_cursor = Some(SystemCursorKind::Arrow);
+        }
         let hidden = !shape.visible;
         let prev_hidden = self.remote_cursor_hidden.swap(hidden, Ordering::Relaxed);
         if let Ok(mut g) = self.cursor_shape.lock() {

@@ -243,6 +243,7 @@ pub struct TwccFeedbackDatagram {
     pub delay_gradient_us: i32,
     pub delivered_kbps: u32,
     pub highest_transport_seq: u32,
+    pub rtt_us: u32,
 }
 
 pub fn encode_audio_datagram(
@@ -517,7 +518,7 @@ pub fn encode_twcc_feedback_datagram(
         fb.loss_rate_bps,
         fb.fec_recovery_bps,
         0,
-        0,
+        fb.rtt_us,
         12,
         0,
         0,
@@ -551,6 +552,7 @@ pub fn decode_twcc_feedback_datagram(buf: &[u8]) -> Option<TwccFeedbackDatagram>
         delay_gradient_us: i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
         delivered_kbps: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
         highest_transport_seq: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        rtt_us: hdr.capture_ts_us,
     })
 }
 
@@ -664,6 +666,7 @@ mod tests {
             delay_gradient_us: -1200,
             delivered_kbps: 24_500,
             highest_transport_seq: 42_000,
+            rtt_us: 19_200,
         };
         assert_eq!(
             decode_twcc_feedback_datagram(&encode_twcc_feedback_datagram(fb)),

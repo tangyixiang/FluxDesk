@@ -259,15 +259,16 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     ctx->time_base = (AVRational){ 1, fps };
     ctx->framerate = (AVRational){ fps, 1 };
     ctx->bit_rate = (int64_t)cfg->bitrate_bps;
-    ctx->rc_max_rate = ((int64_t)cfg->bitrate_bps * 135) / 100;
+    ctx->rc_max_rate = ((int64_t)cfg->bitrate_bps * 115) / 100;
     {
-        /* 350ms VBV buffer avoids 1.5-frame starvation on desktop text/scroll while bounding bursts. */
-        int64_t vbv_bits = ((int64_t)cfg->bitrate_bps * 35) / 100;
+        /* 100ms low-latency VBV bounds 2K keyframe bursts (~80-150KB) over WAN/EasyTier while
+           keeping sharp desktop text quality. */
+        int64_t vbv_bits = (int64_t)cfg->bitrate_bps / 10;
         if (vbv_bits < 131072) {
             vbv_bits = 131072;
         }
-        if (vbv_bits > 200000000) {
-            vbv_bits = 200000000;
+        if (vbv_bits > 80000000) {
+            vbv_bits = 80000000;
         }
         ctx->rc_buffer_size = (int)vbv_bits;
     }
@@ -294,7 +295,8 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
             av_opt_set(ctx->priv_data, "tune", "ll", 0);
             av_opt_set(ctx->priv_data, "rc", "vbr", 0);
             av_opt_set_int(ctx->priv_data, "spatial-aq", 1, 0);
-            av_opt_set_int(ctx->priv_data, "aq-strength", 8, 0);
+            av_opt_set_int(ctx->priv_data, "aq-strength", 6, 0);
+            av_opt_set_int(ctx->priv_data, "init_qpI", 26, 0);
         } else {
             av_opt_set(ctx->priv_data, "preset", "p1", 0);
             av_opt_set(ctx->priv_data, "tune", "ull", 0);
@@ -727,14 +729,14 @@ int ff_enc_reconfigure_bitrate(
     /* Never mutate time_base or framerate on a live AVCodecContext (NVENC/AMF reject or corrupt
        rate control when time_base changes mid-stream). Only adjust bitrate & VBV budget. */
     enc->ctx->bit_rate = (int64_t)bitrate_bps;
-    enc->ctx->rc_max_rate = ((int64_t)bitrate_bps * 135) / 100;
+    enc->ctx->rc_max_rate = ((int64_t)bitrate_bps * 115) / 100;
     {
-        int64_t vbv_bits = ((int64_t)bitrate_bps * 35) / 100;
+        int64_t vbv_bits = (int64_t)bitrate_bps / 10;
         if (vbv_bits < 131072) {
             vbv_bits = 131072;
         }
-        if (vbv_bits > 200000000) {
-            vbv_bits = 200000000;
+        if (vbv_bits > 80000000) {
+            vbv_bits = 80000000;
         }
         enc->ctx->rc_buffer_size = (int)vbv_bits;
     }

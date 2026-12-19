@@ -857,7 +857,9 @@ float4 main(VSOut input) : SV_TARGET {
                 }
                 draw_res?;
 
-                let present_hr = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                // VSync-aligned flip presentation eliminates micro-judder / frame-collapse when
+                // frames arrive unevenly across network bursts, keeping 60/120/144Hz motion silky.
+                let present_hr = p.swap_chain.Present(1, DXGI_PRESENT(0));
                 self.diag_last_hr = present_hr.0;
                 present_hr.ok()?;
                 let _ = p.comp_device.Commit();
@@ -906,8 +908,8 @@ float4 main(VSOut input) : SV_TARGET {
             let swap_chain: IDXGISwapChain2 = sc1.cast()?;
             let waitable_object = unsafe {
                 swap_chain
-                    .SetMaximumFrameLatency(1)
-                    .context("SetMaximumFrameLatency(1) failed")?;
+                    .SetMaximumFrameLatency(2)
+                    .context("SetMaximumFrameLatency(2) failed")?;
                 let h = swap_chain.GetFrameLatencyWaitableObject();
                 _comp_visual.SetContent(&swap_chain)?;
                 comp_target.SetRoot(&_comp_visual)?;
