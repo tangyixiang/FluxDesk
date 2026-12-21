@@ -23,11 +23,11 @@ pub use permissions::{
     PermissionCheck, PermissionState, check_permissions, check_permissions_cached,
     open_permission_pane, refresh_permissions_cache, relaunch_current_app,
 };
-pub use power::HostPowerGuard;
+pub use power::{HostPowerGuard, TimerResolutionGuard};
 pub use privacy::{
     PRIVACY_HEARTBEAT_TIMEOUT, PrivacyScreenGuard, PrivacyScreenTier,
     mount_windows_virtual_display, probe_windows_iddcx_driver, recover_displays_if_sentinel_present,
-    restore_physical_display_topology, unmount_windows_virtual_display,
+    restore_physical_display_topology, supports_privacy_screen, unmount_windows_virtual_display,
 };
 pub use process::{ManagedChild, configure_background_command};
 pub use secrets::SecretStore;

@@ -259,13 +259,16 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     ctx->time_base = (AVRational){ 1, fps };
     ctx->framerate = (AVRational){ fps, 1 };
     ctx->bit_rate = (int64_t)cfg->bitrate_bps;
-    ctx->rc_max_rate = ((int64_t)cfg->bitrate_bps * 115) / 100;
+    ctx->rc_max_rate = (cfg->backend == FF_BACKEND_AMF)
+        ? ((int64_t)cfg->bitrate_bps * 115) / 100
+        : ((int64_t)cfg->bitrate_bps * 125) / 100;
     {
-        /* 100ms low-latency VBV bounds 2K keyframe bursts (~80-150KB) over WAN/EasyTier while
-           keeping sharp desktop text quality. */
-        int64_t vbv_bits = (int64_t)cfg->bitrate_bps / 10;
-        if (vbv_bits < 131072) {
-            vbv_bits = 131072;
+        /* Keep AMF VBV tighter (166ms) to prevent 32Mbps keyframe spikes; 250ms for others. */
+        int64_t vbv_bits = (cfg->backend == FF_BACKEND_AMF)
+            ? (int64_t)cfg->bitrate_bps / 6
+            : (int64_t)cfg->bitrate_bps / 4;
+        if (vbv_bits < 262144) {
+            vbv_bits = 262144;
         }
         if (vbv_bits > 80000000) {
             vbv_bits = 80000000;
@@ -296,7 +299,10 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
             av_opt_set(ctx->priv_data, "rc", "vbr", 0);
             av_opt_set_int(ctx->priv_data, "spatial-aq", 1, 0);
             av_opt_set_int(ctx->priv_data, "aq-strength", 6, 0);
-            av_opt_set_int(ctx->priv_data, "init_qpI", 26, 0);
+            av_opt_set_int(ctx->priv_data, "init_qpI", 24, 0);
+            av_opt_set_int(ctx->priv_data, "init_qpP", 24, 0);
+            ctx->qmin = 10;
+            ctx->qmax = 33;
         } else {
             av_opt_set(ctx->priv_data, "preset", "p1", 0);
             av_opt_set(ctx->priv_data, "tune", "ull", 0);
@@ -326,6 +332,9 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         }
         av_opt_set(ctx->priv_data, "header_insertion_mode", "idr", 0);
         av_opt_set_int(ctx->priv_data, "forced_idr", 1, 0);
+        av_opt_set_int(ctx->priv_data, "enforce_hrd", 1, 0);
+        av_opt_set_int(ctx->priv_data, "filler_data", 0, 0);
+        av_opt_set_int(ctx->priv_data, "vbaq", 0, 0);
         av_opt_set_int(ctx->priv_data, "latency", 1, 0);
         av_opt_set_int(ctx->priv_data, "preencode", 0, 0);
         av_opt_set_int(ctx->priv_data, "query_timeout", 20, 0);
@@ -726,20 +735,13 @@ int ff_enc_reconfigure_bitrate(
         set_err(err_buf, err_cap, "invalid encoder handle", 0);
         return FF_STATUS_ERR_RUNTIME;
     }
-    /* Never mutate time_base or framerate on a live AVCodecContext (NVENC/AMF reject or corrupt
-       rate control when time_base changes mid-stream). Only adjust bitrate & VBV budget. */
+    /* Never mutate time_base, framerate, or rc_buffer_size on a live AVCodecContext:
+       changing rc_buffer_size forces FFmpeg NVENC to call nvEncReconfigureEncoder(forceIDR=1)
+       and resets VBV, causing periodic IDR bursts and QP pumping. */
     enc->ctx->bit_rate = (int64_t)bitrate_bps;
-    enc->ctx->rc_max_rate = ((int64_t)bitrate_bps * 115) / 100;
-    {
-        int64_t vbv_bits = (int64_t)bitrate_bps / 10;
-        if (vbv_bits < 131072) {
-            vbv_bits = 131072;
-        }
-        if (vbv_bits > 80000000) {
-            vbv_bits = 80000000;
-        }
-        enc->ctx->rc_buffer_size = (int)vbv_bits;
-    }
+    enc->ctx->rc_max_rate = (enc->backend == FF_BACKEND_AMF)
+        ? ((int64_t)bitrate_bps * 115) / 100
+        : ((int64_t)bitrate_bps * 125) / 100;
     return FF_STATUS_OK;
 }
 

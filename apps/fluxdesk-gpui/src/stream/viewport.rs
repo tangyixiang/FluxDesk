@@ -6,7 +6,7 @@ use fluxdesk_core::{
     LiveStreamHudStats, RouteKind, StreamPhase, StreamUiState, VideoScaleMode, backend_cli_name,
     gpui_key_to_hid_usage,
 };
-use fluxdesk_proto::{ControlMessage, DisplayInfo, InputEvent, MediaBackend, VideoCodec};
+use fluxdesk_proto::{ControlMessage, DisplayInfo, InputEvent, MediaBackend, OsKind, VideoCodec};
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::warn;
@@ -84,9 +84,11 @@ pub struct StreamViewport {
     active_display_id: Option<String>,
     active_display_index: u32,
     audio_muted: bool,
+    clipboard_sync: bool,
     privacy_screen: bool,
     manual_pointer_lock: bool,
     intercept_shortcuts: bool,
+    local_notice: Option<(String, Instant)>,
     file_drag_over: bool,
     suppressed_hotkey_hid: Option<u16>,
     last_modifiers: Modifiers,
@@ -109,10 +111,15 @@ struct UiFingerprint {
     capture_size: (u32, u32),
     encode_size: (u32, u32),
     fps: u16,
+    bitrate_kbps: u32,
     host_backend: u8,
     client_backend: u8,
+    yuv444: bool,
+    compat_mode: bool,
+    privacy_screen_active: bool,
     overlay_visible: bool,
     input_uipi_blocked: bool,
+    status_notice: Option<String>,
     last_error: Option<String>,
     rx_fps: u16,
     render_fps: u16,
@@ -173,10 +180,15 @@ fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
         capture_size: st.capture_size,
         encode_size: st.encode_size,
         fps: st.fps,
+        bitrate_kbps: st.bitrate_kbps,
         host_backend: backend_code(st.host_backend),
         client_backend: backend_code(st.client_backend),
+        yuv444: st.yuv444,
+        compat_mode: st.compat_mode,
+        privacy_screen_active: st.privacy_screen_active,
         overlay_visible,
         input_uipi_blocked: st.input_uipi_blocked,
+        status_notice: st.status_notice.clone(),
         last_error: st.last_error.clone(),
         rx_fps,
         render_fps,
@@ -323,11 +335,6 @@ impl StreamViewport {
                 let keep_going = this.update(cx, |view, cx| {
                     if view.bridge.active_meta().is_none() {
                         closed = true;
-                        if !timer_closing.swap(true, Ordering::Relaxed) {
-                            let _ = weak_win.update(cx, |_, window, _| {
-                                window.remove_window();
-                            });
-                        }
                         return;
                     }
                     let mut should_notify = false;
@@ -344,13 +351,29 @@ impl StreamViewport {
                         view.meta.negotiated.encode_width = st.encode_size.0;
                         view.meta.negotiated.encode_height = st.encode_size.1;
                         view.meta.negotiated.fps = st.fps;
+                        if st.bitrate_kbps > 0 {
+                            view.meta.negotiated.bitrate_kbps = st.bitrate_kbps;
+                        }
                         view.meta.negotiated.host_backend = st.host_backend;
                         view.meta.negotiated.client_backend = st.client_backend;
                         view.meta.negotiated.yuv444 = st.yuv444;
+                        view.privacy_screen = st.privacy_screen_active;
+                        if st.status_notice != view.ui_state.status_notice {
+                            if let Some(ref msg) = st.status_notice {
+                                view.local_notice = Some((msg.clone(), Instant::now()));
+                                should_notify = true;
+                            }
+                        }
                         let fp = ui_fingerprint(&st, visible);
                         if fp != view.last_ui_fingerprint {
                             view.last_ui_fingerprint = fp;
                             view.ui_state = st;
+                            should_notify = true;
+                        }
+                    }
+                    if let Some((_, ts)) = &view.local_notice {
+                        if ts.elapsed() >= Duration::from_secs(4) {
+                            view.local_notice = None;
                             should_notify = true;
                         }
                     }
@@ -374,7 +397,15 @@ impl StreamViewport {
                         cx.notify();
                     }
                 });
-                if closed || keep_going.is_err() {
+                if closed {
+                    if !timer_closing.swap(true, Ordering::Relaxed) {
+                        let _ = weak_win.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    break;
+                }
+                if keep_going.is_err() {
                     break;
                 }
             }
@@ -385,24 +416,26 @@ impl StreamViewport {
         let scale_mode = meta.scale_mode;
         let sharpen = meta.sharpen;
         let audio_muted = meta.audio_muted.load(Ordering::Relaxed);
+        let clipboard_sync = meta.clipboard_enabled.load(Ordering::Relaxed);
         let manual_pointer_lock = bridge.pointer_lock_manual.load(Ordering::Relaxed);
         let intercept_shortcuts = bridge.intercept_shortcuts.load(Ordering::Relaxed);
-        let match_client_resolution = backend
-            .snapshot
-            .lock()
-            .map(|s| s.config.stream_defaults.match_client_resolution)
-            .unwrap_or(true);
-        let (selected_native_res, preset_display_id) = backend
+        let (match_client_resolution, selected_native_res, preset_display_id) = backend
             .snapshot
             .lock()
             .ok()
-            .and_then(|s| {
-                s.config
+            .map(|s| {
+                let p = s
+                    .config
                     .device_presets
                     .get(&meta.device.device_id)
-                    .map(|p| (p.width.is_none() || p.height.is_none(), p.display_id.clone()))
+                    .unwrap_or(&s.config.stream_defaults);
+                (
+                    meta.remote_display_match_supported && p.match_client_resolution,
+                    p.width.is_none() || p.height.is_none(),
+                    p.display_id.clone(),
+                )
             })
-            .unwrap_or((true, None));
+            .unwrap_or((false, true, None));
 
         let displays = meta.remote_displays.clone();
         let active_display_id = preset_display_id.or_else(|| {
@@ -444,9 +477,11 @@ impl StreamViewport {
             active_display_id,
             active_display_index,
             audio_muted,
-            privacy_screen: false,
+            clipboard_sync,
+            privacy_screen: initial_ui_state.privacy_screen_active,
             manual_pointer_lock,
             intercept_shortcuts,
+            local_notice: None,
             file_drag_over: false,
             suppressed_hotkey_hid: None,
             last_modifiers: Modifiers::default(),
@@ -608,7 +643,15 @@ impl StreamViewport {
         ((orb_x, orb_y), panel_rect)
     }
 
+    fn show_notice(&mut self, msg: impl Into<String>) {
+        self.local_notice = Some((msg.into(), Instant::now()));
+    }
+
     fn toggle_pointer_lock(&mut self) {
+        if !self.manual_pointer_lock && !self.bridge.is_accessibility_tap_active() {
+            self.show_notice("指针锁定需要授予辅助功能权限");
+            return;
+        }
         self.manual_pointer_lock = !self.manual_pointer_lock;
         self.bridge
             .pointer_lock_manual
@@ -658,6 +701,10 @@ impl StreamViewport {
     }
 
     fn set_match_client_resolution(&mut self, enable: bool, window: &Window) {
+        if !self.meta.remote_display_match_supported {
+            self.match_client_resolution = false;
+            return;
+        }
         self.match_client_resolution = enable;
         if enable {
             let scale = window.scale_factor();
@@ -671,6 +718,7 @@ impl StreamViewport {
             self.bridge
                 .send_control_cmd(ControlMessage::RequestDisplayMatch { width: 0, height: 0 });
         }
+        self.persist_device_preset();
     }
 
     fn prompt_send_files(&mut self, cx: &mut Context<Self>) {
@@ -703,18 +751,31 @@ impl StreamViewport {
     }
 
     fn toggle_privacy_screen(&mut self) {
-        self.privacy_screen = !self.privacy_screen;
+        if !self.meta.remote_privacy_supported {
+            self.show_notice("当前被控端系统不支持隐私屏");
+            return;
+        }
+        let target = !self.privacy_screen;
+        self.privacy_screen = target;
         self.bridge
-            .send_control_cmd(ControlMessage::PrivacyScreenToggle {
-                enabled: self.privacy_screen,
-            });
+            .send_control_cmd(ControlMessage::PrivacyScreenToggle { enabled: target });
     }
 
     fn toggle_shortcuts(&mut self) {
+        if !self.intercept_shortcuts && !self.bridge.is_accessibility_tap_active() {
+            self.show_notice("拦截系统快捷键需要授予辅助功能权限");
+            return;
+        }
         self.intercept_shortcuts = !self.intercept_shortcuts;
         self.bridge
             .intercept_shortcuts
             .store(self.intercept_shortcuts, Ordering::Relaxed);
+    }
+
+    fn toggle_clipboard_sync(&mut self) {
+        self.clipboard_sync = !self.clipboard_sync;
+        self.bridge.set_clipboard_enabled(self.clipboard_sync);
+        self.persist_device_preset();
     }
 
     fn toggle_cmd_ctrl_map(&mut self) {
@@ -777,6 +838,8 @@ impl StreamViewport {
         preset.scale_mode = self.scale_mode;
         preset.sharpen = self.sharpen;
         preset.fullscreen = self.is_fullscreen;
+        preset.clipboard_sync = self.clipboard_sync;
+        preset.match_client_resolution = self.match_client_resolution;
         cfg.device_presets.insert(device_id, preset);
         self.backend.send(BackendCommand::SaveConfig(cfg));
     }
@@ -1040,6 +1103,7 @@ impl StreamViewport {
 
 impl Drop for StreamViewport {
     fn drop(&mut self) {
+        self.window_closing.store(true, Ordering::Relaxed);
         self.attachment.take();
         #[cfg(target_os = "macos")]
         self.macos_attachment.take();
@@ -1371,6 +1435,38 @@ impl Render for StreamViewport {
             );
         }
 
+        if let Some((ref notice, ts)) = self.local_notice {
+            if ts.elapsed() < Duration::from_secs(4) {
+                let top_offset = if self.ui_state.input_uipi_blocked {
+                    54.0
+                } else {
+                    16.0
+                };
+                root = root.child(
+                    div()
+                        .id("stream-notice-pill")
+                        .absolute()
+                        .top(px(top_offset))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(theme::bg_overlay())
+                                .border_1()
+                                .border_color(theme::overlay_border())
+                                .text_size(px(12.0))
+                                .text_color(theme::text_primary())
+                                .child(notice.clone()),
+                        ),
+                );
+            }
+        }
+
         if self.show_hud {
             let cap_w = self.meta.negotiated.capture_width;
             let cap_h = self.meta.negotiated.capture_height;
@@ -1692,15 +1788,18 @@ impl StreamViewport {
             );
         }
 
-        let mut res_chips = div().flex().flex_wrap().gap(px(5.0)).child(chip_btn(
-            "pop-res-auto",
-            "自适应",
-            match_res,
-            cx.listener(|this, _, window, cx| {
-                this.set_match_client_resolution(true, window);
-                cx.notify();
-            }),
-        ));
+        let mut res_chips = div().flex().flex_wrap().gap(px(5.0));
+        if self.meta.remote_display_match_supported {
+            res_chips = res_chips.child(chip_btn(
+                "pop-res-auto",
+                "自适应",
+                match_res,
+                cx.listener(|this, _, window, cx| {
+                    this.set_match_client_resolution(true, window);
+                    cx.notify();
+                }),
+            ));
+        }
         for (idx, (label, dims)) in res_opts.into_iter().enumerate() {
             let active = !match_res
                 && match dims {
@@ -1800,10 +1899,12 @@ impl StreamViewport {
             col = col.child(pop_section("显示器", disp_chips));
         }
 
-        col.child(pop_section("分辨率", res_chips))
+        let mut col = col
+            .child(pop_section("分辨率", res_chips))
             .child(pop_section("帧率", fps_chips))
-            .child(pop_section("画面缩放", scale_chips))
-            .child(pop_toggle_row(
+            .child(pop_section("画面缩放", scale_chips));
+        if self.meta.supports_yuv444 || yuv444_active {
+            col = col.child(pop_toggle_row(
                 "真彩 4:4:4",
                 "pop-yuv444",
                 yuv444_active,
@@ -1814,97 +1915,94 @@ impl StreamViewport {
                         });
                     cx.notify();
                 }),
-            ))
-            .child(pop_toggle_row(
-                "文字锐利增强",
-                "pop-sharpen",
-                self.sharpen,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_sharpen();
-                    cx.notify();
-                }),
-            ))
+            ));
+        }
+        col.child(pop_toggle_row(
+            "文字锐利增强",
+            "pop-sharpen",
+            self.sharpen,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_sharpen();
+                cx.notify();
+            }),
+        ))
     }
 
     fn render_input_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let clip_sync = self
-            .backend
-            .snapshot
-            .lock()
-            .map(|s| s.config.stream_defaults.clipboard_sync)
-            .unwrap_or(true);
+        let clip_sync = self.clipboard_sync;
         let cmd_ctrl_swap = !self.game_mode;
-        let locked = self.bridge.is_pointer_locked();
+        let tap_active = self.bridge.is_accessibility_tap_active();
+        let locked = tap_active && self.bridge.is_pointer_locked();
+        let shortcuts_on = tap_active && self.intercept_shortcuts;
 
-        div()
+        let mut action_row = div().flex().items_center().gap(px(6.0));
+        if self.meta.remote_os == OsKind::Windows {
+            action_row = action_row.child(
+                div()
+                    .id("pop-in-cad")
+                    .flex_1()
+                    .cursor_pointer()
+                    .h(px(30.0))
+                    .rounded(px(8.0))
+                    .bg(theme::overlay_btn_bg())
+                    .border_1()
+                    .border_color(theme::overlay_border())
+                    .hover(|s| s.bg(theme::overlay_btn_hover()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(theme::text_primary())
+                    .on_click(cx.listener(|this, _, _, _cx| {
+                        this.send_ctrl_alt_del();
+                    }))
+                    .child("Ctrl + Alt + Del"),
+            );
+        }
+        action_row = action_row.child(
+            div()
+                .id("pop-in-lock-btn")
+                .flex_1()
+                .cursor_pointer()
+                .h(px(30.0))
+                .rounded(px(8.0))
+                .bg(if locked {
+                    theme::accent_soft()
+                } else {
+                    theme::overlay_btn_bg()
+                })
+                .border_1()
+                .border_color(if locked {
+                    theme::accent()
+                } else {
+                    theme::overlay_border()
+                })
+                .hover(|s| s.bg(theme::overlay_btn_hover()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(if locked {
+                    theme::accent()
+                } else {
+                    theme::text_primary()
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_pointer_lock();
+                    cx.notify();
+                }))
+                .child(if locked { "解除锁定" } else { "指针锁定" }),
+        );
+
+        let mut col = div()
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("pop-in-cad")
-                            .flex_1()
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(theme::overlay_btn_bg())
-                            .border_1()
-                            .border_color(theme::overlay_border())
-                            .hover(|s| s.bg(theme::overlay_btn_hover()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .text_color(theme::text_primary())
-                            .on_click(cx.listener(|this, _, _, _cx| {
-                                this.send_ctrl_alt_del();
-                            }))
-                            .child("Ctrl + Alt + Del"),
-                    )
-                    .child(
-                        div()
-                            .id("pop-in-lock-btn")
-                            .flex_1()
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(if locked {
-                                theme::accent_soft()
-                            } else {
-                                theme::overlay_btn_bg()
-                            })
-                            .border_1()
-                            .border_color(if locked {
-                                theme::accent()
-                            } else {
-                                theme::overlay_border()
-                            })
-                            .hover(|s| s.bg(theme::overlay_btn_hover()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .text_color(if locked {
-                                theme::accent()
-                            } else {
-                                theme::text_primary()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pointer_lock();
-                                cx.notify();
-                            }))
-                            .child(if locked { "解除锁定" } else { "指针锁定" }),
-                    ),
-            )
+            .child(action_row)
             .child(pop_toggle_row(
                 "拦截本地系统快捷键",
                 "pop-in-shortcuts",
-                self.intercept_shortcuts,
+                shortcuts_on,
                 cx.listener(|this, _, _, cx| {
                     this.toggle_shortcuts();
                     cx.notify();
@@ -1914,10 +2012,8 @@ impl StreamViewport {
                 "同步剪贴板",
                 "pop-in-clip",
                 clip_sync,
-                cx.listener(move |this, _, _, cx| {
-                    let mut cfg = this.backend.read_snapshot().config;
-                    cfg.stream_defaults.clipboard_sync = !clip_sync;
-                    this.backend.send(BackendCommand::SaveConfig(cfg));
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_clipboard_sync();
                     cx.notify();
                 }),
             ))
@@ -1929,18 +2025,24 @@ impl StreamViewport {
                     this.toggle_cmd_ctrl_map();
                     cx.notify();
                 }),
-            ))
+            ));
+        if !tap_active {
+            col = col.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::amber())
+                    .child("未授予辅助功能权限，系统快捷键拦截与指针锁定不可用"),
+            );
+        }
+        col
     }
 
     fn render_more_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_compat = self.ui_state.host_backend == MediaBackend::FfmpegOpenH264
-            || self.ui_state.client_backend == MediaBackend::FfmpegSw;
+        let is_compat = self.ui_state.compat_mode;
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .child(pop_toggle_row(
+        let mut col = div().flex().flex_col().gap(px(9.0));
+        if self.meta.remote_privacy_supported {
+            col = col.child(pop_toggle_row(
                 "被控端隐私屏",
                 "pop-more-privacy",
                 self.privacy_screen,
@@ -1948,33 +2050,34 @@ impl StreamViewport {
                     this.toggle_privacy_screen();
                     cx.notify();
                 }),
-            ))
-            .child(pop_toggle_row(
-                "右上角性能角标",
-                "pop-more-hud",
-                self.show_hud,
-                cx.listener(|this, _, _, cx| {
-                    this.show_hud = !this.show_hud;
-                    cx.notify();
-                }),
-            ))
-            .child(pop_toggle_row(
-                "兼容模式（软编/软解）",
-                "pop-compat",
-                is_compat,
-                cx.listener(move |this, _, _, cx| {
-                    this.bridge
-                        .send_control_cmd(ControlMessage::SwitchCompatMode { enable: !is_compat });
-                    cx.notify();
-                }),
-            ))
-            .child(
-                div()
-                    .pt(px(4.0))
-                    .text_size(px(10.5))
-                    .text_color(theme::text_muted())
-                    .child("热键: Ctrl+Shift+M 菜单 · F 全屏 · L 锁鼠 · H 角标"),
-            )
+            ));
+        }
+        col.child(pop_toggle_row(
+            "右上角性能角标",
+            "pop-more-hud",
+            self.show_hud,
+            cx.listener(|this, _, _, cx| {
+                this.show_hud = !this.show_hud;
+                cx.notify();
+            }),
+        ))
+        .child(pop_toggle_row(
+            "兼容模式（软编/软解）",
+            "pop-compat",
+            is_compat,
+            cx.listener(move |this, _, _, cx| {
+                this.bridge
+                    .send_control_cmd(ControlMessage::SwitchCompatMode { enable: !is_compat });
+                cx.notify();
+            }),
+        ))
+        .child(
+            div()
+                .pt(px(4.0))
+                .text_size(px(10.5))
+                .text_color(theme::text_muted())
+                .child("热键: Ctrl+Shift+M 菜单 · F 全屏 · L 锁鼠 · H 角标"),
+        )
     }
 
     fn render_diagnostic_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {

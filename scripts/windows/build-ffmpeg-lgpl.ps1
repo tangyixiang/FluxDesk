@@ -1,7 +1,8 @@
 param(
     [string]$OutDir = "",
     [string]$WorkDir = "",
-    [string]$FfmpegVersion = "8.1.4"
+    [string]$FfmpegVersion = "8.1.4",
+    [switch]$KeepWorkDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -134,22 +135,33 @@ $BashScript = @"
 set -euo pipefail
 export PATH="/usr/bin:/mingw64/bin:`$PATH"
 export VSLANG=1033
-if ! command -v make >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1 || ! command -v nasm >/dev/null 2>&1; then
+if ! command -v make >/dev/null 2>&1 || { [ ! -x /usr/bin/pkg-config ] && [ ! -x /mingw64/bin/pkg-config ]; } || ! command -v nasm >/dev/null 2>&1; then
   pacman -Sy --noconfirm make pkgconf diffutils nasm
+fi
+if [ -x /usr/bin/pkg-config ]; then
+  PKG_CONFIG="/usr/bin/pkg-config"
+elif [ -x /mingw64/bin/pkg-config ]; then
+  PKG_CONFIG="/mingw64/bin/pkg-config"
+else
+  echo "MSYS2 pkg-config not found under /usr/bin or /mingw64/bin" >&2
+  exit 1
 fi
 make -C "$MsysNvSrc" install PREFIX="$MsysNvPrefix"
 cd "$MsysBuild"
 export PKG_CONFIG_PATH="$MsysNvPrefix/lib/pkgconfig:$MsysVcpkgLib/pkgconfig"
-ACTUAL_NV_VER="`$(pkg-config --modversion ffnvcodec)"
+ACTUAL_NV_VER="`$("`$PKG_CONFIG" --modversion ffnvcodec)"
 if [ "`$ACTUAL_NV_VER" != "$NvCodecHeadersVersion" ]; then
   echo "Unexpected ffnvcodec version: `$ACTUAL_NV_VER (expected $NvCodecHeadersVersion)" >&2
   exit 1
 fi
+echo "Using pkg-config: `$PKG_CONFIG (`$("`$PKG_CONFIG" --version))"
+"`$PKG_CONFIG" --exists --print-errors "ffnvcodec >= $NvCodecHeadersVersion ffnvcodec < 12.0"
 sed -i 's/grep -q \^Microsoft/grep -qi Microsoft/g; s/grep \^Microsoft/grep -i Microsoft/g' "$MsysSrc/configure"
-"$MsysSrc/configure" \
+if ! "$MsysSrc/configure" \
   --prefix="$MsysOut" \
   --toolchain=msvc \
   --arch=x86_64 \
+  --pkg-config="`$PKG_CONFIG" \
   --enable-shared --disable-static \
   --disable-programs --disable-doc --disable-everything \
   --disable-network --disable-avdevice --disable-avformat --disable-avfilter --disable-swresample --disable-swscale \
@@ -161,7 +173,15 @@ sed -i 's/grep -q \^Microsoft/grep -qi Microsoft/g; s/grep \^Microsoft/grep -i M
   --enable-parser=h264,hevc,vp9 \
   --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,dump_extra \
   --extra-cflags="-MD -I$MsysNvPrefix/include -I$MsysVcpkgInc" \
-  --extra-ldflags="-LIBPATH:$MsysVcpkgLib"
+  --extra-ldflags="-LIBPATH:$MsysVcpkgLib"; then
+  if [ -f ffbuild/config.log ]; then
+    echo "=== ffbuild/config.log (ffnvcodec) ===" >&2
+    grep -n -C 15 "ffnvcodec" ffbuild/config.log | tail -n 80 >&2 || true
+    echo "=== ffbuild/config.log (tail) ===" >&2
+    tail -n 60 ffbuild/config.log >&2 || true
+  fi
+  exit 1
+fi
 sed -i 's/^#define CC_IDENT .*/#define CC_IDENT "msvc"/' config.h
 make -j`$(nproc)
 make install
@@ -189,4 +209,7 @@ foreach ($ExtraDllPattern in @("openh264*.dll", "vpx*.dll", "libvpl*.dll", "vpl*
 }
 
 [System.IO.File]::WriteAllText($VersionStamp, "$BuildStamp`n", [System.Text.UTF8Encoding]::new($false))
+if (-not $KeepWorkDir -and (Test-Path $WorkDir)) {
+    Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
+}
 Write-Host "FFmpeg LGPL Windows x64 SDK ($BuildStamp) built at $OutDir"

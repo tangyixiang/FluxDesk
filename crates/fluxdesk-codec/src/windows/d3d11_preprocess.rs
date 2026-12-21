@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -49,6 +50,8 @@ pub enum PreprocessFormat {
     Nv12,
     /// 10-bit 4:2:0 HDR ST.2084 PQ (`DXGI_FORMAT_P010`).
     P010,
+    /// 8-bit BGRA (`DXGI_FORMAT_B8G8R8A8_UNORM`) for NVENC YUV444 scaling/rotation.
+    Bgra8,
 }
 
 const HLSL_RGB_TO_NV12: &str = r#"
@@ -159,7 +162,8 @@ float3 SampleRgb(uint2 outCoord)
         srcUv = float2(1.0 - uv.y, uv.x);
     }
     float4 c = SrcTex.SampleLevel(LinearClamp, srcUv, 0.0);
-    return (isHdr != 0) ? LinearToPq(c.rgb) : saturate(c.rgb);
+    float3 lin = (isHdr != 0) ? c.rgb : pow(saturate(c.rgb), 2.2);
+    return LinearToPq(lin);
 }
 
 float RgbToY2020(float3 rgb)
@@ -200,6 +204,47 @@ void main(uint3 tid : SV_DispatchThreadID)
 }
 "#;
 
+const HLSL_RGB_TO_BGRA: &str = r#"
+cbuffer CscParams : register(b0)
+{
+    uint outWidth;
+    uint outHeight;
+    uint rotation;
+    uint isHdr;
+};
+
+Texture2D<float4> SrcTex : register(t0);
+SamplerState LinearClamp : register(s0);
+RWTexture2D<unorm float4> OutBgra : register(u0);
+
+float3 ToneMapReinhard(float3 hdr)
+{
+    float3 x = max(hdr, 0.0);
+    float3 mapped = x / (1.0 + x);
+    return pow(saturate(mapped), 1.0 / 2.2);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= outWidth || tid.y >= outHeight)
+        return;
+
+    float2 uv = (float2(tid.xy) + 0.5) / float2(max(outWidth, 1), max(outHeight, 1));
+    float2 srcUv = uv;
+    if (rotation == 1) {
+        srcUv = float2(uv.y, 1.0 - uv.x);
+    } else if (rotation == 2) {
+        srcUv = float2(1.0 - uv.x, 1.0 - uv.y);
+    } else if (rotation == 3) {
+        srcUv = float2(1.0 - uv.y, uv.x);
+    }
+    float4 c = SrcTex.SampleLevel(LinearClamp, srcUv, 0.0);
+    float3 rgb = (isHdr != 0) ? ToneMapReinhard(c.rgb) : saturate(c.rgb);
+    OutBgra[tid.xy] = float4(rgb, 1.0);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CscConstants {
@@ -212,7 +257,7 @@ struct CscConstants {
 struct TargetSlot {
     tex: ID3D11Texture2D,
     uav_y: ID3D11UnorderedAccessView,
-    uav_uv: ID3D11UnorderedAccessView,
+    uav_uv: Option<ID3D11UnorderedAccessView>,
 }
 
 /// Create a multithread-protected D3D11 device with video support on the default hardware adapter.
@@ -636,18 +681,27 @@ impl D3D11Preprocessor {
 
                 let uavs = [
                     Some(self.uav_slot.uav_y.clone()),
-                    Some(self.uav_slot.uav_uv.clone()),
+                    self.uav_slot.uav_uv.clone(),
                 ];
+                let uav_count = if self.uav_slot.uav_uv.is_some() { 2 } else { 1 };
                 self.context
-                    .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+                    .CSSetUnorderedAccessViews(0, uav_count, Some(uavs.as_ptr()), None);
 
-                let gx = (self.width / 2).div_ceil(8).max(1);
-                let gy = (self.height / 2).div_ceil(8).max(1);
+                let (gx, gy) = match self.output_format {
+                    PreprocessFormat::Bgra8 => (
+                        self.width.div_ceil(8).max(1),
+                        self.height.div_ceil(8).max(1),
+                    ),
+                    PreprocessFormat::Nv12 | PreprocessFormat::P010 => (
+                        (self.width / 2).div_ceil(8).max(1),
+                        (self.height / 2).div_ceil(8).max(1),
+                    ),
+                };
                 self.context.Dispatch(gx, gy, 1);
 
                 let null_uavs: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
                 self.context
-                    .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
+                    .CSSetUnorderedAccessViews(0, uav_count, Some(null_uavs.as_ptr()), None);
                 let null_srvs = [None];
                 self.context.CSSetShaderResources(0, Some(&null_srvs));
 
@@ -910,6 +964,7 @@ pub(crate) fn compile_csc_bytecode(output_format: PreprocessFormat) -> Result<ID
     let (source, label) = match output_format {
         PreprocessFormat::Nv12 => (HLSL_RGB_TO_NV12, c"rgb_to_nv12.hlsl"),
         PreprocessFormat::P010 => (HLSL_RGB_TO_P010, c"rgb_to_p010.hlsl"),
+        PreprocessFormat::Bgra8 => (HLSL_RGB_TO_BGRA, c"rgb_to_bgra.hlsl"),
     };
     let mut code: Option<ID3DBlob> = None;
     let mut err: Option<ID3DBlob> = None;
@@ -941,14 +996,33 @@ pub(crate) fn compile_csc_bytecode(output_format: PreprocessFormat) -> Result<ID
     code.context("D3DCompile returned empty bytecode")
 }
 
+fn cached_csc_bytecode(output_format: PreprocessFormat) -> Result<&'static [u8]> {
+    static NV12_BC: OnceLock<Vec<u8>> = OnceLock::new();
+    static P010_BC: OnceLock<Vec<u8>> = OnceLock::new();
+    static BGRA_BC: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let cell = match output_format {
+        PreprocessFormat::Nv12 => &NV12_BC,
+        PreprocessFormat::P010 => &P010_BC,
+        PreprocessFormat::Bgra8 => &BGRA_BC,
+    };
+    if let Some(bytes) = cell.get() {
+        return Ok(bytes.as_slice());
+    }
+    let blob = compile_csc_bytecode(output_format)?;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+            .to_vec()
+    };
+    let _ = cell.set(bytes);
+    Ok(cell.get().map(Vec::as_slice).unwrap_or(&[]))
+}
+
 fn compile_compute_shader(
     device: &ID3D11Device,
     output_format: PreprocessFormat,
 ) -> Result<ID3D11ComputeShader> {
-    let blob = compile_csc_bytecode(output_format)?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-    };
+    let bytes = cached_csc_bytecode(output_format)?;
     let mut shader: Option<ID3D11ComputeShader> = None;
     unsafe { device.CreateComputeShader(bytes, None, Some(&mut shader)) }
         .context("CreateComputeShader failed")?;
@@ -994,6 +1068,7 @@ fn create_output_pool(
     let tex_fmt = match output_format {
         PreprocessFormat::Nv12 => DXGI_FORMAT_NV12,
         PreprocessFormat::P010 => DXGI_FORMAT_P010,
+        PreprocessFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
     };
     let mut pool = Vec::with_capacity(POOL_SIZE);
     let preferred_flags = (D3D11_BIND_VIDEO_ENCODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
@@ -1039,12 +1114,17 @@ fn create_target_slot(
         PreprocessFormat::Nv12 => (
             DXGI_FORMAT_NV12,
             DXGI_FORMAT_R8_UNORM,
-            DXGI_FORMAT_R8G8_UNORM,
+            Some(DXGI_FORMAT_R8G8_UNORM),
         ),
         PreprocessFormat::P010 => (
             DXGI_FORMAT_P010,
             DXGI_FORMAT_R16_UNORM,
-            DXGI_FORMAT_R16G16_UNORM,
+            Some(DXGI_FORMAT_R16G16_UNORM),
+        ),
+        PreprocessFormat::Bgra8 => (
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            None,
         ),
     };
     let desc = D3D11_TEXTURE2D_DESC {
@@ -1077,21 +1157,26 @@ fn create_target_slot(
     unsafe { device.CreateUnorderedAccessView(&tex, Some(&y_desc), Some(&mut uav_y)) }
         .context("CreateUnorderedAccessView(Y) failed")?;
 
-    let uv_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
-        Format: uv_fmt,
-        ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
-        },
+    let uav_uv = if let Some(uv_fmt) = uv_fmt {
+        let uv_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+            Format: uv_fmt,
+            ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+            },
+        };
+        let mut uav: Option<ID3D11UnorderedAccessView> = None;
+        unsafe { device.CreateUnorderedAccessView(&tex, Some(&uv_desc), Some(&mut uav)) }
+            .context("CreateUnorderedAccessView(UV) failed")?;
+        Some(uav.context("missing UV UAV")?)
+    } else {
+        None
     };
-    let mut uav_uv: Option<ID3D11UnorderedAccessView> = None;
-    unsafe { device.CreateUnorderedAccessView(&tex, Some(&uv_desc), Some(&mut uav_uv)) }
-        .context("CreateUnorderedAccessView(UV) failed")?;
 
     Ok(TargetSlot {
         tex,
         uav_y: uav_y.context("missing Y UAV")?,
-        uav_uv: uav_uv.context("missing UV UAV")?,
+        uav_uv,
     })
 }
 
@@ -1101,7 +1186,11 @@ mod tests {
 
     #[test]
     fn preprocess_compute_shaders_compile() {
-        for fmt in [PreprocessFormat::Nv12, PreprocessFormat::P010] {
+        for fmt in [
+            PreprocessFormat::Nv12,
+            PreprocessFormat::P010,
+            PreprocessFormat::Bgra8,
+        ] {
             let blob = compile_csc_bytecode(fmt).expect("compile HLSL CSC shader");
             unsafe {
                 assert!(blob.GetBufferSize() > 0);

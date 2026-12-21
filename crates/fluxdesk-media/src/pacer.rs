@@ -14,7 +14,6 @@ pub enum PacerPriority {
 
 #[derive(Debug, Clone)]
 struct QueuedVideoPacket {
-    frame_id: u32,
     is_keyframe: bool,
     bytes: Vec<u8>,
 }
@@ -30,6 +29,7 @@ pub struct MediaPacer {
     urgent: VecDeque<Vec<u8>>,
     retransmit: VecDeque<Vec<u8>>,
     video: VecDeque<QueuedVideoPacket>,
+    queued_video_bytes: usize,
     max_video_packets: usize,
 }
 
@@ -44,7 +44,8 @@ impl MediaPacer {
             urgent: VecDeque::with_capacity(64),
             retransmit: VecDeque::with_capacity(128),
             video: VecDeque::with_capacity(512),
-            max_video_packets: 1024,
+            queued_video_bytes: 0,
+            max_video_packets: 2048,
         };
         pacer.set_target_bitrate_kbps(initial_bitrate_kbps);
         pacer.burst_budget_bytes = pacer.max_burst_bytes;
@@ -57,11 +58,12 @@ impl MediaPacer {
         self.bypass_pacing = bypass;
     }
 
-    /// Update pacing rate with 25% pacing headroom so keyframes drain promptly without bursts.
+    /// Update pacing rate with 1.8x pacing headroom (WebRTC-style burst smoothing) so 2K
+    /// keyframes drain briskly without stalling subsequent frames or flooding WAN queues.
     pub fn set_target_bitrate_kbps(&mut self, bitrate_kbps: u32) {
         let kbps = f64::from(bitrate_kbps.max(2_000));
-        self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * 1.25;
-        // 5ms pacing window (~12-45 MTU packets) prevents Windows timer quantization stalls
+        self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * 1.8;
+        // 5ms pacing window (~16-64 KB) avoids Windows timer quantization stalls
         // while still smoothing large WAN/EasyTier keyframes across multiple bursts.
         self.max_burst_bytes = (self.target_bytes_per_sec * 0.005).clamp(16_000.0, 64_000.0);
     }
@@ -83,41 +85,20 @@ impl MediaPacer {
     /// Enqueue a complete encoded video frame's shards.
     /// Frame-aware queue management:
     /// - A new keyframe atomically drops any queued stale P-frames so the IDR is never stuck behind them.
-    /// - If P-frame backlog exceeds 2 frames, drops the oldest queued P-frame cleanly at frame boundary.
-    pub fn push_video_frame(&mut self, frame_id: u32, is_keyframe: bool, shards: Vec<Vec<u8>>) {
+    /// - Never drops an already-encoded P-frame out of an active GOP (which would break the
+    ///   reference chain of every subsequent P-frame and trigger an IDR storm). Backpressure is
+    ///   enforced before encoding via `estimated_video_drain_ms()`.
+    pub fn push_video_frame(&mut self, _frame_id: u32, is_keyframe: bool, shards: Vec<Vec<u8>>) {
         if is_keyframe {
             self.video.retain(|p| p.is_keyframe);
-        } else {
-            let distinct_p_frames = self
-                .video
-                .iter()
-                .filter(|p| !p.is_keyframe)
-                .map(|p| p.frame_id)
-                .fold((0usize, None::<u32>), |(cnt, last), fid| {
-                    if last == Some(fid) {
-                        (cnt, last)
-                    } else {
-                        (cnt + 1, Some(fid))
-                    }
-                })
-                .0;
-            if distinct_p_frames >= 2 {
-                if let Some(oldest_p) = self
-                    .video
-                    .iter()
-                    .find(|p| !p.is_keyframe)
-                    .map(|p| p.frame_id)
-                {
-                    self.video.retain(|p| p.frame_id != oldest_p);
-                }
-            }
+            self.queued_video_bytes = self.video.iter().map(|p| p.bytes.len()).sum();
         }
         for bytes in shards {
             if self.video.len() >= self.max_video_packets {
                 break;
             }
+            self.queued_video_bytes = self.queued_video_bytes.saturating_add(bytes.len());
             self.video.push_back(QueuedVideoPacket {
-                frame_id,
                 is_keyframe,
                 bytes,
             });
@@ -126,7 +107,18 @@ impl MediaPacer {
 
     pub fn clear_video(&mut self) {
         self.video.clear();
+        self.queued_video_bytes = 0;
         self.retransmit.clear();
+    }
+
+    /// Estimated milliseconds required to finish draining currently queued video bytes.
+    /// Used by the host encoder loop to apply clean pre-encode backpressure instead of
+    /// encoding P-frames that would pile up behind an in-flight keyframe.
+    pub fn estimated_video_drain_ms(&self) -> u64 {
+        if self.bypass_pacing || self.queued_video_bytes == 0 {
+            return 0;
+        }
+        ((self.queued_video_bytes as f64 / self.target_bytes_per_sec) * 1000.0).ceil() as u64
     }
 
     pub fn is_empty(&self) -> bool {
@@ -158,6 +150,7 @@ impl MediaPacer {
         }
         if self.bypass_pacing || self.burst_budget_bytes >= 0.0 {
             if let Some(pkt) = self.video.pop_front() {
+                self.queued_video_bytes = self.queued_video_bytes.saturating_sub(pkt.bytes.len());
                 if !self.bypass_pacing {
                     self.burst_budget_bytes -= pkt.bytes.len() as f64;
                 }
@@ -202,5 +195,19 @@ mod tests {
         assert_eq!(first[0], 9);
         let second = pacer.pop_due(t0).unwrap();
         assert_eq!(second[0], 2);
+    }
+
+    #[test]
+    fn pacer_never_breaks_gop_by_dropping_middle_p_frames_and_reports_drain_ms() {
+        let t0 = Instant::now();
+        let mut pacer = MediaPacer::new(6_000, t0);
+        // Queue a ~150KB IDR followed by 4 consecutive P-frames.
+        pacer.push_video_frame(10, true, vec![vec![10u8; 1000]; 150]);
+        for fid in 11..=14 {
+            pacer.push_video_frame(fid, false, vec![vec![fid as u8; 1000]; 2]);
+        }
+        // All 150 + 8 packets must remain intact (zero middle P-frame amputations).
+        assert_eq!(pacer.video_queue_len(), 158);
+        assert!(pacer.estimated_video_drain_ms() > 50);
     }
 }

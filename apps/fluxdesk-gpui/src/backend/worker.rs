@@ -149,7 +149,10 @@ impl BackendHandle {
                                         {
                                             let needs_perm_probe = snap_poll
                                                 .lock()
-                                                .map(|s| s.permissions.any_missing())
+                                                .map(|s| {
+                                                    s.config.host.enabled
+                                                        && s.permissions.any_missing()
+                                                })
                                                 .unwrap_or(false);
                                             if needs_perm_probe {
                                                 let _ = tokio::task::spawn_blocking(
@@ -419,9 +422,13 @@ async fn dispatch_command(
                             session_id: session_id.clone(),
                             device: device.clone(),
                             negotiated: session.negotiated.clone(),
+                            remote_os: session.remote_os,
                             remote_displays: session.remote_displays.clone(),
                             remote_virtual_display_supported: session
                                 .remote_virtual_display_supported,
+                            remote_privacy_supported: session.remote_privacy_supported,
+                            remote_display_match_supported: session.remote_display_match_supported,
+                            supports_yuv444: session.supports_yuv444,
                             game_mode,
                             scale_mode,
                             sharpen,
@@ -431,6 +438,7 @@ async fn dispatch_command(
                             hud_stats: Arc::clone(&session.hud_stats),
                             ui_state: session.ui_state.clone(),
                             audio_muted: Arc::clone(&session.audio_muted),
+                            clipboard_enabled: Arc::clone(&session.clipboard_enabled),
                         }));
                         if let Ok(mut g) = stream_slot.lock() {
                             *g = Some(session);
@@ -601,15 +609,21 @@ fn reconcile_active_stream_route(
         }
 
         if allow_lan {
-            dev.lan_ipv4
-                .clone()
-                .map(|lan_ip| (dev.clone(), lan_ip, sess.session_id.clone(), sess.is_audio_muted()))
+            dev.lan_ipv4.clone().map(|lan_ip| {
+                (
+                    dev.clone(),
+                    lan_ip,
+                    sess.session_id.clone(),
+                    sess.is_audio_muted(),
+                    sess.is_clipboard_enabled(),
+                )
+            })
         } else {
             None
         }
     };
 
-    let Some((dev, lan_ip, session_id, prev_muted)) = promote_candidate else {
+    let Some((dev, lan_ip, session_id, prev_muted, prev_clip_enabled)) = promote_candidate else {
         return;
     };
     if promoting_lan
@@ -644,6 +658,7 @@ fn reconcile_active_stream_route(
         };
         if let Ok(new_session) = promoted {
             new_session.set_audio_muted(prev_muted);
+            new_session.set_clipboard_enabled(prev_clip_enabled);
             let prev_game_mode = bridge
                 .active_meta()
                 .map(|m| m.game_mode)
@@ -652,8 +667,12 @@ fn reconcile_active_stream_route(
                 session_id: new_session.session_id.clone(),
                 device: dev.clone(),
                 negotiated: new_session.negotiated.clone(),
+                remote_os: new_session.remote_os,
                 remote_displays: new_session.remote_displays.clone(),
                 remote_virtual_display_supported: new_session.remote_virtual_display_supported,
+                remote_privacy_supported: new_session.remote_privacy_supported,
+                remote_display_match_supported: new_session.remote_display_match_supported,
+                supports_yuv444: new_session.supports_yuv444,
                 game_mode: prev_game_mode,
                 scale_mode: bridge.scale_mode(),
                 sharpen: bridge.sharpen(),
@@ -663,6 +682,7 @@ fn reconcile_active_stream_route(
                 hud_stats: Arc::clone(&new_session.hud_stats),
                 ui_state: new_session.ui_state.clone(),
                 audio_muted: Arc::clone(&new_session.audio_muted),
+                clipboard_enabled: Arc::clone(&new_session.clipboard_enabled),
             }));
             // Atomic swap drops the old EasyTier session & tears down its UDP port-forward.
             if let Ok(mut g) = stream_slot.lock() {

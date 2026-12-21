@@ -127,6 +127,9 @@ unsafe extern "C" {
 unsafe extern "C" {
     static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
+    static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
     fn CVPixelBufferCreate(
         allocator: CFTypeRef,
         width: usize,
@@ -241,6 +244,11 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
     static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
+    static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
+    static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
+    static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
+    static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
+    static kVTProfileLevel_HEVC_Main10_AutoLevel: CFStringRef;
     static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
@@ -733,7 +741,9 @@ impl VideoEncoder for VideoToolboxEncoder {
             if !props.is_null() {
                 CFRelease(props as CFTypeRef);
             }
-            if status == 0 {
+            // Only synchronously flush on forced keyframes (first frame / PLI recovery / smoke probe);
+            // normal P-frames run asynchronously on Apple Silicon Media Engine and drain via drain_pending.
+            if status == 0 && force_idr {
                 let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::from_us(pts_us));
             }
             status
@@ -847,6 +857,29 @@ fn create_vt_compression_session(
             cf_zero,
         );
         CFRelease(cf_zero);
+
+        if config.hdr && config.codec == VideoCodec::Hevc {
+            let _ = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_ProfileLevel,
+                kVTProfileLevel_HEVC_Main10_AutoLevel as CFTypeRef,
+            );
+            let _ = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_2020 as CFTypeRef,
+            );
+            let _ = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_TransferFunction,
+                kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as CFTypeRef,
+            );
+            let _ = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_2020 as CFTypeRef,
+            );
+        }
 
         apply_vt_rate_control(session, config.bitrate_kbps, config.fps);
         let prep = VTCompressionSessionPrepareToEncodeFrames(session);
@@ -1422,6 +1455,7 @@ mod tests {
                 fps: 60,
                 bitrate_kbps: 2000,
                 hdr: false,
+                yuv444: false,
             })
             .expect("create VideoToolboxEncoder");
 
@@ -1431,6 +1465,7 @@ mod tests {
                 width: 640,
                 height: 360,
                 hdr: false,
+                yuv444: false,
             })
             .expect("create VideoToolboxDecoder");
 

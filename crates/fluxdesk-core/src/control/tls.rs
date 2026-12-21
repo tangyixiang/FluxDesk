@@ -10,7 +10,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfi
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub fn ensure_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Build an mTLS server config presenting our self-signed Ed25519 identity cert
@@ -109,7 +109,7 @@ impl ServerCertVerifier for FluxDeskServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         verify_tls12_signature(message, cert, dss, &algs)
     }
 
@@ -119,7 +119,7 @@ impl ServerCertVerifier for FluxDeskServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         verify_tls13_signature(message, cert, dss, &algs)
     }
 
@@ -154,7 +154,7 @@ impl ClientCertVerifier for FluxDeskClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         verify_tls12_signature(message, cert, dss, &algs)
     }
 
@@ -164,7 +164,7 @@ impl ClientCertVerifier for FluxDeskClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         verify_tls13_signature(message, cert, dss, &algs)
     }
 

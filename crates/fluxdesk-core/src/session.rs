@@ -6,18 +6,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use fluxdesk_proto::{
-    ControlMessage, DeviceIdentity, DisplayInfo, InputEvent, NodeCapabilities, StreamProfile,
-    StreamRequestSpec, VideoCodec,
+    ControlMessage, DeviceIdentity, DisplayInfo, InputEvent, NodeCapabilities, OsKind,
+    StreamProfile, StreamRequestSpec, VideoCodec,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::config::{AppConfig, StreamPreset, TransportMode};
-use crate::control::{TransferRecord, spawn_clipboard_watcher};
+use crate::control::TransferRecord;
+use crate::control::clipboard::spawn_clipboard_watcher_controlled;
 use crate::discovery::DeviceSnapshot;
 use crate::mux::{
     ClientMediaChannel, ControlSession, connect_control_session, send_file_over_tcp,
 };
+use crate::negotiation::supports_mutual_yuv444;
 use crate::pipeline::{
     ClientPipelineParams, CursorShapeSink, DecodedFrameSink, LiveStreamHudStats, StreamPhase,
     StreamUiState, spawn_client_media_pipeline,
@@ -40,13 +42,18 @@ pub struct ActiveStreamSession {
     pub session_id: String,
     pub endpoint: StreamEndpoint,
     pub negotiated: StreamProfile,
+    pub remote_os: OsKind,
     pub remote_displays: Vec<DisplayInfo>,
     pub remote_virtual_display_supported: bool,
+    pub remote_privacy_supported: bool,
+    pub remote_display_match_supported: bool,
+    pub supports_yuv444: bool,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
     pub ui_state: watch::Receiver<StreamUiState>,
     pub audio_muted: Arc<AtomicBool>,
+    pub clipboard_enabled: Arc<AtomicBool>,
     _stream_guard: ForwardSessionGuard,
     clipboard_task: Option<tokio::task::JoinHandle<()>>,
     media_task: Option<tokio::task::JoinHandle<()>>,
@@ -71,6 +78,17 @@ impl ActiveStreamSession {
 
     pub fn is_audio_muted(&self) -> bool {
         self.audio_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_clipboard_enabled(&self, enabled: bool) {
+        self.clipboard_enabled.store(enabled, Ordering::Relaxed);
+        let _ = self
+            .ctrl_cmd_tx
+            .send(ControlMessage::ClipboardSyncToggle { enabled });
+    }
+
+    pub fn is_clipboard_enabled(&self) -> bool {
+        self.clipboard_enabled.load(Ordering::Relaxed)
     }
 
     /// Gracefully signal `EndStream` over mTLS-TCP and wait briefly for flush before teardown.
@@ -309,12 +327,15 @@ pub async fn start_stream_session(
     let ended = Arc::new(AtomicBool::new(false));
     let preempted = Arc::new(AtomicBool::new(false));
     let audio_muted = Arc::new(AtomicBool::new(false));
+    let clipboard_enabled = Arc::new(AtomicBool::new(preset.clipboard_sync));
+    let clipboard_shared_hash = Arc::new(Mutex::new(None));
     let (clip_tx, clip_rx) = mpsc::unbounded_channel();
-    let clipboard_task = if preset.clipboard_sync {
-        Some(spawn_clipboard_watcher(local_caps.device_id, clip_tx))
-    } else {
-        None
-    };
+    let clipboard_task = Some(spawn_clipboard_watcher_controlled(
+        local_caps.device_id.clone(),
+        clip_tx,
+        Arc::clone(&clipboard_shared_hash),
+        Arc::clone(&clipboard_enabled),
+    ));
 
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::unbounded_channel();
@@ -322,32 +343,43 @@ pub async fn start_stream_session(
         route: Some(endpoint.route),
         ..Default::default()
     }));
-    let (ui_state_tx, ui_state_rx) = watch::channel(StreamUiState::initial(
+    let mut initial_ui = StreamUiState::initial(
         StreamPhase::Negotiating,
         session_epoch,
         available_tiers,
         &negotiated,
-    ));
+    );
+    initial_ui.compat_mode = cfg.host.compat_mode;
+    let (ui_state_tx, ui_state_rx) = watch::channel(initial_ui);
+    let remote_os = control_session.peer_capabilities.os;
     let remote_displays = control_session.peer_capabilities.displays.clone();
     let remote_virtual_display_supported =
         control_session.peer_capabilities.virtual_display_supported;
+    let remote_privacy_supported = remote_os == OsKind::Windows;
+    let remote_display_match_supported = remote_os == OsKind::Windows;
+    let supports_yuv444 =
+        supports_mutual_yuv444(&control_session.peer_capabilities, &local_caps.media.decoders);
+    let mut client_params = ClientPipelineParams::new(
+        negotiated.clone(),
+        session_epoch,
+        available_tiers,
+        endpoint.route,
+        session_id.clone(),
+        frame_sink,
+        cursor_sink,
+        Arc::clone(&hud_stats),
+        Arc::clone(&audio_muted),
+        Arc::clone(&ended),
+        Arc::clone(&preempted),
+        ui_state_tx,
+    );
+    client_params.clipboard_enabled = Arc::clone(&clipboard_enabled);
+    client_params.clipboard_shared_hash = clipboard_shared_hash;
+    client_params.initial_compat_mode = cfg.host.compat_mode;
     let media_task = spawn_client_media_pipeline(
         control_session,
         media_channel,
-        ClientPipelineParams::new(
-            negotiated.clone(),
-            session_epoch,
-            available_tiers,
-            endpoint.route,
-            session_id.clone(),
-            frame_sink,
-            cursor_sink,
-            Arc::clone(&hud_stats),
-            Arc::clone(&audio_muted),
-            Arc::clone(&ended),
-            Arc::clone(&preempted),
-            ui_state_tx,
-        ),
+        client_params,
         input_rx,
         ctrl_cmd_rx,
         clip_rx,
@@ -370,13 +402,18 @@ pub async fn start_stream_session(
         session_id,
         endpoint,
         negotiated,
+        remote_os,
         remote_displays,
         remote_virtual_display_supported,
+        remote_privacy_supported,
+        remote_display_match_supported,
+        supports_yuv444,
         input_tx,
         ctrl_cmd_tx,
         hud_stats,
         ui_state: ui_state_rx,
         audio_muted,
+        clipboard_enabled,
         _stream_guard: stream_guard,
         clipboard_task,
         media_task: Some(media_task),
@@ -497,12 +534,15 @@ pub async fn promote_stream_to_lan(
     let ended = Arc::new(AtomicBool::new(false));
     let preempted = Arc::new(AtomicBool::new(false));
     let audio_muted = Arc::new(AtomicBool::new(false));
+    let clipboard_enabled = Arc::new(AtomicBool::new(preset.clipboard_sync));
+    let clipboard_shared_hash = Arc::new(Mutex::new(None));
     let (clip_tx, clip_rx) = mpsc::unbounded_channel();
-    let clipboard_task = if preset.clipboard_sync {
-        Some(spawn_clipboard_watcher(local_caps.device_id, clip_tx))
-    } else {
-        None
-    };
+    let clipboard_task = Some(spawn_clipboard_watcher_controlled(
+        local_caps.device_id.clone(),
+        clip_tx,
+        Arc::clone(&clipboard_shared_hash),
+        Arc::clone(&clipboard_enabled),
+    ));
 
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::unbounded_channel();
@@ -510,32 +550,43 @@ pub async fn promote_stream_to_lan(
         route: Some(RouteKind::LanDirect),
         ..Default::default()
     }));
-    let (ui_state_tx, ui_state_rx) = watch::channel(StreamUiState::initial(
+    let mut initial_ui = StreamUiState::initial(
         StreamPhase::Negotiating,
         session_epoch,
         available_tiers,
         &negotiated,
-    ));
+    );
+    initial_ui.compat_mode = cfg.host.compat_mode;
+    let (ui_state_tx, ui_state_rx) = watch::channel(initial_ui);
+    let remote_os = control_session.peer_capabilities.os;
     let remote_displays = control_session.peer_capabilities.displays.clone();
     let remote_virtual_display_supported =
         control_session.peer_capabilities.virtual_display_supported;
+    let remote_privacy_supported = remote_os == OsKind::Windows;
+    let remote_display_match_supported = remote_os == OsKind::Windows;
+    let supports_yuv444 =
+        supports_mutual_yuv444(&control_session.peer_capabilities, &local_caps.media.decoders);
+    let mut client_params = ClientPipelineParams::new(
+        negotiated.clone(),
+        session_epoch,
+        available_tiers,
+        RouteKind::LanDirect,
+        session_id.to_string(),
+        frame_sink,
+        cursor_sink,
+        Arc::clone(&hud_stats),
+        Arc::clone(&audio_muted),
+        Arc::clone(&ended),
+        Arc::clone(&preempted),
+        ui_state_tx,
+    );
+    client_params.clipboard_enabled = Arc::clone(&clipboard_enabled);
+    client_params.clipboard_shared_hash = clipboard_shared_hash;
+    client_params.initial_compat_mode = cfg.host.compat_mode;
     let media_task = spawn_client_media_pipeline(
         control_session,
         media_channel,
-        ClientPipelineParams::new(
-            negotiated.clone(),
-            session_epoch,
-            available_tiers,
-            RouteKind::LanDirect,
-            session_id.to_string(),
-            frame_sink,
-            cursor_sink,
-            Arc::clone(&hud_stats),
-            Arc::clone(&audio_muted),
-            Arc::clone(&ended),
-            Arc::clone(&preempted),
-            ui_state_tx,
-        ),
+        client_params,
         input_rx,
         ctrl_cmd_rx,
         clip_rx,
@@ -552,13 +603,18 @@ pub async fn promote_stream_to_lan(
         session_id: session_id.to_string(),
         endpoint,
         negotiated,
+        remote_os,
         remote_displays,
         remote_virtual_display_supported,
+        remote_privacy_supported,
+        remote_display_match_supported,
+        supports_yuv444,
         input_tx,
         ctrl_cmd_tx,
         hud_stats,
         ui_state: ui_state_rx,
         audio_muted,
+        clipboard_enabled,
         _stream_guard: ForwardSessionGuard::empty(),
         clipboard_task,
         media_task: Some(media_task),

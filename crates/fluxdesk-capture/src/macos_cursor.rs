@@ -1,7 +1,8 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::msg_send;
@@ -63,6 +64,13 @@ unsafe impl RefEncode for CgImage {
 
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn pthread_main_np() -> i32;
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -121,14 +129,31 @@ fn load_cursor_visible_fn() -> Option<CgCursorIsVisibleFn> {
     })
 }
 
+struct AsyncCursorSlot {
+    in_flight: AtomicBool,
+    latest: Mutex<Option<CapturedPointerShape>>,
+}
+
+extern "C" fn capture_cursor_on_main_thread(ctx: *mut c_void) {
+    // SAFETY: pointer came from Arc::into_raw in schedule_main_thread_cursor_capture.
+    let slot = unsafe { Arc::from_raw(ctx as *const AsyncCursorSlot) };
+    if let Some(shape) = capture_system_cursor_rgba_main_thread() {
+        if let Ok(mut guard) = slot.latest.lock() {
+            *guard = Some(shape);
+        }
+    }
+    slot.in_flight.store(false, Ordering::Release);
+}
+
 /// Tracks macOS system cursor shape and visibility changes via `CGSCurrentCursorSeed` and
-/// `NSCursor.currentSystemCursor`, rasterizing changed cursors to RGBA32 with 64-bit FNV-1a
-/// deduplication for 0 ms native cursor rendering on the client.
+/// `NSCursor.currentSystemCursor`, rasterizing changed cursors on the main thread to RGBA32
+/// with 64-bit FNV-1a deduplication for 0 ms native cursor rendering on the client.
 pub struct MacOsCursorTracker {
     last_seed: Option<i32>,
     last_visible: Option<bool>,
     last_hash: Option<u64>,
     last_shape: Option<CapturedPointerShape>,
+    async_slot: Arc<AsyncCursorSlot>,
 }
 
 impl Default for MacOsCursorTracker {
@@ -144,6 +169,28 @@ impl MacOsCursorTracker {
             last_visible: None,
             last_hash: None,
             last_shape: None,
+            async_slot: Arc::new(AsyncCursorSlot {
+                in_flight: AtomicBool::new(false),
+                latest: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn schedule_main_thread_cursor_capture(&self) {
+        if self
+            .async_slot
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let raw = Arc::into_raw(Arc::clone(&self.async_slot)) as *mut c_void;
+            unsafe {
+                dispatch_async_f(
+                    &raw const _dispatch_main_q,
+                    raw,
+                    capture_cursor_on_main_thread,
+                );
+            }
         }
     }
 
@@ -156,6 +203,26 @@ impl MacOsCursorTracker {
 
         let seed_unchanged = seed.is_some() && seed == self.last_seed;
         let vis_unchanged = self.last_visible == Some(visible);
+
+        // Drain any asynchronously rasterized cursor from the main thread.
+        if visible {
+            let ready_shape = self
+                .async_slot
+                .latest
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(shape) = ready_shape {
+                if self.last_hash != Some(shape.shape_hash) || !vis_unchanged {
+                    self.last_seed = seed;
+                    self.last_visible = Some(visible);
+                    self.last_hash = Some(shape.shape_hash);
+                    self.last_shape = Some(shape.clone());
+                    return (Some(shape), pos);
+                }
+            }
+        }
+
         if seed_unchanged && vis_unchanged {
             return (None, pos);
         }
@@ -183,7 +250,12 @@ impl MacOsCursorTracker {
             return (Some(hidden), pos);
         }
 
-        let Some(shape) = capture_system_cursor_rgba() else {
+        if unsafe { pthread_main_np() } == 0 {
+            self.schedule_main_thread_cursor_capture();
+            return (None, pos);
+        }
+
+        let Some(shape) = capture_system_cursor_rgba_main_thread() else {
             return (None, pos);
         };
 
@@ -219,7 +291,15 @@ fn query_cursor_position() -> Option<(i32, i32)> {
 
 /// Capture the active macOS system cursor (`NSCursor.currentSystemCursor`) and rasterize it
 /// to premultiplied RGBA32 with pixel-space hotspot and 64-bit FNV-1a hash.
+/// Only invokes AppKit on the main thread to avoid background-thread AppKit crashes.
 pub fn capture_system_cursor_rgba() -> Option<CapturedPointerShape> {
+    if unsafe { pthread_main_np() } == 0 {
+        return None;
+    }
+    capture_system_cursor_rgba_main_thread()
+}
+
+fn capture_system_cursor_rgba_main_thread() -> Option<CapturedPointerShape> {
     autoreleasepool(|_| {
         let cls = AnyClass::get(c"NSCursor")?;
         unsafe {

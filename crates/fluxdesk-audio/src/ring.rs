@@ -59,6 +59,40 @@ impl SpscProducer {
         self.capacity().saturating_sub(tail.wrapping_sub(head))
     }
 
+    pub fn queued_len(&self) -> usize {
+        let head = self.inner.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.load(Ordering::Relaxed);
+        tail.wrapping_sub(head)
+    }
+
+    /// Push only complete interleaved frames (multiples of `channels`) so multi-channel audio
+    /// (including non-power-of-two channel layouts such as 5.1 surround) can never misalign.
+    pub fn push_frames_aligned(&mut self, samples: &[f32], channels: usize) -> usize {
+        let ch = channels.max(1);
+        let aligned_in = (samples.len() / ch) * ch;
+        if aligned_in == 0 {
+            return 0;
+        }
+        let head = self.inner.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.load(Ordering::Relaxed);
+        let free = self.capacity().saturating_sub(tail.wrapping_sub(head));
+        let count = (aligned_in.min(free) / ch) * ch;
+        if count == 0 {
+            return 0;
+        }
+        let mask = self.inner.mask;
+        for (i, &s) in samples[..count].iter().enumerate() {
+            let idx = (tail.wrapping_add(i)) & mask;
+            unsafe {
+                *self.inner.buf[idx].get() = s;
+            }
+        }
+        self.inner
+            .tail
+            .store(tail.wrapping_add(count), Ordering::Release);
+        count
+    }
+
     /// Push as many samples as fit without blocking. Returns the count written.
     pub fn push_slice(&mut self, samples: &[f32]) -> usize {
         let head = self.inner.head.load(Ordering::Acquire);
@@ -146,5 +180,18 @@ mod tests {
         assert_eq!(rx.pop_slice(&mut rest), 256);
         assert_eq!(&rest[..80], &input[120..200]);
         assert_eq!(&rest[80..], &input2[..]);
+    }
+
+    #[test]
+    fn push_frames_aligned_preserves_6ch_boundaries() {
+        let (mut tx, mut rx) = create_spsc_ring(256);
+        let frame6: Vec<f32> = (0..42 * 6).map(|i| i as f32).collect(); // 252 samples (leaves 4 free)
+        assert_eq!(tx.push_frames_aligned(&frame6, 6), 252);
+        // Only 4 samples free (< 6ch frame), so must write 0 rather than splitting a frame.
+        assert_eq!(tx.push_frames_aligned(&[1.0; 6], 6), 0);
+        assert_eq!(tx.queued_len(), 252);
+        let mut out = vec![0.0f32; 252];
+        assert_eq!(rx.pop_slice(&mut out), 252);
+        assert_eq!(out, frame6);
     }
 }

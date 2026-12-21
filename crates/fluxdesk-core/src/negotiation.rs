@@ -31,6 +31,20 @@ pub fn fit_within_bounds(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     (out_w, out_h)
 }
 
+/// Returns true only when host hardware encoder and client decoder share a YUV 4:4:4 capable codec.
+pub fn supports_mutual_yuv444(
+    host_caps: &NodeCapabilities,
+    client_decoders: &[CodecCapability],
+) -> bool {
+    host_caps.media.encoders.iter().any(|enc| {
+        enc.is_hardware
+            && enc.supports_yuv444
+            && client_decoders
+                .iter()
+                .any(|dec| dec.codec == enc.codec && dec.supports_yuv444)
+    })
+}
+
 /// Generate the single authoritative ordered negotiation ladder (Tier 1..Tier 4)
 /// from host encoder capabilities and client decoder capabilities.
 pub fn build_profile_ladder(

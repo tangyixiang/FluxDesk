@@ -1,11 +1,13 @@
-/// Real-time stereo linear/cubic resampler for converting arbitrary OS device rates
+/// Real-time stereo cubic resampler for converting arbitrary OS device rates
 /// (e.g. 44.1 kHz, 48 kHz, 96 kHz, mono/multi-channel) to 48 kHz stereo and applying
-/// subtle 1.03x playback catch-up when audio lags video > 30 ms.
+/// subtle playback catch-up with continuous cross-chunk Catmull-Rom lookahead.
 #[derive(Debug, Clone)]
 pub struct StereoResampler {
+    /// Fractional read cursor relative to `buf` (in stereo frames).
     phase: f64,
-    prev_l: f32,
-    prev_r: f32,
+    /// Persistent stereo frame ring holding a 3-frame cross-chunk window (`idx-1, idx, idx+1, idx+2`)
+    /// so Catmull-Rom interpolation never clamps at chunk edges and introduces zero boundary clicks.
+    buf: Vec<(f32, f32)>,
     initialized: bool,
 }
 
@@ -19,20 +21,18 @@ impl StereoResampler {
     pub fn new() -> Self {
         Self {
             phase: 0.0,
-            prev_l: 0.0,
-            prev_r: 0.0,
+            buf: Vec::with_capacity(2048),
             initialized: false,
         }
     }
 
     pub fn reset(&mut self) {
         self.phase = 0.0;
-        self.prev_l = 0.0;
-        self.prev_r = 0.0;
+        self.buf.clear();
         self.initialized = false;
     }
 
-    /// Downmix/upmix interleaved `in_channels` PCM at `in_rate` into 48 kHz (or `out_rate`)
+    /// Downmix/upmix interleaved `in_channels` PCM at `in_rate` into `out_rate`
     /// stereo interleaved `f32`, applying `speed_ratio` (`1.0` nominal, `1.03` catch-up).
     pub fn process_into(
         &mut self,
@@ -49,52 +49,92 @@ impl StereoResampler {
             return;
         }
 
-        // Fast path: exact 48 kHz stereo with 1.0x speed
+        // Fast path: exact rate match stereo at 1.0x speed with no buffered lookahead pending.
         if ch == 2 && in_rate == out_rate && (speed_ratio - 1.0).abs() < 1e-4 {
-            out.extend_from_slice(&input[..frames * 2]);
+            // Flush any tiny tail left over if transitioning out of resampling mode.
+            if self.buf.len() > 3 {
+                let start = (self.phase.floor().max(1.0) as usize).min(self.buf.len());
+                for &(l, r) in &self.buf[start..] {
+                    out.push(l);
+                    out.push(r);
+                }
+            }
+            out.reserve(frames * 2);
+            for f in 0..frames {
+                let l = sanitize_sample(input[f * 2]);
+                let r = sanitize_sample(input[f * 2 + 1]);
+                out.push(l);
+                out.push(r);
+            }
+            self.buf.clear();
             let last = (frames - 1) * 2;
-            self.prev_l = input[last];
-            self.prev_r = input[last + 1];
+            let last_lr = (
+                sanitize_sample(input[last]),
+                sanitize_sample(input[last + 1]),
+            );
+            // Seed 1 history sample so switching back to resampling stays phase-continuous.
+            self.buf.push(last_lr);
+            self.phase = 1.0;
             self.initialized = true;
-            self.phase = 0.0;
             return;
         }
 
-        let step = (f64::from(in_rate) * f64::from(speed_ratio.clamp(0.5, 2.0))) / f64::from(out_rate);
+        // Append incoming frames downmixed/upmixed to stereo.
         if !self.initialized {
-            let l0 = input[0];
-            let r0 = if ch >= 2 { input[1] } else { l0 };
-            self.prev_l = l0;
-            self.prev_r = r0;
+            let l0 = sanitize_sample(input[0]);
+            let r0 = if ch >= 2 { sanitize_sample(input[1]) } else { l0 };
+            self.buf.clear();
+            // Seed `idx - 1` boundary sample so initial `phase = 1.0` starts cleanly at frame 0.
+            self.buf.push((l0, r0));
+            self.phase = 1.0;
             self.initialized = true;
         }
-        let (prev_l, prev_r) = (self.prev_l, self.prev_r);
-        let sample_lr = |frame_idx: isize| -> (f32, f32) {
-            if frame_idx < 0 {
-                return (prev_l, prev_r);
-            }
-            let base = (frame_idx as usize).min(frames - 1) * ch;
-            let l = input[base];
-            let r = if ch >= 2 { input[base + 1] } else { l };
-            (l, r)
-        };
+        self.buf.reserve(frames);
+        for f in 0..frames {
+            let base = f * ch;
+            let l = sanitize_sample(input[base]);
+            let r = if ch >= 2 {
+                sanitize_sample(input[base + 1])
+            } else {
+                l
+            };
+            self.buf.push((l, r));
+        }
 
-        let frames_f = frames as f64;
-        while self.phase < frames_f {
-            let idx = self.phase.floor() as isize;
+        let step =
+            (f64::from(in_rate) * f64::from(speed_ratio.clamp(0.5, 2.0))) / f64::from(out_rate);
+
+        // Require `idx + 2 < buf.len()` so all 4 Catmull-Rom taps are genuine consecutive samples.
+        while self.buf.len() >= 4 {
+            let idx = self.phase.floor() as usize;
+            if idx + 2 >= self.buf.len() {
+                break;
+            }
             let frac = (self.phase - (idx as f64)) as f32;
-            let (l0, r0) = sample_lr(idx - 1);
-            let (l1, r1) = sample_lr(idx);
-            let (l2, r2) = sample_lr(idx + 1);
-            let (l3, r3) = sample_lr(idx + 2);
+            let (l0, r0) = self.buf[idx - 1];
+            let (l1, r1) = self.buf[idx];
+            let (l2, r2) = self.buf[idx + 1];
+            let (l3, r3) = self.buf[idx + 2];
             out.push(catmull_rom(l0, l1, l2, l3, frac).clamp(-1.0, 1.0));
             out.push(catmull_rom(r0, r1, r2, r3, frac).clamp(-1.0, 1.0));
             self.phase += step;
         }
-        self.phase -= frames_f;
-        let (last_l, last_r) = sample_lr((frames - 1) as isize);
-        self.prev_l = last_l;
-        self.prev_r = last_r;
+
+        // Discard already-consumed frames while keeping `idx - 1` as index 0.
+        let keep_from = (self.phase.floor() as usize).saturating_sub(1);
+        if keep_from > 0 && keep_from <= self.buf.len() {
+            self.buf.drain(..keep_from);
+            self.phase -= keep_from as f64;
+        }
+    }
+}
+
+#[inline]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -121,7 +161,7 @@ mod tests {
         let mut out = Vec::new();
         r.process_into(&in_44k, 1, 44_100, 48_000, 1.0, &mut out);
         let out_frames = out.len() / 2;
-        assert!((out_frames as i32 - 480).abs() <= 2, "got {out_frames} frames");
+        assert!((out_frames as i32 - 480).abs() <= 4, "got {out_frames} frames");
 
         let mut catchup_out = Vec::new();
         let stereo_48k = vec![0.25f32; 480 * 2];
@@ -129,5 +169,28 @@ mod tests {
         r.process_into(&stereo_48k, 2, 48_000, 48_000, 1.03, &mut catchup_out);
         let catchup_frames = catchup_out.len() / 2;
         assert!(catchup_frames < 480 && catchup_frames >= 460, "got {catchup_frames}");
+    }
+
+    #[test]
+    fn cross_chunk_resampling_has_no_boundary_clicks() {
+        let mut r = StereoResampler::new();
+        let mut out = Vec::new();
+        // Feed 44.1kHz sine wave in small 5ms-ish chunks (220 frames each).
+        let total = 220 * 10;
+        let full: Vec<f32> = (0..total)
+            .flat_map(|i| {
+                let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 44100.0).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        for chunk in full.chunks(220 * 2) {
+            r.process_into(chunk, 2, 44_100, 48_000, 1.0, &mut out);
+        }
+        // Adjacent samples of a 440 Hz sine at 48 kHz change by at most ~0.03; a boundary click would spike.
+        let mut max_step = 0.0f32;
+        for w in out.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            max_step = max_step.max((w[1][0] - w[0][0]).abs());
+        }
+        assert!(max_step < 0.05, "detected resampling discontinuity step={max_step}");
     }
 }

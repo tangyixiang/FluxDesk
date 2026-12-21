@@ -30,7 +30,8 @@ pub struct FfmpegEncoder {
     device: Option<ID3D11Device>,
     context: Option<ID3D11DeviceContext>,
     preprocess: Option<D3D11Preprocessor>,
-    cached_shared_src: Option<(usize, ID3D11Texture2D)>,
+    cached_shared_src: [Option<(usize, ID3D11Texture2D)>; 3],
+    cached_shared_next: usize,
     cross_adapter_bridge: Option<CrossAdapterBridge>,
     pending: VecDeque<EncodedPacket>,
     sw_y: Vec<u8>,
@@ -125,7 +126,9 @@ impl FfmpegEncoder {
         }
 
         let preprocess = if let (Some(dev), Some(ctx)) = (device.as_ref(), context.as_ref()) {
-            let fmt = if config.hdr && config.codec == VideoCodec::Hevc {
+            let fmt = if config.yuv444 && config.backend == MediaBackend::FfmpegNvenc {
+                PreprocessFormat::Bgra8
+            } else if config.hdr && config.codec == VideoCodec::Hevc {
                 PreprocessFormat::P010
             } else {
                 PreprocessFormat::Nv12
@@ -156,7 +159,8 @@ impl FfmpegEncoder {
             device,
             context,
             preprocess,
-            cached_shared_src: None,
+            cached_shared_src: [None, None, None],
+            cached_shared_next: 0,
             cross_adapter_bridge: None,
             pending: VecDeque::new(),
             sw_y: Vec::new(),
@@ -233,9 +237,9 @@ impl FfmpegEncoder {
         unsafe { src_tex.GetDesc(&mut desc) };
         if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED.0 as u32) != 0 {
             let raw_key = src_tex.as_raw() as usize;
-            if let Some((cached_key, cached_tex)) = self.cached_shared_src.as_ref() {
-                if *cached_key == raw_key {
-                    return Ok(cached_tex.clone());
+            for entry in self.cached_shared_src.iter().flatten() {
+                if entry.0 == raw_key {
+                    return Ok(entry.1.clone());
                 }
             }
 
@@ -244,7 +248,9 @@ impl FfmpegEncoder {
                     let mut opened: Option<ID3D11Texture2D> = None;
                     if unsafe { enc_dev.OpenSharedResource(shared_handle, &mut opened) }.is_ok() {
                         if let Some(tex) = opened {
-                            self.cached_shared_src = Some((raw_key, tex.clone()));
+                            let slot = self.cached_shared_next % self.cached_shared_src.len();
+                            self.cached_shared_next = self.cached_shared_next.wrapping_add(1);
+                            self.cached_shared_src[slot] = Some((raw_key, tex.clone()));
                             return Ok(tex);
                         }
                     }
@@ -299,7 +305,8 @@ impl Drop for FfmpegEncoder {
             }
             self.enc_ptr = std::ptr::null_mut();
         }
-        self.cached_shared_src = None;
+        self.cached_shared_src = [None, None, None];
+        self.cached_shared_next = 0;
         self.cross_adapter_bridge = None;
         self.preprocess = None;
         if let Some(ctx) = self.context.take() {
@@ -376,12 +383,16 @@ impl VideoEncoder for FfmpegEncoder {
                 if desc.Width == self.config.width && desc.Height == self.config.height {
                     (gpu_tex, 0u32)
                 } else {
-                    return Err(MediaError::UnsupportedResolution {
-                        codec: self.config.codec,
+                    let pre = self.preprocess.as_mut().ok_or_else(|| MediaError::RuntimeFailed {
                         backend: self.config.backend,
-                        width: desc.Width,
-                        height: desc.Height,
-                    });
+                        detail: "missing D3D11Preprocessor for YUV444 GPU scaling".to_string(),
+                    })?;
+                    pre.process(&gpu_tex, format, rotation).map_err(|err| {
+                        MediaError::RuntimeFailed {
+                            backend: self.config.backend,
+                            detail: format!("D3D11 BGRA scale failed: {err:#}"),
+                        }
+                    })?
                 }
             } else {
                 let pre = self.preprocess.as_mut().ok_or_else(|| MediaError::RuntimeFailed {

@@ -266,11 +266,11 @@ impl InputInjector for MacOsInputInjector {
                 self.move_abs_pos(display_id, x, y);
             }
             InputEvent::MouseMoveRel { dx, dy } => {
-                let main = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+                let bounds = self.display_bounds(0);
                 self.last_pos.x = (self.last_pos.x + f64::from(dx))
-                    .clamp(main.origin.x, main.origin.x + main.size.width - 1.0);
+                    .clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - 1.0);
                 self.last_pos.y = (self.last_pos.y + f64::from(dy))
-                    .clamp(main.origin.y, main.origin.y + main.size.height - 1.0);
+                    .clamp(bounds.origin.y, bounds.origin.y + bounds.size.height - 1.0);
                 let (ev_type, btn) = self.drag_or_move_event_type();
                 unsafe {
                     let ev = CGEventCreateMouseEvent(self.source, ev_type, self.last_pos, btn);
@@ -297,9 +297,16 @@ impl InputInjector for MacOsInputInjector {
                 self.post_mouse_button(button, pressed);
             }
             InputEvent::MouseWheel { dx, dy } => unsafe {
-                // Convert Windows WHEEL_DELTA (120 per notch) to smooth macOS pixel scroll deltas.
-                let px_y = (i32::from(dy) * 32) / 120;
-                let px_x = (i32::from(dx) * 32) / 120;
+                // Convert Windows WHEEL_DELTA (120 per notch) to smooth macOS pixel scroll deltas,
+                // preserving fine non-zero trackpad/wheel increments instead of truncating to 0.
+                let mut px_y = (i32::from(dy) * 32) / 120;
+                let mut px_x = (i32::from(dx) * 32) / 120;
+                if dy != 0 && px_y == 0 {
+                    px_y = i32::from(dy.signum());
+                }
+                if dx != 0 && px_x == 0 {
+                    px_x = i32::from(dx.signum());
+                }
                 let ev = CGEventCreateScrollWheelEvent(
                     self.source,
                     K_CG_SCROLL_EVENT_UNIT_PIXEL,

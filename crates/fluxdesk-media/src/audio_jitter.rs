@@ -17,6 +17,11 @@ pub const AV_SYNC_RELEASE_THRESHOLD_US: i64 = 12_000;
 /// Severe audio staleness threshold above which late frames are discarded (120 ms).
 pub const AV_SYNC_DROP_THRESHOLD_US: i64 = 120_000;
 
+/// Upper sanity bound for A/V clock delta (500 ms). Deltas above this indicate
+/// video capture stall or clock epoch mismatch, not real audio lag, so audio
+/// continues playing rather than dropping 100% of frames.
+pub const AV_SYNC_MAX_SANE_LAG_US: i64 = 500_000;
+
 /// Subtle playback speed ratio used during audio catch-up (video is never delayed).
 pub const AV_SYNC_CATCHUP_RATE: f32 = 1.03;
 
@@ -44,6 +49,7 @@ pub struct AudioJitterBuffer {
     max_packets: usize,
     last_video_pts_us: Option<u32>,
     last_audio_pts_us: Option<u32>,
+    video_stale: bool,
     catching_up: bool,
     plc_count: u64,
     dropped_late: u64,
@@ -66,6 +72,7 @@ impl AudioJitterBuffer {
             max_packets: 64,
             last_video_pts_us: None,
             last_audio_pts_us: None,
+            video_stale: false,
             catching_up: false,
             plc_count: 0,
             dropped_late: 0,
@@ -99,7 +106,24 @@ impl AudioJitterBuffer {
     /// Update the master video clock timestamp (sender monotonic microseconds).
     pub fn update_video_pts(&mut self, video_pts_us: u32) {
         self.last_video_pts_us = Some(video_pts_us);
+        self.video_stale = false;
         self.recompute_catchup();
+    }
+
+    /// Mark whether the video stream has stopped delivering fresh frames (e.g. static desktop).
+    /// When stale, audio sync pauses catch-up and late-drop checks so audio plays cleanly.
+    pub fn set_video_stale(&mut self, stale: bool) {
+        self.video_stale = stale;
+        if stale {
+            self.catching_up = false;
+        }
+    }
+
+    /// Clear video reference timestamp across stream epoch / profile switches.
+    pub fn on_epoch_change(&mut self) {
+        self.last_video_pts_us = None;
+        self.video_stale = false;
+        self.catching_up = false;
     }
 
     /// Current playback rate multiplier (`1.0` nominal, `1.03` when catching up > 30 ms lag).
@@ -133,17 +157,20 @@ impl AudioJitterBuffer {
             self.next_seq = Some(pkt.seq);
         }
 
-        // Discard excessively stale audio packets (> 120 ms behind video clock) immediately.
-        if let Some(v_pts) = self.last_video_pts_us {
-            let lag = i64::from(v_pts.wrapping_sub(pkt.pts_us) as i32);
-            if lag > AV_SYNC_DROP_THRESHOLD_US {
-                self.dropped_late += 1;
-                if let Some(expected) = self.next_seq {
-                    if !seq_before(pkt.seq, expected) {
-                        self.next_seq = Some(pkt.seq.wrapping_add(1));
+        // Discard genuinely stale audio packets (120 ms .. 500 ms behind active video clock).
+        // Larger deltas (> 500 ms) indicate clock skew or stalled video; keep playing audio.
+        if !self.video_stale {
+            if let Some(v_pts) = self.last_video_pts_us {
+                let lag = i64::from(v_pts.wrapping_sub(pkt.pts_us) as i32);
+                if lag > AV_SYNC_DROP_THRESHOLD_US && lag < AV_SYNC_MAX_SANE_LAG_US {
+                    self.dropped_late += 1;
+                    if let Some(expected) = self.next_seq {
+                        if !seq_before(pkt.seq, expected) {
+                            self.next_seq = Some(pkt.seq.wrapping_add(1));
+                        }
                     }
+                    return;
                 }
-                return;
             }
         }
 
@@ -211,10 +238,14 @@ impl AudioJitterBuffer {
     }
 
     fn recompute_catchup(&mut self) {
+        if self.video_stale {
+            self.catching_up = false;
+            return;
+        }
         let lag = self.av_lag_us();
-        if lag > AV_SYNC_CATCHUP_THRESHOLD_US {
+        if lag > AV_SYNC_CATCHUP_THRESHOLD_US && lag < AV_SYNC_MAX_SANE_LAG_US {
             self.catching_up = true;
-        } else if lag <= AV_SYNC_RELEASE_THRESHOLD_US {
+        } else if lag <= AV_SYNC_RELEASE_THRESHOLD_US || lag >= AV_SYNC_MAX_SANE_LAG_US {
             self.catching_up = false;
         }
     }
@@ -270,5 +301,29 @@ mod tests {
         let _ = jb.pop_next(); // 30ms
         let _ = jb.pop_next(); // 40ms -> lag = 5 ms <= 12 ms
         assert!((jb.playback_rate() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn clock_mismatch_and_stale_video_never_drop_all_audio() {
+        let mut jb = AudioJitterBuffer::new(false, 5);
+        // Video PTS ahead by 600 ms (> AV_SYNC_MAX_SANE_LAG_US) -> must not drop audio
+        jb.update_video_pts(650_000);
+        for i in 1..=4 {
+            jb.push(mk_pkt(i, i * 5_000, 5));
+        }
+        assert_eq!(jb.dropped_late(), 0);
+        assert!(matches!(jb.pop_next(), AudioPop::Packet(p) if p.seq == 1));
+        assert!((jb.playback_rate() - 1.0).abs() < 1e-4);
+
+        // Stale video with 200 ms lag also must not drop audio
+        jb.update_video_pts(230_000);
+        jb.set_video_stale(true);
+        jb.push(mk_pkt(5, 25_000, 5));
+        assert_eq!(jb.dropped_late(), 0);
+        assert!((jb.playback_rate() - 1.0).abs() < 1e-4);
+
+        // Epoch change clears video PTS reference
+        jb.on_epoch_change();
+        assert_eq!(jb.av_lag_us(), 0);
     }
 }

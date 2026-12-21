@@ -17,8 +17,21 @@ pub fn render_devices(
 ) -> impl IntoElement {
     let mut root = div().flex().flex_col().gap(px(14.0));
 
-    // Contextual alert banner: only shown when firewall or OS permission actually needs user action
-    if !app.drafts.alert_dismissed && snap.permissions.any_missing() {
+    // Contextual alert banner: firewall always matters on Windows; Screen Recording /
+    // Accessibility only apply when this machine accepts incoming host connections.
+    let host_perms_missing = snap.config.host.enabled
+        && (matches!(
+            snap.permissions.screen_recording,
+            PermissionState::Missing | PermissionState::RestartRequired
+        ) || matches!(
+            snap.permissions.accessibility,
+            PermissionState::Missing | PermissionState::RestartRequired
+        ));
+    let show_perm_banner = !app.drafts.alert_dismissed
+        && (matches!(snap.permissions.firewall_ready, PermissionState::Missing)
+            || host_perms_missing);
+
+    if show_perm_banner {
         let (msg, btn_label, perm_kind, needs_restart) =
             if matches!(snap.permissions.firewall_ready, PermissionState::Missing) {
                 (

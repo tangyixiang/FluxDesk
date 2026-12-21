@@ -50,6 +50,8 @@ impl OpusAudioEncoder {
             .map_err(|e| anyhow::anyhow!("failed to set Opus bitrate: {e}"))?;
         let _ = encoder.set_inband_fec(cfg.enable_fec);
         let _ = encoder.set_packet_loss_perc(if cfg.enable_fec { 10 } else { 0 });
+        // OPUS_SET_DTX_REQUEST = 4016: let libopus handle DTX natively without starving decoder state.
+        let _ = encoder.set_encoder_ctl_request(4016, i32::from(cfg.enable_dtx));
 
         let frame_ms = match cfg.frame_ms {
             2 | 3 => 2,

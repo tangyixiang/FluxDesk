@@ -25,6 +25,9 @@ const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_KEY_UP: u32 = 11;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
 const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
@@ -144,7 +147,14 @@ extern "C" fn macos_event_tap_cb(
     }
     let ctx = unsafe { &*(user_info as *const TapContext) };
 
-    if event_type == K_CG_EVENT_MOUSE_MOVED && ctx.bridge.is_pointer_locked() {
+    if matches!(
+        event_type,
+        K_CG_EVENT_MOUSE_MOVED
+            | K_CG_EVENT_LEFT_MOUSE_DRAGGED
+            | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+            | K_CG_EVENT_OTHER_MOUSE_DRAGGED
+    ) && ctx.bridge.is_pointer_locked()
+    {
         let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as i32 };
         let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as i32 };
         if dx != 0 || dy != 0 {
@@ -204,7 +214,10 @@ impl MacOsInputAttachment {
 
         let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
             | (1u64 << K_CG_EVENT_KEY_UP)
-            | (1u64 << K_CG_EVENT_MOUSE_MOVED);
+            | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+            | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+            | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+            | (1u64 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
         let tap_port = unsafe {
             CGEventTapCreate(
                 K_CG_SESSION_EVENT_TAP,
@@ -225,9 +238,15 @@ impl MacOsInputAttachment {
                     CGEventTapEnable(tap_port, true);
                 }
             }
+            bridge
+                .accessibility_tap_active
+                .store(!run_loop_source.is_null(), Ordering::Relaxed);
             info!("macOS CGEventTap attached for Cmd+Tab/Cmd+Space and relative mouse");
         } else {
-            warn!("macOS CGEventTapCreate returned null (grant Accessibility permission to intercept Cmd+Tab/Cmd+Space)");
+            bridge
+                .accessibility_tap_active
+                .store(false, Ordering::Relaxed);
+            warn!("macOS CGEventTapCreate returned null (grant Accessibility permission to intercept Cmd+Tab/Cmd+Space and lock pointer)");
         }
 
         Ok(Self {
@@ -244,7 +263,10 @@ impl MacOsInputAttachment {
         if is_stream_key_window(hwnd) {
             suppress_view_ime(hwnd);
         }
-        let should_lock = self.bridge.is_pointer_locked();
+        // Never disassociate or hide cursor when CGEventTap is unavailable (no Accessibility
+        // permission), otherwise relative deltas cannot be read and the user's cursor freezes.
+        let tap_ready = !self.tap_port.is_null() && !self.run_loop_source.is_null();
+        let should_lock = tap_ready && self.bridge.is_pointer_locked();
         if should_lock != self.pointer_disassociated {
             unsafe {
                 let _ = CGAssociateMouseAndMouseCursorPosition(!should_lock);
@@ -263,6 +285,9 @@ impl MacOsInputAttachment {
 impl Drop for MacOsInputAttachment {
     fn drop(&mut self) {
         self.bridge.stream_hwnd.store(0, Ordering::Relaxed);
+        self.bridge
+            .accessibility_tap_active
+            .store(false, Ordering::Relaxed);
         if self.pointer_disassociated {
             unsafe {
                 let _ = CGAssociateMouseAndMouseCursorPosition(true);

@@ -445,4 +445,15 @@ pub enum ControlMessage {
     SwitchYuv444 {
         enable: bool,
     },
+    ClipboardSyncToggle {
+        enabled: bool,
+    },
+    PrivacyScreenState {
+        active: bool,
+        reason: Option<String>,
+    },
+    SasResult {
+        ok: bool,
+        reason: Option<String>,
+    },
 }

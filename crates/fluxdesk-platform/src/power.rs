@@ -5,6 +5,38 @@ unsafe extern "system" {
     fn timeEndPeriod(uPeriod: u32) -> u32;
 }
 
+/// Lightweight RAII timer-resolution guard raising Windows system timer granularity to 1 ms
+/// for low-jitter client audio scheduling without preventing display sleep.
+pub struct TimerResolutionGuard {
+    #[cfg(target_os = "windows")]
+    timer_period_set: bool,
+}
+
+impl TimerResolutionGuard {
+    pub fn acquire() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let timer_period_set = unsafe { timeBeginPeriod(1) } == 0;
+            Self { timer_period_set }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.timer_period_set {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 /// RAII power & timer-resolution guard that prevents the host OS from entering idle display or
 /// system sleep and raises Windows timer resolution to 1ms while hosting an active stream.
 /// - Windows: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)` + `timeBeginPeriod(1)`

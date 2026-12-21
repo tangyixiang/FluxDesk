@@ -7,6 +7,8 @@ use fluxdesk_platform::{ManagedChild, configure_background_command};
 use fluxdesk_proto::PortProtocol;
 use serde::{Deserialize, Serialize};
 use tracing::info;
+#[cfg(unix)]
+use tracing::warn;
 
 use crate::config::EasyTierConfig;
 use crate::runtime::fs_util::{find_binary_recursive, find_near_executable};

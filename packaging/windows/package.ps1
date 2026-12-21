@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $RootDir = (Resolve-Path "$PSScriptRoot\..\..").Path
 $DistDir = Join-Path $RootDir "dist\windows\FluxDesk"

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,17 +12,43 @@ use tokio::sync::mpsc;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Stateful loop-suppressed clipboard applicator for incoming peer clipboard updates.
-#[derive(Default)]
 pub struct ClipboardSink {
     last_hash: Arc<Mutex<Option<String>>>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl Default for ClipboardSink {
+    fn default() -> Self {
+        Self {
+            last_hash: Arc::new(Mutex::new(None)),
+            enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 impl ClipboardSink {
+    pub fn with_enabled(enabled: Arc<AtomicBool>) -> Self {
+        Self {
+            last_hash: Arc::new(Mutex::new(None)),
+            enabled,
+        }
+    }
+
+    pub fn with_hash_and_enabled(
+        last_hash: Arc<Mutex<Option<String>>>,
+        enabled: Arc<AtomicBool>,
+    ) -> Self {
+        Self { last_hash, enabled }
+    }
+
     pub fn shared_hash(&self) -> Arc<Mutex<Option<String>>> {
         Arc::clone(&self.last_hash)
     }
 
     fn should_apply(&self, sha256: &str) -> bool {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return false;
+        }
         self.last_hash
             .lock()
             .map(|g| g.as_deref() != Some(sha256))
@@ -85,10 +112,28 @@ pub fn spawn_clipboard_watcher_with_hash(
     tx: mpsc::UnboundedSender<ClipboardPayload>,
     shared_hash: Arc<Mutex<Option<String>>>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_clipboard_watcher_controlled(
+        origin_device_id,
+        tx,
+        shared_hash,
+        Arc::new(AtomicBool::new(true)),
+    )
+}
+
+/// Spawn a dynamically toggleable local clipboard watcher sharing `last_hash` with `ClipboardSink`.
+pub fn spawn_clipboard_watcher_controlled(
+    origin_device_id: String,
+    tx: mpsc::UnboundedSender<ClipboardPayload>,
+    shared_hash: Arc<Mutex<Option<String>>>,
+    enabled: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(600));
         loop {
             ticker.tick().await;
+            if !enabled.load(Ordering::Relaxed) {
+                continue;
+            }
             let origin = origin_device_id.clone();
             let prev_hash = shared_hash.lock().ok().and_then(|g| g.clone());
             let snapshot = tokio::task::spawn_blocking(move || read_clipboard_payload(origin, prev_hash))
@@ -97,6 +142,9 @@ pub fn spawn_clipboard_watcher_with_hash(
                 .flatten();
 
             if let Some((payload, sha)) = snapshot {
+                if !enabled.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Ok(mut g) = shared_hash.lock() {
                     *g = Some(sha);
                 }
@@ -185,5 +233,11 @@ mod tests {
         sink.remember_hash("abc123".to_string());
         assert!(!sink.should_apply("abc123"));
         assert!(sink.should_apply("def456"));
+
+        let toggle = Arc::new(AtomicBool::new(false));
+        let controlled = ClipboardSink::with_enabled(Arc::clone(&toggle));
+        assert!(!controlled.should_apply("new_hash"));
+        toggle.store(true, Ordering::Relaxed);
+        assert!(controlled.should_apply("new_hash"));
     }
 }

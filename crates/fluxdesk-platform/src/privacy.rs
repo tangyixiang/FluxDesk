@@ -1,10 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "windows")]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_os = "windows"))]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+#[cfg(target_os = "windows")]
 use tracing::{info, warn};
+#[cfg(not(target_os = "windows"))]
+use tracing::warn;
 
 /// Maximum heartbeat silence window before the anti-lockout watchdog automatically restores
 /// physical monitors (10 seconds per architecture safety specification).
@@ -21,6 +27,11 @@ pub enum PrivacyScreenTier {
     TopologyExclusive,
     /// Tier 2: Non-layered fullscreen opaque black topmost window with `WDA_EXCLUDEFROMCAPTURE`.
     CaptureExcludedOverlay,
+}
+
+/// Returns true when the current OS has a real host privacy screen implementation.
+pub fn supports_privacy_screen() -> bool {
+    cfg!(target_os = "windows")
 }
 
 /// Probe whether a compatible Windows IddCx virtual display driver device node is installed.
@@ -140,8 +151,8 @@ impl PrivacyScreenGuard {
             }
 
             if tier == PrivacyScreenTier::CaptureExcludedOverlay {
-                windows_impl::spawn_capture_excluded_curtain(Arc::clone(&overlay_stop));
-                info!("privacy screen active: Tier 2 (WDA_EXCLUDEFROMCAPTURE opaque overlay)");
+                windows_impl::spawn_capture_excluded_curtain(Arc::clone(&overlay_stop))?;
+                info!("privacy screen active: Tier 2 (WDA_EXCLUDEFROMCAPTURE click-through opaque overlay)");
             }
 
             let stop_wd = Arc::clone(&stop);
@@ -197,14 +208,9 @@ impl PrivacyScreenGuard {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = prefer_topology_exclusive;
-            Ok(Self {
-                tier: PrivacyScreenTier::CaptureExcludedOverlay,
-                sentinel_path,
-                stop,
-                last_heartbeat_ms,
-                watchdog: None,
-            })
+            let _ = (prefer_topology_exclusive, stop, last_heartbeat_ms);
+            let _ = std::fs::remove_file(&sentinel_path);
+            anyhow::bail!("host privacy screen is only supported on Windows")
         }
     }
 
@@ -281,17 +287,16 @@ mod windows_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
-        MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNA, SetWindowDisplayAffinity, ShowWindow,
-        TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNA,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
+        WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
-    const VDD_DEVICE_NODES: &[&str] = &[
-        "\\\\.\\FluxDeskVdd",
-        "\\\\.\\SudoVDA",
-        "\\\\.\\VirtualDisplayDriver",
-    ];
+    // Only probe the FluxDesk-owned VDD device node matching `IOCTL_FLUXDESK_VDD_*`.
+    // Avoid sending incompatible custom IOCTLs to third-party drivers (e.g. SudoVDA).
+    const VDD_DEVICE_NODES: &[&str] = &["\\\\.\\FluxDeskVdd"];
 
     const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
         (device_type << 16) | (access << 14) | (function << 2) | method
@@ -547,10 +552,12 @@ mod windows_impl {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    /// Tier 2 privacy fallback: opaque non-layered fullscreen topmost HWND marked with
-    /// `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so DXGI/WGC capture excludes it.
-    pub fn spawn_capture_excluded_curtain(stop: Arc<AtomicBool>) {
-        let _ = std::thread::Builder::new()
+    /// Tier 2 privacy fallback: click-through opaque fullscreen topmost HWND marked with
+    /// `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so DXGI/WGC capture excludes it
+    /// while remote `SendInput` clicks pass directly through to desktop windows.
+    pub fn spawn_capture_excluded_curtain(stop: Arc<AtomicBool>) -> Result<()> {
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        std::thread::Builder::new()
             .name("fluxdesk-privacy-curtain".to_string())
             .spawn(move || unsafe {
                 let hinst = GetModuleHandleW(std::ptr::null());
@@ -574,9 +581,14 @@ mod windows_impl {
                 let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
                 let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
-                // Strictly NO WS_EX_LAYERED: WDA_EXCLUDEFROMCAPTURE fails on layered transparent windows.
+                // WS_EX_LAYERED + WS_EX_TRANSPARENT makes the curtain 100% click-through for
+                // remote mouse injection while SetLayeredWindowAttributes(255) keeps it solid black.
                 let hwnd = CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT,
                     class_name.as_ptr(),
                     std::ptr::null(),
                     WS_POPUP | WS_VISIBLE,
@@ -590,13 +602,27 @@ mod windows_impl {
                     std::ptr::null(),
                 );
                 if hwnd.is_null() {
+                    let _ = init_tx.send(Err(anyhow::anyhow!(
+                        "CreateWindowExW failed for privacy curtain"
+                    )));
+                    return;
+                }
+                if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+                    let _ = DestroyWindow(hwnd);
+                    let _ = init_tx.send(Err(anyhow::anyhow!(
+                        "SetLayeredWindowAttributes failed for privacy curtain"
+                    )));
                     return;
                 }
                 if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
                     let _ = DestroyWindow(hwnd);
+                    let _ = init_tx.send(Err(anyhow::anyhow!(
+                        "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) rejected by OS"
+                    )));
                     return;
                 }
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = init_tx.send(Ok(()));
 
                 let mut msg: MSG = std::mem::zeroed();
                 while !stop.load(Ordering::Relaxed) {
@@ -607,7 +633,11 @@ mod windows_impl {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let _ = DestroyWindow(hwnd);
-            });
+            })?;
+        match init_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => bail!("privacy curtain window initialization timed out"),
+        }
     }
 }
 

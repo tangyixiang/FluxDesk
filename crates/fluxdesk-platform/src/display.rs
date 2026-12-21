@@ -69,6 +69,9 @@ impl DisplaySessionGuard {
         let (Some(w), Some(h)) = (width, height) else {
             return Ok(Self::none());
         };
+        if w == 0 || h == 0 {
+            return Ok(Self::none());
+        }
         let hz = refresh_hz.unwrap_or(60).clamp(30, 240);
 
         #[cfg(target_os = "macos")]
@@ -132,6 +135,10 @@ impl DisplayManager {
         {
             Ok(Vec::new())
         }
+    }
+
+    pub fn supports_display_mode_match() -> bool {
+        cfg!(target_os = "windows")
     }
 
     pub fn supports_virtual_display() -> bool {
@@ -265,6 +272,10 @@ mod macos {
         Ok(out)
     }
 
+    pub fn supports_display_mode_match() -> bool {
+        cfg!(target_os = "windows")
+    }
+
     pub fn supports_virtual_display() -> bool {
         AnyClass::get(c"CGVirtualDisplay").is_some()
             && AnyClass::get(c"CGVirtualDisplayDescriptor").is_some()
@@ -359,6 +370,18 @@ mod macos {
             }
 
             let display_id: u32 = msg_send![&*display, displayID];
+            // Wait briefly for WindowServer to publish the newly mounted virtual display
+            // into CGGetActiveDisplayList so immediate SCShareableContent lookup succeeds.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if CGDisplay::active_displays()
+                    .map(|ids| ids.contains(&display_id))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
             Ok(VirtualDisplayHandle {
                 display_id: display_id.to_string(),
                 width: w,
@@ -429,7 +452,10 @@ mod windows_impl {
                 bail!("EnumDisplaySettingsW failed for target display");
             }
 
-            if original.dmPelsWidth == target_width && original.dmPelsHeight == target_height {
+            if target_width == 0
+                || target_height == 0
+                || (original.dmPelsWidth == target_width && original.dmPelsHeight == target_height)
+            {
                 return Ok(Self {
                     device_name,
                     original_mode: original,

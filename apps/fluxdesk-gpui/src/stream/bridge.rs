@@ -7,7 +7,8 @@ use fluxdesk_core::{
     VideoScaleMode,
 };
 use fluxdesk_proto::{
-    ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, StreamProfile, SystemCursorKind,
+    ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, OsKind, StreamProfile,
+    SystemCursorKind,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -19,8 +20,12 @@ pub struct ActiveStreamMeta {
     pub session_id: String,
     pub device: DeviceSnapshot,
     pub negotiated: StreamProfile,
+    pub remote_os: OsKind,
     pub remote_displays: Vec<DisplayInfo>,
     pub remote_virtual_display_supported: bool,
+    pub remote_privacy_supported: bool,
+    pub remote_display_match_supported: bool,
+    pub supports_yuv444: bool,
     pub game_mode: bool,
     pub scale_mode: VideoScaleMode,
     pub sharpen: bool,
@@ -30,6 +35,7 @@ pub struct ActiveStreamMeta {
     pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
     pub ui_state: watch::Receiver<StreamUiState>,
     pub audio_muted: Arc<AtomicBool>,
+    pub clipboard_enabled: Arc<AtomicBool>,
 }
 
 /// Shared lock-free / low-contention bridge connecting the media decode thread and the GPUI stream viewport.
@@ -46,6 +52,7 @@ pub struct StreamBridge {
     pub remote_cursor_hidden: AtomicBool,
     pub pointer_lock_manual: AtomicBool,
     pub intercept_shortcuts: AtomicBool,
+    pub accessibility_tap_active: AtomicBool,
     pub stream_hwnd: AtomicIsize,
     pub render_us_ema: AtomicU32,
     cached_video_w: AtomicU32,
@@ -79,6 +86,7 @@ impl StreamBridge {
             remote_cursor_hidden: AtomicBool::new(false),
             pointer_lock_manual: AtomicBool::new(false),
             intercept_shortcuts: AtomicBool::new(true),
+            accessibility_tap_active: AtomicBool::new(!cfg!(target_os = "macos")),
             stream_hwnd: AtomicIsize::new(0),
             render_us_ema: AtomicU32::new(0),
             cached_video_w: AtomicU32::new(0),
@@ -382,6 +390,30 @@ impl StreamBridge {
             }
         }
         false
+    }
+
+    #[allow(dead_code)]
+    pub fn is_clipboard_enabled(&self) -> bool {
+        self.meta
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m| m.clipboard_enabled.load(Ordering::Relaxed)))
+            .unwrap_or(false)
+    }
+
+    pub fn set_clipboard_enabled(&self, enabled: bool) {
+        if let Ok(g) = self.meta.lock() {
+            if let Some(meta) = g.as_ref() {
+                meta.clipboard_enabled.store(enabled, Ordering::Relaxed);
+                let _ = meta
+                    .ctrl_cmd_tx
+                    .send(ControlMessage::ClipboardSyncToggle { enabled });
+            }
+        }
+    }
+
+    pub fn is_accessibility_tap_active(&self) -> bool {
+        self.accessibility_tap_active.load(Ordering::Relaxed)
     }
 
     /// Snapshot live telemetry HUD with measured DirectComposition render time.

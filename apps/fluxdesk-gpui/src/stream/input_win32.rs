@@ -460,6 +460,21 @@ mod win32_impl {
                 .and_then(|mut map| map.remove(&hwnd_isize))
                 .map(|e| e.prev_wndproc)
                 .unwrap_or(0);
+            if ACTIVE_HOOK_HWND
+                .compare_exchange(hwnd_isize, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let h = LL_HOOK_HANDLE.swap(0, Ordering::AcqRel);
+                if h != 0 {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(HHOOK(h as *mut std::ffi::c_void));
+                    }
+                }
+                if let Ok(mut slot) = hook_bridge_slot().lock() {
+                    *slot = None;
+                }
+                clear_intercepted_vks();
+            }
             unsafe {
                 let _ = ClipCursor(None);
             }

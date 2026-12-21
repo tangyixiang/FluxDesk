@@ -226,6 +226,10 @@ unsafe impl Send for MacOsSckCapturer {}
 
 impl MacOsSckCapturer {
     pub fn new(config: CaptureConfig) -> Result<Self> {
+        Self::new_with_clock(config, Instant::now())
+    }
+
+    pub fn new_with_clock(config: CaptureConfig, started_at: Instant) -> Result<Self> {
         let has_tcc = unsafe { CGPreflightScreenCaptureAccess() };
         if !has_tcc {
             let perms = fluxdesk_platform::refresh_permissions_cache();
@@ -251,7 +255,6 @@ impl MacOsSckCapturer {
         let (phys_width, phys_height) = query_physical_display_pixels(display_id);
         // Bounded channel depth = 3 matching SCStreamConfiguration.queueDepth = 3
         let (frame_tx, frame_rx) = mpsc::sync_channel::<CapturedFrame>(3);
-        let started_at = Instant::now();
 
         let stream_guard = start_sc_stream(
             display_id,
@@ -371,6 +374,23 @@ impl ScreenCapturer for MacOsSckCapturer {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(self.display_id);
         let (w, h) = query_physical_display_pixels(next_display);
+
+        // Fast path: when staying on the same display, update SCStreamConfiguration in-place
+        // (changes target FPS / cursor mode / resolution without tearing down the stream).
+        if next_display == self.display_id {
+            if let Some(guard) = self.stream_guard.as_ref() {
+                if update_sc_stream_configuration(&guard.stream, w, h, &config).is_ok() {
+                    self.phys_width = w;
+                    self.phys_height = h;
+                    self.config = config;
+                    info!(
+                        "macOS ScreenCaptureKit stream updated in-place: display={} {}x{} @{}fps",
+                        self.display_id, self.phys_width, self.phys_height, self.config.target_fps
+                    );
+                    return Ok(());
+                }
+            }
+        }
 
         // Stop previous SCStream before restarting with new target display / fps / dimensions.
         self.stream_guard = None;
@@ -514,6 +534,60 @@ fn start_sc_stream(
                 _delegate: delegate,
                 queue,
             })
+        }
+    })
+}
+
+fn update_sc_stream_configuration(
+    stream: &AnyObject,
+    phys_width: u32,
+    phys_height: u32,
+    config: &CaptureConfig,
+) -> Result<()> {
+    autoreleasepool(|_| {
+        let cfg_cls = AnyClass::get(c"SCStreamConfiguration")
+            .ok_or_else(|| anyhow::anyhow!("SCStreamConfiguration class unavailable"))?;
+        unsafe {
+            let cfg_alloc: *mut AnyObject = msg_send![cfg_cls, alloc];
+            let sc_cfg: Option<Retained<AnyObject>> =
+                Retained::from_raw(msg_send![cfg_alloc, init]);
+            let Some(sc_cfg) = sc_cfg else {
+                bail!("failed to initialize SCStreamConfiguration");
+            };
+            let fps = config.target_fps.clamp(15, 240) as i32;
+            let min_interval = CmTime {
+                value: 1,
+                timescale: fps,
+                flags: 1,
+                epoch: 0,
+            };
+            let _: () = msg_send![&*sc_cfg, setWidth: phys_width as usize];
+            let _: () = msg_send![&*sc_cfg, setHeight: phys_height as usize];
+            let _: () = msg_send![&*sc_cfg, setPixelFormat: K_CV_PIXEL_FORMAT_420F];
+            let _: () = msg_send![&*sc_cfg, setShowsCursor: Bool::new(!config.capture_cursor_separately)];
+            let _: () = msg_send![&*sc_cfg, setQueueDepth: 3isize];
+            let _: () = msg_send![&*sc_cfg, setMinimumFrameInterval: min_interval];
+            let _: () = msg_send![&*sc_cfg, setScalesToFit: Bool::NO];
+
+            let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let completion = RcBlock::new(move |err: *mut NSError| {
+                let res = if err.is_null() {
+                    Ok(())
+                } else {
+                    Err(describe_ns_error(err))
+                };
+                let _ = tx.send(res);
+            });
+            let _: () = msg_send![
+                stream,
+                updateConfiguration: &*sc_cfg,
+                completionHandler: &*completion
+            ];
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(msg)) => bail!("SCStream updateConfiguration failed: {msg}"),
+                Err(_) => bail!("SCStream updateConfiguration timed out"),
+            }
         }
     })
 }

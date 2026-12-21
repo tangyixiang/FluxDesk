@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fluxdesk_proto::SystemCursorKind;
@@ -50,7 +51,7 @@ pub struct DxgiDesktopCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
-    staging_gpu_tex: [Option<ID3D11Texture2D>; 2],
+    staging_gpu_tex: [Option<ID3D11Texture2D>; 3],
     staging_idx: usize,
     width: u32,
     height: u32,
@@ -64,26 +65,36 @@ pub struct DxgiDesktopCapturer {
     last_pointer_shape: Option<CapturedPointerShape>,
     cursor_resync_pending: bool,
     center_reset_streak: u8,
+    pointer_locked_emitted: bool,
     backoff_ms: u64,
+    access_lost_events: VecDeque<Instant>,
 }
 
 unsafe impl Send for DxgiDesktopCapturer {}
 
 impl DxgiDesktopCapturer {
     pub fn new(config: CaptureConfig) -> Result<Self> {
+        Self::new_with_clock(config, Instant::now())
+    }
+
+    pub fn new_with_clock(config: CaptureConfig, started_at: Instant) -> Result<Self> {
         let init = open_duplication(config.display_id.as_deref())?;
         Ok(Self {
             config,
             device: init.device,
             context: init.context,
             duplication: Some(init.duplication),
-            staging_gpu_tex: [Some(init.staging_gpu_tex_a), Some(init.staging_gpu_tex_b)],
+            staging_gpu_tex: [
+                Some(init.staging_gpu_tex_a),
+                Some(init.staging_gpu_tex_b),
+                Some(init.staging_gpu_tex_c),
+            ],
             staging_idx: 0,
             width: init.width,
             height: init.height,
             format: init.format,
             rotation: init.rotation,
-            started_at: Instant::now(),
+            started_at,
             pointer_buf: Vec::new(),
             meta_buf: Vec::new(),
             last_pointer_hash: 0,
@@ -91,7 +102,9 @@ impl DxgiDesktopCapturer {
             last_pointer_shape: None,
             cursor_resync_pending: true,
             center_reset_streak: 0,
+            pointer_locked_emitted: false,
             backoff_ms: 20,
+            access_lost_events: VecDeque::with_capacity(8),
         })
     }
 
@@ -103,14 +116,34 @@ impl DxgiDesktopCapturer {
         &self.context
     }
 
+    pub(crate) fn frequent_access_lost(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .access_lost_events
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(20))
+        {
+            self.access_lost_events.pop_front();
+        }
+        self.access_lost_events.len() >= 3
+    }
+
+    pub(crate) fn clear_access_lost_history(&mut self) {
+        self.access_lost_events.clear();
+    }
+
     fn init_duplication(&mut self) -> Result<()> {
         self.duplication = None;
-        self.staging_gpu_tex = [None, None];
+        self.staging_gpu_tex = [None, None, None];
         let init = open_duplication(self.config.display_id.as_deref())?;
         self.device = init.device;
         self.context = init.context;
         self.duplication = Some(init.duplication);
-        self.staging_gpu_tex = [Some(init.staging_gpu_tex_a), Some(init.staging_gpu_tex_b)];
+        self.staging_gpu_tex = [
+            Some(init.staging_gpu_tex_a),
+            Some(init.staging_gpu_tex_b),
+            Some(init.staging_gpu_tex_c),
+        ];
         self.staging_idx = 0;
         self.width = init.width;
         self.height = init.height;
@@ -119,6 +152,7 @@ impl DxgiDesktopCapturer {
         self.last_pointer_hash = 0;
         self.last_pointer_visible = None;
         self.center_reset_streak = 0;
+        self.pointer_locked_emitted = false;
         self.cursor_resync_pending = true;
         self.backoff_ms = 20;
         Ok(())
@@ -126,7 +160,18 @@ impl DxgiDesktopCapturer {
 
     fn recover_from_access_lost(&mut self) {
         self.duplication = None;
-        self.staging_gpu_tex = [None, None];
+        self.staging_gpu_tex = [None, None, None];
+        if !fluxdesk_platform::is_secure_desktop_active() {
+            let now = Instant::now();
+            while self
+                .access_lost_events
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(20))
+            {
+                self.access_lost_events.pop_front();
+            }
+            self.access_lost_events.push_back(now);
+        }
         warn!(
             "DXGI_ERROR_ACCESS_LOST; switching input desktop and rebuilding in {} ms",
             self.backoff_ms
@@ -186,11 +231,17 @@ impl ScreenCapturer for DxgiDesktopCapturer {
                     } else {
                         self.center_reset_streak = 0;
                     }
+                    // Require sustained hidden/center-snapped mouse updates (>= 3) before engaging
+                    // pointer lock so brief cursor hides during typing do not trigger false locks.
                     let prev_vis = self.last_pointer_visible.replace(visible);
-                    if prev_vis != Some(visible) {
-                        tick.pointer_locked_hint = Some(!visible);
-                    } else if self.center_reset_streak >= 3 && !visible {
-                        tick.pointer_locked_hint = Some(true);
+                    if !visible && self.center_reset_streak >= 3 {
+                        if !self.pointer_locked_emitted {
+                            self.pointer_locked_emitted = true;
+                            tick.pointer_locked_hint = Some(true);
+                        }
+                    } else if visible && self.pointer_locked_emitted {
+                        self.pointer_locked_emitted = false;
+                        tick.pointer_locked_hint = Some(false);
                     }
 
                     if frame_info.PointerShapeBufferSize > 0 {
@@ -240,7 +291,7 @@ impl ScreenCapturer for DxgiDesktopCapturer {
                         frame_info.TotalMetadataBufferSize,
                         &mut self.meta_buf,
                     );
-                    let slot_idx = self.staging_idx & 1;
+                    let slot_idx = self.staging_idx % self.staging_gpu_tex.len();
                     self.staging_idx = self.staging_idx.wrapping_add(1);
                     if let (Some(res), Some(dst_tex)) =
                         (resource, self.staging_gpu_tex[slot_idx].as_ref())
@@ -308,6 +359,7 @@ impl ScreenCapturer for DxgiDesktopCapturer {
     fn reconfigure(&mut self, config: CaptureConfig) -> Result<()> {
         let display_changed = self.config.display_id != config.display_id;
         self.config = config;
+        self.access_lost_events.clear();
         if display_changed {
             self.init_duplication()?;
         }
@@ -321,6 +373,7 @@ struct DuplicationInit {
     duplication: IDXGIOutputDuplication,
     staging_gpu_tex_a: ID3D11Texture2D,
     staging_gpu_tex_b: ID3D11Texture2D,
+    staging_gpu_tex_c: ID3D11Texture2D,
     width: u32,
     height: u32,
     format: CapturePixelFormat,
@@ -360,6 +413,7 @@ fn open_duplication(display_id: Option<&str>) -> Result<DuplicationInit> {
 
     let staging_gpu_tex_a = create_gpu_copy_texture(&device, width, height, dxgi_fmt)?;
     let staging_gpu_tex_b = create_gpu_copy_texture(&device, width, height, dxgi_fmt)?;
+    let staging_gpu_tex_c = create_gpu_copy_texture(&device, width, height, dxgi_fmt)?;
     info!(
         "DXGI Desktop Duplication initialized: {}x{} fmt={:?} rot={:?}",
         width, height, format, rotation
@@ -371,6 +425,7 @@ fn open_duplication(display_id: Option<&str>) -> Result<DuplicationInit> {
         duplication,
         staging_gpu_tex_a,
         staging_gpu_tex_b,
+        staging_gpu_tex_c,
         width,
         height,
         format,
@@ -433,7 +488,7 @@ fn query_dirty_and_move_rect_count(
     total_rects
 }
 
-fn find_target_output(
+pub(crate) fn find_target_output(
     factory: &IDXGIFactory1,
     display_id: Option<&str>,
 ) -> Result<(IDXGIAdapter1, windows::Win32::Graphics::Dxgi::IDXGIOutput)> {
@@ -478,7 +533,7 @@ fn find_target_output(
     fallback.context("no attached desktop output found via DXGI")
 }
 
-fn create_d3d11_device_on_adapter(
+pub(crate) fn create_d3d11_device_on_adapter(
     adapter: &IDXGIAdapter1,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device: Option<ID3D11Device> = None;
@@ -624,7 +679,10 @@ fn extract_pointer_shape(
     })
 }
 
-fn detect_windows_system_cursor() -> Option<SystemCursorKind> {
+pub(crate) fn match_windows_system_cursor_handle(hcursor: HCURSOR) -> Option<SystemCursorKind> {
+    if hcursor == HCURSOR::default() {
+        return None;
+    }
     static STANDARD_HANDLES: OnceLock<Vec<(isize, SystemCursorKind)>> = OnceLock::new();
     let table = STANDARD_HANDLES.get_or_init(|| {
         let pairs = [
@@ -654,20 +712,24 @@ fn detect_windows_system_cursor() -> Option<SystemCursorKind> {
         out
     });
 
-    let mut ci = CURSORINFO {
-        cbSize: size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetCursorInfo(&mut ci) }.is_err() || ci.hCursor == HCURSOR::default() {
-        return None;
-    }
-    let cur = ci.hCursor.0 as isize;
+    let cur = hcursor.0 as isize;
     table
         .iter()
         .find_map(|&(h, kind)| if h == cur { Some(kind) } else { None })
 }
 
-fn trim_transparent_cursor_padding(
+pub(crate) fn detect_windows_system_cursor() -> Option<SystemCursorKind> {
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+        return None;
+    }
+    match_windows_system_cursor_handle(ci.hCursor)
+}
+
+pub(crate) fn trim_transparent_cursor_padding(
     width: u16,
     height: u16,
     hotspot_x: i16,
@@ -737,7 +799,7 @@ fn trim_transparent_cursor_padding(
     )
 }
 
-fn hash_pointer_state(
+pub(crate) fn hash_pointer_state(
     rgba32: &[u8],
     width: u16,
     height: u16,
