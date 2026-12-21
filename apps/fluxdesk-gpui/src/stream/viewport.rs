@@ -314,6 +314,7 @@ impl StreamViewport {
                         cx.notify();
                     }
                     att.refresh_pointer_lock();
+                    super::input_macos::notify_cursor_updated();
                 }
             }
         })
@@ -963,6 +964,8 @@ impl StreamViewport {
             x,
             y,
         });
+        #[cfg(target_os = "macos")]
+        super::input_macos::apply_remote_cursor_now();
     }
 
     fn handle_mouse_button(

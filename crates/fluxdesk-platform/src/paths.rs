@@ -70,3 +70,99 @@ impl FluxDeskPaths {
         self.runtime_dir.join("easytier")
     }
 }
+
+/// Open a local file with the OS default application.
+pub fn open_file(path: &Path) -> Result<()> {
+    if !path.exists() {
+        anyhow::bail!("文件不存在: {}", path.display());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            anyhow::bail!("无法打开文件 (code {rc})");
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Reveal a local file in Finder / Explorer (or open its parent directory if the file was removed).
+pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    let exists = path.exists();
+    let parent = path.parent().filter(|p| p.exists());
+    if !exists && parent.is_none() {
+        anyhow::bail!("目录不存在: {}", path.display());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if exists {
+            cmd.arg("-R").arg(path);
+        } else if let Some(dir) = parent {
+            cmd.arg(dir);
+        }
+        cmd.spawn()
+            .with_context(|| format!("failed to reveal {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if exists {
+            cmd.arg(format!("/select,{}", path.display()));
+        } else if let Some(dir) = parent {
+            cmd.arg(dir);
+        }
+        cmd.spawn()
+            .with_context(|| format!("failed to reveal {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            parent.unwrap_or(path)
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .with_context(|| format!("failed to reveal {}", target.display()))?;
+        Ok(())
+    }
+}

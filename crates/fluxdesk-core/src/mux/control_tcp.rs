@@ -431,6 +431,7 @@ where
             direction: TransferDirection::Send,
             peer_name: peer_name.to_string(),
             file_name: file_name.clone(),
+            local_path: Some(file_path.to_path_buf()),
             total_bytes,
             transferred_bytes: offset,
             status: TransferStatus::InProgress,
@@ -457,6 +458,7 @@ where
         direction: TransferDirection::Send,
         peer_name: peer_name.to_string(),
         file_name,
+        local_path: Some(file_path.to_path_buf()),
         total_bytes,
         transferred_bytes: offset,
         status: if verified {
@@ -519,6 +521,7 @@ where
                     direction: TransferDirection::Receive,
                     peer_name: peer_name.to_string(),
                     file_name: safe_name.clone(),
+                    local_path: Some(dest_path.clone()),
                     total_bytes,
                     transferred_bytes: received,
                     status: TransferStatus::InProgress,
@@ -549,6 +552,7 @@ where
         direction: TransferDirection::Receive,
         peer_name: peer_name.to_string(),
         file_name: safe_name,
+        local_path: Some(dest_path),
         total_bytes,
         transferred_bytes: received,
         status: if verified {

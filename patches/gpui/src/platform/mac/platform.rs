@@ -13,6 +13,20 @@ use crate::{
     hash,
 };
 use anyhow::{Context as _, anyhow};
+
+static MACOS_ARROW_CURSOR_RESOLVER: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Register an optional main-thread resolver that supplies a custom `NSCursor*`
+/// whenever GPUI would apply `CursorStyle::Arrow`. Returning null falls back to `arrowCursor`.
+pub fn set_macos_arrow_cursor_resolver(
+    resolver: Option<extern "C" fn() -> *mut std::ffi::c_void>,
+) {
+    let ptr = resolver
+        .map(|f| f as *mut std::ffi::c_void)
+        .unwrap_or(std::ptr::null_mut());
+    MACOS_ARROW_CURSOR_RESOLVER.store(ptr, std::sync::atomic::Ordering::Release);
+}
 use block::ConcreteBlock;
 use cocoa::{
     appkit::{
@@ -971,7 +985,22 @@ impl Platform for MacPlatform {
             }
 
             let new_cursor: id = match style {
-                CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
+                CursorStyle::Arrow => {
+                    let resolver_ptr =
+                        MACOS_ARROW_CURSOR_RESOLVER.load(std::sync::atomic::Ordering::Acquire);
+                    let custom = if !resolver_ptr.is_null() {
+                        let resolver: extern "C" fn() -> *mut std::ffi::c_void =
+                            std::mem::transmute(resolver_ptr);
+                        resolver() as id
+                    } else {
+                        nil
+                    };
+                    if custom != nil {
+                        custom
+                    } else {
+                        msg_send![class!(NSCursor), arrowCursor]
+                    }
+                }
                 CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
                 CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
                 CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],

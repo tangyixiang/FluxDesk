@@ -6,7 +6,10 @@ use fluxdesk_core::{
     ActiveStreamSession, EasyTierSlot, EngineEvent, FluxDeskEngine, RouteKind, TransferRecord,
     TransportMode, stop_easytier_slot,
 };
-use fluxdesk_platform::{FluxDeskPaths, open_permission_pane, refresh_permissions_cache};
+use fluxdesk_platform::{
+    FluxDeskPaths, open_file, open_permission_pane, refresh_permissions_cache,
+    reveal_in_file_manager,
+};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, warn};
 
@@ -521,6 +524,24 @@ async fn dispatch_command(
                     Err(e) => set_error(&snap, format!("发送文件失败: {e}")),
                 }
             });
+        }
+        BackendCommand::OpenTransferFile(path) => {
+            let snap_err = Arc::clone(snapshot);
+            let res = tokio::task::spawn_blocking(move || open_file(&path)).await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => set_error(&snap_err, format!("打开文件失败: {e}")),
+                Err(e) => set_error(&snap_err, format!("打开文件失败: {e}")),
+            }
+        }
+        BackendCommand::RevealTransferFile(path) => {
+            let snap_err = Arc::clone(snapshot);
+            let res = tokio::task::spawn_blocking(move || reveal_in_file_manager(&path)).await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => set_error(&snap_err, format!("打开文件位置失败: {e}")),
+                Err(e) => set_error(&snap_err, format!("打开文件位置失败: {e}")),
+            }
         }
         BackendCommand::OpenPermission(kind) => {
             let snap_err = Arc::clone(snapshot);

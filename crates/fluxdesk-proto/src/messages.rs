@@ -281,6 +281,13 @@ pub struct TelemetryStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileEntry {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardPayload {
     Text {
         content: String,
@@ -289,6 +296,11 @@ pub enum ClipboardPayload {
     },
     PngImage {
         bytes: Vec<u8>,
+        sha256: String,
+        origin_device_id: String,
+    },
+    Files {
+        files: Vec<ClipboardFileEntry>,
         sha256: String,
         origin_device_id: String,
     },

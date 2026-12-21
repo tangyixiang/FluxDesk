@@ -158,7 +158,7 @@ pub fn render_transfers(
                                 .child("发送文件")
                         }),
                 )
-                .child(render_transfer_list(&snap.transfers)),
+                .child(render_transfer_list(&snap.transfers, cx)),
         )
 }
 
@@ -221,7 +221,10 @@ fn render_device_selector(
     row
 }
 
-fn render_transfer_list(records: &[TransferRecord]) -> impl IntoElement {
+fn render_transfer_list(
+    records: &[TransferRecord],
+    cx: &mut Context<FluxDeskApp>,
+) -> impl IntoElement {
     if records.is_empty() {
         return div()
             .pt(px(6.0))
@@ -240,7 +243,7 @@ fn render_transfer_list(records: &[TransferRecord]) -> impl IntoElement {
         .flex_col()
         .gap(px(8.0));
 
-    for rec in records {
+    for (idx, rec) in records.iter().enumerate() {
         let pct = if rec.total_bytes > 0 {
             ((rec.transferred_bytes * 100) / rec.total_bytes).min(100)
         } else {
@@ -267,6 +270,54 @@ fn render_transfer_list(records: &[TransferRecord]) -> impl IntoElement {
                 theme::red_text(),
             ),
         };
+
+        let mut right_actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if let Some(path) = rec.local_path.clone() {
+            let can_open_file = rec.direction == TransferDirection::Send
+                || matches!(rec.status, TransferStatus::Verified);
+            if can_open_file {
+                let open_path = path.clone();
+                right_actions = right_actions.child(
+                    div()
+                        .id(("transfer-open-file", idx))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border())
+                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_primary())
+                        .on_click(cx.listener(move |this, _, _, _cx| {
+                            this.backend
+                                .send(BackendCommand::OpenTransferFile(open_path.clone()));
+                        }))
+                        .child("打开文件"),
+                );
+            }
+            right_actions = right_actions.child(
+                div()
+                    .id(("transfer-reveal-file", idx))
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .hover(|s| s.bg(theme::bg_surface_hover()))
+                    .text_size(px(11.0))
+                    .text_color(theme::text_primary())
+                    .on_click(cx.listener(move |this, _, _, _cx| {
+                        this.backend
+                            .send(BackendCommand::RevealTransferFile(path.clone()));
+                    }))
+                    .child("打开位置"),
+            );
+        }
+        right_actions = right_actions.child(badge(status_label, status_bg, status_fg));
 
         list = list.child(
             div()
@@ -296,7 +347,7 @@ fn render_transfer_list(records: &[TransferRecord]) -> impl IntoElement {
                                     rec.total_bytes.div_ceil(1024)
                                 )),
                         )
-                        .child(badge(status_label, status_bg, status_fg)),
+                        .child(right_actions),
                 )
                 .child(
                     div()

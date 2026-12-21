@@ -4,7 +4,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::messages::ControlMessage;
 
-pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
 
 pub fn encode_frame(msg: &ControlMessage) -> Result<Vec<u8>> {
     let payload = postcard::to_stdvec(msg)?;

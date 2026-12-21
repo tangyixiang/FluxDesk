@@ -155,7 +155,7 @@ pub fn render_transfer_modal(
                 .child("暂无传输记录"),
         );
     } else {
-        for rec in visible_records {
+        for (idx, rec) in visible_records.into_iter().enumerate() {
             let pct = if rec.total_bytes > 0 {
                 ((rec.transferred_bytes as f32 / rec.total_bytes as f32) * 100.0).clamp(0.0, 100.0)
             } else {
@@ -215,6 +215,70 @@ pub fn render_transfer_modal(
                                 .w(relative(pct / 100.0))
                                 .bg(theme::accent()),
                         ),
+                );
+            }
+            if let Some(path) = rec.local_path.clone() {
+                let can_open_file = rec.direction == TransferDirection::Send
+                    || matches!(rec.status, TransferStatus::Verified);
+                let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+                if can_open_file {
+                    let open_path = path.clone();
+                    actions = actions.child(
+                        div()
+                            .id(("modal-transfer-open", idx))
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .hover(|s| s.bg(theme::bg_surface_hover()))
+                            .text_size(px(11.0))
+                            .text_color(theme::text_primary())
+                            .on_click(cx.listener(move |this, _, _, _cx| {
+                                this.backend
+                                    .send(BackendCommand::OpenTransferFile(open_path.clone()));
+                            }))
+                            .child("打开文件"),
+                    );
+                }
+                actions = actions.child(
+                    div()
+                        .id(("modal-transfer-reveal", idx))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border())
+                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_primary())
+                        .on_click(cx.listener(move |this, _, _, _cx| {
+                            this.backend
+                                .send(BackendCommand::RevealTransferFile(path.clone()));
+                        }))
+                        .child("打开位置"),
+                );
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(theme::text_muted())
+                                .child(rec.peer_name.clone()),
+                        )
+                        .child(actions),
                 );
             }
             list_box = list_box.child(row);

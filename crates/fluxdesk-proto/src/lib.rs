@@ -21,7 +21,8 @@ pub use identity::{
     DeviceIdentity, TlsIdentityMaterial, device_id_from_cert_der, device_id_from_public_key,
 };
 pub use messages::{
-    ClipboardPayload, CodecCapability, ControlMessage, CursorShapeUpdate, DisplayInfo,
+    ClipboardFileEntry, ClipboardPayload, CodecCapability, ControlMessage, CursorShapeUpdate,
+    DisplayInfo,
     FallbackReason, InputEvent, MediaBackend, MediaCapabilities, NodeCapabilities, OsKind,
     PROTOCOL_VERSION, RuntimeVersions, StreamProfile, StreamRequestSpec, SystemCursorKind,
     TelemetryStats, VideoCodec,

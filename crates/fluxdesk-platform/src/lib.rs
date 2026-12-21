@@ -18,7 +18,7 @@ pub use desktop::{
 };
 pub use display::{DisplayManager, DisplaySessionGuard, VirtualDisplayHandle};
 pub use network::local_ipv4_addresses;
-pub use paths::FluxDeskPaths;
+pub use paths::{FluxDeskPaths, open_file, reveal_in_file_manager};
 pub use permissions::{
     PermissionCheck, PermissionState, check_permissions, check_permissions_cached,
     open_permission_pane, refresh_permissions_cache, relaunch_current_app,

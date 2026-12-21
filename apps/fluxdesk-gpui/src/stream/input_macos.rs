@@ -1,15 +1,18 @@
 #![cfg(target_os = "macos")]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use anyhow::Result;
 use block2::RcBlock;
 use fluxdesk_core::macos_keycode_to_hid_usage;
-use fluxdesk_proto::InputEvent;
-use objc2::msg_send;
+use fluxdesk_proto::{CursorShapeUpdate, InputEvent, SystemCursorKind};
+use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{Encode, Encoding, msg_send};
+use objc2_foundation::NSString;
 use tracing::{info, warn};
 
 use super::bridge::StreamBridge;
@@ -59,6 +62,333 @@ const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
 const MAC_KEYCODE_CAPS_LOCK: u16 = 0x39;
+const NS_BITMAP_FORMAT_ALPHA_NONPREMULTIPLIED: usize = 1 << 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NSPoint {
+    x: f64,
+    y: f64,
+}
+
+unsafe impl Encode for NSPoint {
+    const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NSSize {
+    width: f64,
+    height: f64,
+}
+
+unsafe impl Encode for NSSize {
+    const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NSRect {
+    origin: NSPoint,
+    size: NSSize,
+}
+
+unsafe impl Encode for NSRect {
+    const ENCODING: Encoding =
+        Encoding::Struct("CGRect", &[NSPoint::ENCODING, NSSize::ENCODING]);
+}
+
+#[link(name = "System")]
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+struct MacCursorCache {
+    cached: HashMap<(u64, u16), usize>,
+}
+
+impl MacCursorCache {
+    fn new() -> Self {
+        Self {
+            cached: HashMap::new(),
+        }
+    }
+
+    fn resolve_or_create(&mut self, shape: &CursorShapeUpdate) -> *mut AnyObject {
+        if !shape.visible {
+            return std::ptr::null_mut();
+        }
+        let w = usize::from(shape.width);
+        let h = usize::from(shape.height);
+        if w > 0 && h > 0 && shape.rgba32.len() >= w * h * 4 {
+            let dpi_pct = shape.host_dpi_scale_pct.max(100);
+            let key = (shape.shape_hash, dpi_pct);
+            if let Some(&ptr) = self.cached.get(&key) {
+                return ptr as *mut AnyObject;
+            }
+            if let Some(cursor) = create_nscursor_from_rgba32(shape) {
+                if self.cached.len() >= 64 {
+                    for (_, old) in self.cached.drain() {
+                        unsafe {
+                            let _: () = msg_send![old as *mut AnyObject, release];
+                        }
+                    }
+                }
+                self.cached.insert(key, cursor as usize);
+                return cursor;
+            }
+        }
+        if let Some(kind) = shape.system_cursor {
+            return load_macos_fallback_cursor(kind);
+        }
+        std::ptr::null_mut()
+    }
+
+    fn clear(&mut self) {
+        for (_, ptr) in self.cached.drain() {
+            unsafe {
+                let _: () = msg_send![ptr as *mut AnyObject, release];
+            }
+        }
+    }
+}
+
+impl Drop for MacCursorCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn compute_logical_cursor_metrics(shape: &CursorShapeUpdate) -> (f64, f64, f64, f64) {
+    let src_w = f64::from(shape.width.max(1));
+    let src_h = f64::from(shape.height.max(1));
+    let host_dpi = f64::from(shape.host_dpi_scale_pct.max(100)) / 100.0;
+    let raw_w = src_w / host_dpi;
+    let raw_h = src_h / host_dpi;
+    let max_dim = raw_w.max(raw_h);
+    let scale = if max_dim < 14.0 {
+        14.0 / max_dim
+    } else if max_dim > 48.0 {
+        48.0 / max_dim
+    } else {
+        1.0
+    };
+    let lw = (raw_w * scale).clamp(1.0, 64.0);
+    let lh = (raw_h * scale).clamp(1.0, 64.0);
+    let hx = (f64::from(shape.hotspot_x.max(0)) * (lw / src_w)).clamp(0.0, (lw - 1.0).max(0.0));
+    let hy = (f64::from(shape.hotspot_y.max(0)) * (lh / src_h)).clamp(0.0, (lh - 1.0).max(0.0));
+    (lw, lh, hx, hy)
+}
+
+fn create_nscursor_from_rgba32(shape: &CursorShapeUpdate) -> Option<*mut AnyObject> {
+    let w = usize::from(shape.width);
+    let h = usize::from(shape.height);
+    let byte_len = w.checked_mul(h)?.checked_mul(4)?;
+    if w == 0 || h == 0 || shape.rgba32.len() < byte_len {
+        return None;
+    }
+    let (lw, lh, hx, hy) = compute_logical_cursor_metrics(shape);
+
+    autoreleasepool(|_| unsafe {
+        let rep_cls = AnyClass::get(c"NSBitmapImageRep")?;
+        let img_cls = AnyClass::get(c"NSImage")?;
+        let cur_cls = AnyClass::get(c"NSCursor")?;
+
+        let rep_alloc: *mut AnyObject = msg_send![rep_cls, alloc];
+        if rep_alloc.is_null() {
+            return None;
+        }
+        let color_space = NSString::from_str("NSCalibratedRGBColorSpace");
+        let color_space_ptr: *const AnyObject = (&*color_space as *const NSString).cast();
+        let rep: *mut AnyObject = msg_send![
+            rep_alloc,
+            initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>(),
+            pixelsWide: w as isize,
+            pixelsHigh: h as isize,
+            bitsPerSample: 8isize,
+            samplesPerPixel: 4isize,
+            hasAlpha: Bool::YES,
+            isPlanar: Bool::NO,
+            colorSpaceName: color_space_ptr,
+            bitmapFormat: NS_BITMAP_FORMAT_ALPHA_NONPREMULTIPLIED,
+            bytesPerRow: (w * 4) as isize,
+            bitsPerPixel: 32isize
+        ];
+        if rep.is_null() {
+            return None;
+        }
+        let dst: *mut u8 = msg_send![rep, bitmapData];
+        if dst.is_null() {
+            let _: () = msg_send![rep, release];
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(shape.rgba32.as_ptr(), dst, byte_len);
+
+        let img_alloc: *mut AnyObject = msg_send![img_cls, alloc];
+        let img: *mut AnyObject = msg_send![img_alloc, initWithSize: NSSize { width: lw, height: lh }];
+        if img.is_null() {
+            let _: () = msg_send![rep, release];
+            return None;
+        }
+        let _: () = msg_send![img, addRepresentation: rep];
+        let _: () = msg_send![rep, release];
+
+        let cur_alloc: *mut AnyObject = msg_send![cur_cls, alloc];
+        let cursor: *mut AnyObject = msg_send![
+            cur_alloc,
+            initWithImage: img,
+            hotSpot: NSPoint { x: hx, y: hy }
+        ];
+        let _: () = msg_send![img, release];
+        if cursor.is_null() {
+            None
+        } else {
+            Some(cursor)
+        }
+    })
+}
+
+fn load_macos_fallback_cursor(kind: SystemCursorKind) -> *mut AnyObject {
+    let Some(cur_cls) = AnyClass::get(c"NSCursor") else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        match kind {
+            SystemCursorKind::Arrow
+            | SystemCursorKind::Wait
+            | SystemCursorKind::AppStarting
+            | SystemCursorKind::Help
+            | SystemCursorKind::UpArrow
+            | SystemCursorKind::SizeAll
+            | SystemCursorKind::SizeNwSe
+            | SystemCursorKind::SizeNeSw => msg_send![cur_cls, arrowCursor],
+            SystemCursorKind::IBeam => msg_send![cur_cls, IBeamCursor],
+            SystemCursorKind::Hand => msg_send![cur_cls, pointingHandCursor],
+            SystemCursorKind::Cross => msg_send![cur_cls, crosshairCursor],
+            SystemCursorKind::SizeWe => msg_send![cur_cls, resizeLeftRightCursor],
+            SystemCursorKind::SizeNs => msg_send![cur_cls, resizeUpDownCursor],
+            SystemCursorKind::No => msg_send![cur_cls, operationNotAllowedCursor],
+        }
+    }
+}
+
+struct ActiveCursorSync {
+    ns_view: isize,
+    bridge: Arc<StreamBridge>,
+}
+
+static ACTIVE_CURSOR_SYNC: OnceLock<Mutex<Option<ActiveCursorSync>>> = OnceLock::new();
+static CURSOR_CACHE: OnceLock<Mutex<MacCursorCache>> = OnceLock::new();
+static CURSOR_SYNC_QUEUED: AtomicBool = AtomicBool::new(false);
+
+fn active_cursor_sync() -> &'static Mutex<Option<ActiveCursorSync>> {
+    ACTIVE_CURSOR_SYNC.get_or_init(|| Mutex::new(None))
+}
+
+fn cursor_cache() -> &'static Mutex<MacCursorCache> {
+    CURSOR_CACHE.get_or_init(|| Mutex::new(MacCursorCache::new()))
+}
+
+fn is_mouse_in_stream_canvas(ns_view_isize: isize, bridge: &StreamBridge) -> bool {
+    if ns_view_isize == 0 {
+        return false;
+    }
+    unsafe {
+        let view = ns_view_isize as *mut AnyObject;
+        let win: *mut AnyObject = msg_send![view, window];
+        if win.is_null() {
+            return false;
+        }
+        let is_key: Bool = msg_send![win, isKeyWindow];
+        if !is_key.as_bool() {
+            return false;
+        }
+        let pt_in_win: NSPoint = msg_send![win, mouseLocationOutsideOfEventStream];
+        let pt_in_view: NSPoint =
+            msg_send![view, convertPoint: pt_in_win, fromView: std::ptr::null::<AnyObject>()];
+        let bounds: NSRect = msg_send![view, bounds];
+        if pt_in_view.x < bounds.origin.x
+            || pt_in_view.x > bounds.origin.x + bounds.size.width
+            || pt_in_view.y < bounds.origin.y
+            || pt_in_view.y > bounds.origin.y + bounds.size.height
+        {
+            return false;
+        }
+        let is_flipped: Bool = msg_send![view, isFlipped];
+        let logical_x = (pt_in_view.x - bounds.origin.x) as f32;
+        let logical_y = if is_flipped.as_bool() {
+            (pt_in_view.y - bounds.origin.y) as f32
+        } else {
+            (bounds.origin.y + bounds.size.height - pt_in_view.y) as f32
+        };
+        !bridge.point_in_overlay(logical_x, logical_y)
+    }
+}
+
+extern "C" fn resolve_remote_cursor_for_gpui() -> *mut c_void {
+    let slot = active_cursor_sync()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| (s.ns_view, Arc::clone(&s.bridge))));
+    let Some((ns_view, bridge)) = slot else {
+        return std::ptr::null_mut();
+    };
+    if bridge.is_pointer_locked() || !is_mouse_in_stream_canvas(ns_view, &bridge) {
+        return std::ptr::null_mut();
+    }
+    let Some(shape) = bridge.latest_cursor() else {
+        return std::ptr::null_mut();
+    };
+    if !shape.visible {
+        return std::ptr::null_mut();
+    }
+    cursor_cache()
+        .lock()
+        .ok()
+        .map(|mut c| c.resolve_or_create(&shape) as *mut c_void)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Apply the latest remote OS cursor bitmap on the macOS main thread if the pointer is over
+/// the remote video canvas (outside floating overlays and outside the window).
+pub fn apply_remote_cursor_now() {
+    let cursor_ptr = resolve_remote_cursor_for_gpui() as *mut AnyObject;
+    if !cursor_ptr.is_null() {
+        unsafe {
+            let cur_cls = AnyClass::get(c"NSCursor");
+            let current: *mut AnyObject = cur_cls
+                .map(|cls| msg_send![cls, currentCursor])
+                .unwrap_or(std::ptr::null_mut());
+            if current != cursor_ptr {
+                let _: () = msg_send![cursor_ptr, set];
+            }
+        }
+    }
+}
+
+extern "C" fn main_thread_cursor_sync(_ctx: *mut c_void) {
+    CURSOR_SYNC_QUEUED.store(false, Ordering::Release);
+    apply_remote_cursor_now();
+}
+
+/// Coalesced main-thread notification triggered when a new remote cursor shape arrives or
+/// after a GPUI frame redraw so the remote OS cursor stays active without flickering.
+pub fn notify_cursor_updated() {
+    if !CURSOR_SYNC_QUEUED.swap(true, Ordering::AcqRel) {
+        unsafe {
+            dispatch_async_f(
+                &_dispatch_main_q as *const c_void,
+                std::ptr::null_mut(),
+                main_thread_cursor_sync,
+            );
+        }
+    }
+}
 
 struct HidBitmap {
     words: [AtomicU64; 4],
@@ -578,6 +908,14 @@ impl MacOsInputAttachment {
         if !att.try_attach_event_tap() {
             warn!("macOS CGEventTapCreate returned null (grant Accessibility permission to intercept Cmd+Tab/Cmd+Space and lock pointer)");
         }
+        if let Ok(mut g) = active_cursor_sync().lock() {
+            *g = Some(ActiveCursorSync {
+                ns_view: ns_view_isize,
+                bridge: Arc::clone(&att.bridge),
+            });
+        }
+        gpui::set_macos_arrow_cursor_resolver(Some(resolve_remote_cursor_for_gpui));
+        notify_cursor_updated();
         Ok(att)
     }
 
@@ -669,6 +1007,13 @@ impl MacOsInputAttachment {
 
 impl Drop for MacOsInputAttachment {
     fn drop(&mut self) {
+        gpui::set_macos_arrow_cursor_resolver(None);
+        if let Ok(mut g) = active_cursor_sync().lock() {
+            *g = None;
+        }
+        if let Ok(mut c) = cursor_cache().lock() {
+            c.clear();
+        }
         self.kb.clear_all();
         self.bridge.stream_hwnd.store(0, Ordering::Relaxed);
         self.bridge
@@ -756,5 +1101,25 @@ mod tests {
         assert!(should_intercept_macos_tap_key(0x1D, 0x27, K_CG_EVENT_FLAG_CONTROL)); // Ctrl+0
         assert!(!should_intercept_macos_tap_key(0x31, 0x2C, 0)); // Plain Space goes to local monitor
         assert!(!should_intercept_macos_tap_key(0x00, 0x04, K_CG_EVENT_FLAG_CONTROL)); // Ctrl+A
+    }
+
+    #[test]
+    fn logical_cursor_metrics_scale_by_host_dpi() {
+        let shape = CursorShapeUpdate {
+            shape_hash: 1,
+            width: 48,
+            height: 48,
+            hotspot_x: 12,
+            hotspot_y: 6,
+            visible: true,
+            rgba32: vec![0xFF; 48 * 48 * 4],
+            system_cursor: Some(SystemCursorKind::Arrow),
+            host_dpi_scale_pct: 150,
+        };
+        let (lw, lh, hx, hy) = compute_logical_cursor_metrics(&shape);
+        assert!((lw - 32.0).abs() < 0.01);
+        assert!((lh - 32.0).abs() < 0.01);
+        assert!((hx - 8.0).abs() < 0.01);
+        assert!((hy - 4.0).abs() < 0.01);
     }
 }

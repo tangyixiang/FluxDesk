@@ -228,7 +228,7 @@ impl StreamBridge {
     }
 
     /// Stateless hit-test against active floating overlay rects (in logical window pixels).
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub fn point_in_overlay(&self, x: f32, y: f32) -> bool {
         if let Ok(g) = self.overlay_rects.lock() {
             for r in g.iter() {
@@ -323,10 +323,12 @@ impl StreamBridge {
                 self.send_input(InputEvent::PointerModeChanged { relative: hidden });
             }
             super::input_win32::notify_cursor_updated(hwnd);
+            #[cfg(target_os = "macos")]
+            super::input_macos::notify_cursor_updated();
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub fn latest_cursor(&self) -> Option<CursorShapeUpdate> {
         self.cursor_shape.lock().ok().and_then(|g| g.clone())
     }

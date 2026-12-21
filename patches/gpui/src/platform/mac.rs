@@ -30,6 +30,7 @@ mod open_type;
 mod text_system;
 
 mod platform;
+pub use platform::set_macos_arrow_cursor_resolver;
 mod window;
 mod window_appearance;
 

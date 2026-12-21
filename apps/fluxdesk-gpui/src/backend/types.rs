@@ -47,6 +47,8 @@ pub enum BackendCommand {
         device: DeviceSnapshot,
         path: PathBuf,
     },
+    OpenTransferFile(PathBuf),
+    RevealTransferFile(PathBuf),
     OpenPermission(String),
     Shutdown(tokio::sync::oneshot::Sender<()>),
 }
