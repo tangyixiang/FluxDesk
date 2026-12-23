@@ -298,10 +298,23 @@ impl StreamViewport {
         })
         .detach();
 
-        cx.observe_window_activation(window, |this, window, _cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.remote_buttons_down = 0;
+                #[cfg(target_os = "macos")]
+                if let Some(att) = &this.macos_attachment {
+                    att.clear_pressed_keys();
+                }
                 this.bridge.send_input(InputEvent::ReleaseAllKeys);
+            } else {
+                #[cfg(target_os = "macos")]
+                if let Some(att) = &mut this.macos_attachment {
+                    let was_active = this.bridge.is_accessibility_tap_active();
+                    if att.try_attach_event_tap() && !was_active {
+                        cx.notify();
+                    }
+                    att.refresh_pointer_lock();
+                }
             }
         })
         .detach();
@@ -326,17 +339,19 @@ impl StreamViewport {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(150))
+                    .timer(Duration::from_millis(40))
                     .await;
                 if timer_closing.load(Ordering::Relaxed) {
                     break;
                 }
                 let mut closed = false;
+                let mut pending_hotkey = None;
                 let keep_going = this.update(cx, |view, cx| {
                     if view.bridge.active_meta().is_none() {
                         closed = true;
                         return;
                     }
+                    pending_hotkey = view.bridge.take_local_hotkey();
                     let mut should_notify = false;
                     if let Some(st) = view.bridge.snapshot_ui_state() {
                         let visible = should_show_diagnostic_overlay(&st);
@@ -397,6 +412,13 @@ impl StreamViewport {
                         cx.notify();
                     }
                 });
+                if let Some(hid) = pending_hotkey {
+                    let _ = weak_win.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |view, cx| {
+                            view.trigger_local_hotkey(hid, window, cx);
+                        });
+                    });
+                }
                 if closed {
                     if !timer_closing.swap(true, Ordering::Relaxed) {
                         let _ = weak_win.update(cx, |_, window, _| {
@@ -639,6 +661,7 @@ impl StreamViewport {
             rects.push([(vw - 360.0) * 0.5, (vh - 260.0) * 0.5, 360.0, 260.0]);
         }
         // Mini HUD is intentionally click-through and omitted from overlay_rects.
+        self.bridge.panel_open.store(self.panel_open, Ordering::Relaxed);
         self.bridge.set_overlay_rects(rects);
         ((orb_x, orb_y), panel_rect)
     }
@@ -647,9 +670,24 @@ impl StreamViewport {
         self.local_notice = Some((msg.into(), Instant::now()));
     }
 
+    fn ensure_accessibility_tap(&mut self, notice: &str) -> bool {
+        if self.bridge.is_accessibility_tap_active() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(att) = &mut self.macos_attachment {
+            if att.try_attach_event_tap() {
+                return true;
+            }
+        }
+        self.show_notice(notice);
+        self.backend
+            .send(BackendCommand::OpenPermission("accessibility".to_string()));
+        false
+    }
+
     fn toggle_pointer_lock(&mut self) {
-        if !self.manual_pointer_lock && !self.bridge.is_accessibility_tap_active() {
-            self.show_notice("指针锁定需要授予辅助功能权限");
+        if !self.manual_pointer_lock && !self.ensure_accessibility_tap("指针锁定需要授予辅助功能权限") {
             return;
         }
         self.manual_pointer_lock = !self.manual_pointer_lock;
@@ -762,8 +800,7 @@ impl StreamViewport {
     }
 
     fn toggle_shortcuts(&mut self) {
-        if !self.intercept_shortcuts && !self.bridge.is_accessibility_tap_active() {
-            self.show_notice("拦截系统快捷键需要授予辅助功能权限");
+        if !self.ensure_accessibility_tap("拦截系统快捷键需要授予辅助功能权限") {
             return;
         }
         self.intercept_shortcuts = !self.intercept_shortcuts;
@@ -834,7 +871,7 @@ impl StreamViewport {
         preset.display_id = self.active_display_id.clone();
         preset.fps = u32::from(self.meta.negotiated.fps);
         preset.bitrate_kbps = self.meta.negotiated.bitrate_kbps;
-        preset.game_mode = self.game_mode;
+        preset.swap_cmd_ctrl = !self.game_mode;
         preset.scale_mode = self.scale_mode;
         preset.sharpen = self.sharpen;
         preset.fullscreen = self.is_fullscreen;
@@ -989,6 +1026,45 @@ impl StreamViewport {
         }
     }
 
+    fn trigger_local_hotkey(
+        &mut self,
+        hid: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match hid {
+            0x29 if self.panel_open => {
+                self.panel_open = false;
+                self.orb_last_active = Instant::now();
+                cx.notify();
+                true
+            }
+            0x10 => {
+                self.panel_open = !self.panel_open;
+                self.orb_tucked = false;
+                self.orb_last_active = Instant::now();
+                cx.notify();
+                true
+            }
+            0x0F => {
+                self.toggle_pointer_lock();
+                cx.notify();
+                true
+            }
+            0x0B => {
+                self.show_hud = !self.show_hud;
+                cx.notify();
+                true
+            }
+            0x09 => {
+                self.toggle_fullscreen(window);
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_key_event(
         &mut self,
         keystroke: &Keystroke,
@@ -1005,40 +1081,32 @@ impl StreamViewport {
         }
         if pressed && self.panel_open && keystroke.key.eq_ignore_ascii_case("escape") {
             self.suppressed_hotkey_hid = hid_opt;
-            self.panel_open = false;
-            self.orb_last_active = Instant::now();
-            cx.notify();
+            self.trigger_local_hotkey(0x29, window, cx);
             return;
         }
-        if pressed && keystroke.modifiers.control && keystroke.modifiers.shift {
-            if keystroke.key.eq_ignore_ascii_case("m") {
-                self.suppressed_hotkey_hid = hid_opt;
-                self.panel_open = !self.panel_open;
-                self.orb_tucked = false;
-                self.orb_last_active = Instant::now();
-                cx.notify();
-                return;
-            }
-            if keystroke.key.eq_ignore_ascii_case("l") {
-                self.suppressed_hotkey_hid = hid_opt;
-                self.toggle_pointer_lock();
-                cx.notify();
-                return;
-            }
-            if keystroke.key.eq_ignore_ascii_case("h") {
-                self.suppressed_hotkey_hid = hid_opt;
-                self.show_hud = !self.show_hud;
-                cx.notify();
-                return;
-            }
-            if keystroke.key.eq_ignore_ascii_case("f") {
-                self.suppressed_hotkey_hid = hid_opt;
-                self.toggle_fullscreen(window);
-                cx.notify();
-                return;
+        let hotkey_mods_match = if cfg!(target_os = "windows") {
+            keystroke.modifiers.control
+                && keystroke.modifiers.shift
+                && keystroke.modifiers.platform
+                && !keystroke.modifiers.alt
+        } else {
+            keystroke.modifiers.control
+                && keystroke.modifiers.shift
+                && !keystroke.modifiers.alt
+                && !keystroke.modifiers.platform
+        };
+        if pressed && hotkey_mods_match {
+            if let Some(hid) = hid_opt {
+                if self.trigger_local_hotkey(hid, window, cx) {
+                    self.suppressed_hotkey_hid = Some(hid);
+                    return;
+                }
             }
         }
 
+        if self.bridge.is_native_keyboard_active() {
+            return;
+        }
         if let Some(hid_usage) = hid_opt {
             self.bridge.flush_mouse_before_action();
             self.bridge.send_input(InputEvent::Key {
@@ -1055,6 +1123,10 @@ impl StreamViewport {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        if self.bridge.is_native_keyboard_active() {
+            self.last_modifiers = event.modifiers;
+            return;
+        }
         let next = event.modifiers;
         let prev = self.last_modifiers;
         self.last_modifiers = next;
@@ -1238,6 +1310,30 @@ impl Render for StreamViewport {
             )
             .on_mouse_up(
                 MouseButton::Middle,
+                cx.listener(|this, ev: &MouseUpEvent, window, _cx| {
+                    this.handle_mouse_button(ev.button, false, ev.position, window);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, ev: &MouseDownEvent, window, _cx| {
+                    this.handle_mouse_button(ev.button, true, ev.position, window);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, ev: &MouseUpEvent, window, _cx| {
+                    this.handle_mouse_button(ev.button, false, ev.position, window);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, ev: &MouseDownEvent, window, _cx| {
+                    this.handle_mouse_button(ev.button, true, ev.position, window);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, ev: &MouseUpEvent, window, _cx| {
                     this.handle_mouse_button(ev.button, false, ev.position, window);
                 }),
@@ -2076,7 +2172,11 @@ impl StreamViewport {
                 .pt(px(4.0))
                 .text_size(px(10.5))
                 .text_color(theme::text_muted())
-                .child("热键: Ctrl+Shift+M 菜单 · F 全屏 · L 锁鼠 · H 角标"),
+                .child(if cfg!(target_os = "windows") {
+                    "热键: Ctrl+Shift+Win+M 菜单 · F 全屏 · L 锁鼠 · H 角标"
+                } else {
+                    "热键: Ctrl+Shift+M 菜单 · F 全屏 · L 锁鼠 · H 角标"
+                }),
         )
     }
 

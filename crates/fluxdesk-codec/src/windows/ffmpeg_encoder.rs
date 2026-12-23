@@ -4,15 +4,15 @@ use std::ffi::c_char;
 use fluxdesk_capture::{CapturePixelFormat, CaptureRotation, CapturedFrame};
 use fluxdesk_proto::{MediaBackend, VideoCodec};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEXTURE2D_DESC,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
 use windows::core::Interface;
 
 use crate::windows::d3d11_preprocess::{
     CrossAdapterBridge, D3D11Preprocessor, PreprocessFormat, bgra_to_nv12_cpu,
-    create_video_d3d11_device_for_vendor, upload_bgra_texture,
+    create_video_d3d11_device_for_vendor, lock_shared_texture, upload_bgra_texture,
 };
 use crate::windows::ffi::{
     FF_STATUS_NEED_MORE_INPUT, FF_STATUS_OK, FfEncConfig, FfEncPacket, FfEncPacketGuard, FfEncoder,
@@ -235,7 +235,9 @@ impl FfmpegEncoder {
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut desc) };
-        if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED.0 as u32) != 0 {
+        let share_mask =
+            (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
+        if (desc.MiscFlags & share_mask) != 0 {
             let raw_key = src_tex.as_raw() as usize;
             for entry in self.cached_shared_src.iter().flatten() {
                 if entry.0 == raw_key {
@@ -373,7 +375,7 @@ impl VideoEncoder for FfmpegEncoder {
                 }
             };
 
-            let (enc_tex, convert_us) = if self.config.yuv444
+            let (enc_tex, convert_us, direct_shared) = if self.config.yuv444
                 && self.config.backend == MediaBackend::FfmpegNvenc
                 && format == CapturePixelFormat::Bgra8Unorm
                 && rotation == CaptureRotation::Identity
@@ -381,30 +383,43 @@ impl VideoEncoder for FfmpegEncoder {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { gpu_tex.GetDesc(&mut desc) };
                 if desc.Width == self.config.width && desc.Height == self.config.height {
-                    (gpu_tex, 0u32)
+                    (gpu_tex, 0u32, true)
                 } else {
                     let pre = self.preprocess.as_mut().ok_or_else(|| MediaError::RuntimeFailed {
                         backend: self.config.backend,
                         detail: "missing D3D11Preprocessor for YUV444 GPU scaling".to_string(),
                     })?;
-                    pre.process(&gpu_tex, format, rotation).map_err(|err| {
+                    let (t, us) = pre.process(&gpu_tex, format, rotation).map_err(|err| {
                         MediaError::RuntimeFailed {
                             backend: self.config.backend,
                             detail: format!("D3D11 BGRA scale failed: {err:#}"),
                         }
-                    })?
+                    })?;
+                    (t, us, false)
                 }
             } else {
                 let pre = self.preprocess.as_mut().ok_or_else(|| MediaError::RuntimeFailed {
                     backend: self.config.backend,
                     detail: "missing D3D11Preprocessor".to_string(),
                 })?;
-                pre.process(&gpu_tex, format, rotation).map_err(|err| {
+                let (t, us) = pre.process(&gpu_tex, format, rotation).map_err(|err| {
                     MediaError::RuntimeFailed {
                         backend: self.config.backend,
                         detail: format!("D3D11 preprocess failed: {err:#}"),
                     }
-                })?
+                })?;
+                (t, us, false)
+            };
+
+            let _direct_km = if direct_shared {
+                Some(lock_shared_texture(&enc_tex, 100).map_err(|err| {
+                    MediaError::RuntimeFailed {
+                        backend: self.config.backend,
+                        detail: format!("shared texture sync failed: {err:#}"),
+                    }
+                })?)
+            } else {
+                None
             };
 
             let mut pkt_guard = FfEncPacketGuard(FfEncPacket::default());
@@ -421,6 +436,7 @@ impl VideoEncoder for FfmpegEncoder {
                     err_buf.len(),
                 )
             };
+            drop(_direct_km);
             if rc != FF_STATUS_OK && rc != FF_STATUS_NEED_MORE_INPUT {
                 return Err(map_ff_status(
                     rc,

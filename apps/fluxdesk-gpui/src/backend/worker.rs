@@ -398,7 +398,7 @@ async fn dispatch_command(
                             .cloned()
                             .unwrap_or_else(|| cfg.stream_defaults.clone())
                     });
-                    let game_mode = effective_preset.game_mode;
+                    let game_mode = !effective_preset.swap_cmd_ctrl;
                     let scale_mode = effective_preset.scale_mode;
                     let sharpen = effective_preset.sharpen;
                     let r = match preset {

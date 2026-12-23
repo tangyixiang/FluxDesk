@@ -1783,24 +1783,27 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
 
     if let Some(mut event) = event {
         match &mut event {
-            PlatformInput::MouseDown(
-                event @ MouseDownEvent {
-                    button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
-                    ..
-                },
-            ) => {
-                // On mac, a ctrl-left click should be handled as a right click.
-                *event = MouseDownEvent {
-                    button: MouseButton::Right,
-                    modifiers: Modifiers {
-                        control: false,
-                        ..event.modifiers
-                    },
-                    click_count: 1,
-                    ..*event
-                };
-            }
+            // Disabled for FluxDesk remote desktop: remapping Ctrl+Left-Click to Right-Click breaks
+            // remote Ctrl+Click combos (e.g. IDE go-to-definition, multi-select) and causes stuck
+            // right-button state when Ctrl is released before the left mouse button.
+            // PlatformInput::MouseDown(
+            //     event @ MouseDownEvent {
+            //         button: MouseButton::Left,
+            //         modifiers: Modifiers { control: true, .. },
+            //         ..
+            //     },
+            // ) => {
+            //     // On mac, a ctrl-left click should be handled as a right click.
+            //     *event = MouseDownEvent {
+            //         button: MouseButton::Right,
+            //         modifiers: Modifiers {
+            //             control: false,
+            //             ..event.modifiers
+            //         },
+            //         click_count: 1,
+            //         ..*event
+            //     };
+            // }
 
             // Handles focusing click.
             PlatformInput::MouseDown(
@@ -1816,26 +1819,24 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
                 lock.first_mouse = false;
             }
 
-            // Because we map a ctrl-left_down to a right_down -> right_up let's ignore
-            // the ctrl-left_up to avoid having a mismatch in button down/up events if the
-            // user is still holding ctrl when releasing the left mouse button
-            PlatformInput::MouseUp(
-                event @ MouseUpEvent {
-                    button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
-                    ..
-                },
-            ) => {
-                *event = MouseUpEvent {
-                    button: MouseButton::Right,
-                    modifiers: Modifiers {
-                        control: false,
-                        ..event.modifiers
-                    },
-                    click_count: 1,
-                    ..*event
-                };
-            }
+            // Disabled together with the Ctrl+Left-Down remap above.
+            // PlatformInput::MouseUp(
+            //     event @ MouseUpEvent {
+            //         button: MouseButton::Left,
+            //         modifiers: Modifiers { control: true, .. },
+            //         ..
+            //     },
+            // ) => {
+            //     *event = MouseUpEvent {
+            //         button: MouseButton::Right,
+            //         modifiers: Modifiers {
+            //             control: false,
+            //             ..event.modifiers
+            //         },
+            //         click_count: 1,
+            //         ..*event
+            //     };
+            // }
 
             _ => {}
         };

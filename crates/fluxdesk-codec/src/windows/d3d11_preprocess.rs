@@ -28,10 +28,41 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
-use windows::core::{Interface, PCSTR};
+use windows::Win32::Foundation::S_OK;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex,
+};
+use windows::core::{HRESULT, Interface, PCSTR};
 
 const POOL_SIZE: usize = 8;
+const WAIT_ABANDONED_HR: HRESULT = HRESULT(0x0000_0080);
+
+/// RAII guard for DXGI cross-device `IDXGIKeyedMutex` synchronization (key 0).
+/// Becomes a zero-cost no-op for textures not created with `SHARED_KEYEDMUTEX`.
+pub struct KeyedMutexGuard(Option<IDXGIKeyedMutex>);
+
+impl Drop for KeyedMutexGuard {
+    fn drop(&mut self) {
+        if let Some(km) = self.0.take() {
+            unsafe {
+                let _ = km.ReleaseSync(0);
+            }
+        }
+    }
+}
+
+/// Acquire cross-device GPU fence on `tex` if backed by `IDXGIKeyedMutex`.
+pub fn lock_shared_texture(tex: &ID3D11Texture2D, timeout_ms: u32) -> Result<KeyedMutexGuard> {
+    let Ok(km) = tex.cast::<IDXGIKeyedMutex>() else {
+        return Ok(KeyedMutexGuard(None));
+    };
+    let hr = unsafe { (Interface::vtable(&km).AcquireSync)(km.as_raw(), 0, timeout_ms) };
+    if hr == S_OK || hr == WAIT_ABANDONED_HR {
+        Ok(KeyedMutexGuard(Some(km)))
+    } else {
+        bail!("IDXGIKeyedMutex::AcquireSync failed or timed out (hr=0x{:08x})", hr.0 as u32)
+    }
+}
 
 /// GPU hardware fingerprint extracted from the primary DXGI adapter.
 #[derive(Debug, Clone)]
@@ -469,6 +500,7 @@ impl CrossAdapterBridge {
         let total_bytes = row_bytes * (bridge.height as usize);
         bridge.cpu_buf.resize(total_bytes, 0);
 
+        let _km_guard = lock_shared_texture(src_tex, 100)?;
         let src_mt = src_dev.cast::<ID3D11Multithread>().ok();
         unsafe {
             if let Some(mt) = &src_mt {
@@ -494,6 +526,7 @@ impl CrossAdapterBridge {
             if let Some(mt) = &src_mt {
                 mt.Leave();
             }
+            drop(_km_guard);
             map_res?;
         }
 
@@ -534,8 +567,8 @@ pub struct D3D11Preprocessor {
     pool: Vec<ID3D11Texture2D>,
     pool_idx: usize,
     staging_nv12: Option<ID3D11Texture2D>,
-    cached_srv_src_raw: usize,
-    cached_srv: Option<ID3D11ShaderResourceView>,
+    cached_srvs: [Option<(usize, ID3D11ShaderResourceView)>; 3],
+    cached_srv_next: usize,
 }
 
 impl D3D11Preprocessor {
@@ -574,8 +607,8 @@ impl D3D11Preprocessor {
             pool,
             pool_idx: 0,
             staging_nv12: None,
-            cached_srv_src_raw: 0,
-            cached_srv: None,
+            cached_srvs: [None, None, None],
+            cached_srv_next: 0,
         })
     }
 
@@ -607,7 +640,15 @@ impl D3D11Preprocessor {
         self.pool_idx = (self.pool_idx + 1) % self.pool.len();
 
         let src_raw = src_tex.as_raw() as usize;
-        if self.cached_srv_src_raw != src_raw || self.cached_srv.is_none() {
+        let cached = self
+            .cached_srvs
+            .iter()
+            .flatten()
+            .find(|(k, _)| *k == src_raw)
+            .map(|(_, srv)| srv.clone());
+        let srv = if let Some(s) = cached {
+            s
+        } else {
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut src_desc) };
             let srv_fmt = match src_desc.Format {
@@ -630,10 +671,14 @@ impl D3D11Preprocessor {
                     .CreateShaderResourceView(src_tex, Some(&srv_desc), Some(&mut srv))
             }
             .context("CreateShaderResourceView on capture texture failed")?;
-            self.cached_srv = srv;
-            self.cached_srv_src_raw = src_raw;
-        }
-        let srv = self.cached_srv.clone().context("missing capture SRV")?;
+            let srv = srv.context("missing capture SRV")?;
+            let slot = self.cached_srv_next % self.cached_srvs.len();
+            self.cached_srv_next = self.cached_srv_next.wrapping_add(1);
+            self.cached_srvs[slot] = Some((src_raw, srv.clone()));
+            srv
+        };
+
+        let _km_guard = lock_shared_texture(src_tex, 100)?;
 
         let rot_u32 = match rotation {
             CaptureRotation::Identity => 0,

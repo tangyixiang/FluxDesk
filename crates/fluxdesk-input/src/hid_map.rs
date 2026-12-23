@@ -132,6 +132,7 @@ const HID_SCANCODE_TABLE: &[(u16, u16, bool)] = &[
     (0x61, 0x49, false), // Numpad 9
     (0x62, 0x52, false), // Numpad 0
     (0x63, 0x53, false), // Numpad .
+    (0x64, 0x56, false), // Non-US \ and | (ISO)
     (0x65, 0x5D, true),  // Application / Menu
     (0xE0, 0x1D, false), // Left Control
     (0xE1, 0x2A, false), // Left Shift
@@ -167,17 +168,27 @@ pub fn gpui_key_to_hid_usage(key: &str) -> Option<u16> {
             b'a'..=b'z' => Some(0x04 + u16::from(ch - b'a')),
             b'1'..=b'9' => Some(0x1E + u16::from(ch - b'1')),
             b'0' => Some(0x27),
-            b'-' => Some(0x2D),
-            b'=' => Some(0x2E),
-            b'[' => Some(0x2F),
-            b']' => Some(0x30),
-            b'\\' => Some(0x31),
-            b';' => Some(0x33),
-            b'\'' => Some(0x34),
-            b'`' => Some(0x35),
-            b',' => Some(0x36),
-            b'.' => Some(0x37),
-            b'/' => Some(0x38),
+            b'!' => Some(0x1E),
+            b'@' => Some(0x1F),
+            b'#' => Some(0x20),
+            b'$' => Some(0x21),
+            b'%' => Some(0x22),
+            b'^' => Some(0x23),
+            b'&' => Some(0x24),
+            b'*' => Some(0x25),
+            b'(' => Some(0x26),
+            b')' => Some(0x27),
+            b'-' | b'_' => Some(0x2D),
+            b'=' | b'+' => Some(0x2E),
+            b'[' | b'{' => Some(0x2F),
+            b']' | b'}' => Some(0x30),
+            b'\\' | b'|' => Some(0x31),
+            b';' | b':' => Some(0x33),
+            b'\'' | b'"' => Some(0x34),
+            b'`' | b'~' => Some(0x35),
+            b',' | b'<' => Some(0x36),
+            b'.' | b'>' => Some(0x37),
+            b'/' | b'?' => Some(0x38),
             _ => None,
         };
     }
@@ -338,6 +349,7 @@ const HID_MACOS_KEYCODE_TABLE: &[(u16, u16)] = &[
     (0x61, 0x5C), // Keypad9
     (0x62, 0x52), // Keypad0
     (0x63, 0x41), // KeypadDecimal
+    (0x64, 0x0A), // ISO Section / Non-US Backslash
     (0xE0, 0x3B), // Left Control
     (0xE1, 0x38), // Left Shift
     (0xE2, 0x3A), // Left Option (Alt)
@@ -394,5 +406,13 @@ mod tests {
         assert_eq!(macos_keycode_to_hid_usage(0x37), Some(0xE3));
         assert_eq!(gpui_key_to_hid_usage("space"), Some(0x2C));
         assert_eq!(gpui_key_to_hid_usage("numpadenter"), Some(0x58));
+        assert_eq!(gpui_key_to_hid_usage("!"), Some(0x1E));
+        assert_eq!(gpui_key_to_hid_usage("@"), Some(0x1F));
+        assert_eq!(gpui_key_to_hid_usage("_"), Some(0x2D));
+        assert_eq!(gpui_key_to_hid_usage("+"), Some(0x2E));
+        assert_eq!(gpui_key_to_hid_usage("{"), Some(0x2F));
+        assert_eq!(gpui_key_to_hid_usage(":"), Some(0x33));
+        assert_eq!(gpui_key_to_hid_usage("?"), Some(0x38));
+        assert_eq!(gpui_key_to_hid_usage("~"), Some(0x35));
     }
 }

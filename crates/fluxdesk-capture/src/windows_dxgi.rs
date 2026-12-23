@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use fluxdesk_proto::SystemCursorKind;
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -23,8 +24,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
-    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIFactory1, IDXGIKeyedMutex,
+    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
@@ -34,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
     IDC_UPARROW, IDC_WAIT, LoadCursorW,
 };
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface};
 
 use crate::{
     CaptureConfig, CapturePixelFormat, CaptureRotation, CaptureTick, CapturedFrame,
@@ -42,6 +43,34 @@ use crate::{
 };
 
 const DESKTOP_GENERIC_READ_WRITE: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0040 | 0x0080 | 0x0100;
+const WAIT_ABANDONED_HR: HRESULT = HRESULT(0x0000_0080);
+
+pub(crate) struct SharedTextureWriteGuard(Option<IDXGIKeyedMutex>);
+
+impl Drop for SharedTextureWriteGuard {
+    fn drop(&mut self) {
+        if let Some(km) = self.0.take() {
+            unsafe {
+                let _ = km.ReleaseSync(0);
+            }
+        }
+    }
+}
+
+pub(crate) fn acquire_shared_texture_write(
+    tex: &ID3D11Texture2D,
+    timeout_ms: u32,
+) -> Option<SharedTextureWriteGuard> {
+    let Ok(km) = tex.cast::<IDXGIKeyedMutex>() else {
+        return Some(SharedTextureWriteGuard(None));
+    };
+    let hr = unsafe { (Interface::vtable(&km).AcquireSync)(km.as_raw(), 0, timeout_ms) };
+    if hr == S_OK || hr == WAIT_ABANDONED_HR {
+        Some(SharedTextureWriteGuard(Some(km)))
+    } else {
+        None
+    }
+}
 
 /// GPU zero-copy DXGI Desktop Duplication capturer (`IDXGIOutput5::DuplicateOutput1`).
 /// Creates its D3D11 device on the exact `IDXGIAdapter1` owning the target monitor
@@ -297,24 +326,27 @@ impl ScreenCapturer for DxgiDesktopCapturer {
                         (resource, self.staging_gpu_tex[slot_idx].as_ref())
                     {
                         if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
-                            unsafe {
-                                self.context.CopyResource(dst_tex, &src_tex);
-                                // Flush before ReleaseFrame so DWM never reclaims the desktop surface
-                                // before the GPU copy completes and so cross-device shared reads see fresh pixels.
-                                self.context.Flush();
+                            if let Some(_km_guard) = acquire_shared_texture_write(dst_tex, 100) {
+                                unsafe {
+                                    self.context.CopyResource(dst_tex, &src_tex);
+                                    // Flush inside KeyedMutex so WDDM orders cross-device GPU reads
+                                    // strictly after CopyResource finishes writing the new frame.
+                                    self.context.Flush();
+                                }
+                                drop(_km_guard);
+                                let pts_us = self.started_at.elapsed().as_micros() as u64;
+                                tick.frame = Some(CapturedFrame::D3D11(D3D11CapturedFrame {
+                                    device: self.device.clone(),
+                                    context: self.context.clone(),
+                                    texture: dst_tex.clone(),
+                                    width: self.width,
+                                    height: self.height,
+                                    format: self.format,
+                                    rotation: self.rotation,
+                                    pts_us,
+                                    dirty_rect_count: dirty_count,
+                                }));
                             }
-                            let pts_us = self.started_at.elapsed().as_micros() as u64;
-                            tick.frame = Some(CapturedFrame::D3D11(D3D11CapturedFrame {
-                                device: self.device.clone(),
-                                context: self.context.clone(),
-                                texture: dst_tex.clone(),
-                                width: self.width,
-                                height: self.height,
-                                format: self.format,
-                                rotation: self.rotation,
-                                pts_us,
-                                dirty_rect_count: dirty_count,
-                            }));
                         }
                     }
                 }
@@ -600,7 +632,9 @@ fn create_gpu_copy_texture(
     height: u32,
     format: DXGI_FORMAT,
 ) -> Result<ID3D11Texture2D> {
-    let desc = D3D11_TEXTURE2D_DESC {
+    // Prefer SHARED_KEYEDMUTEX so WDDM enforces a GPU-side fence between DXGI capture
+    // CopyResource and the encoder D3D11Device compute shader (prevents stale-slot flicker).
+    let mut desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
@@ -613,11 +647,14 @@ fn create_gpu_copy_texture(
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
-        MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
     };
     let mut tex: Option<ID3D11Texture2D> = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
-        .context("CreateTexture2D for GPU capture copy failed")?;
+    if unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.is_err() {
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED.0 as u32;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+            .context("CreateTexture2D for GPU capture copy failed")?;
+    }
     tex.context("CreateTexture2D returned None")
 }
 

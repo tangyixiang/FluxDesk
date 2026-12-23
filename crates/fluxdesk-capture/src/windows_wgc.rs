@@ -17,9 +17,10 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
@@ -39,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Interface};
 
 use crate::windows_dxgi::{
-    create_d3d11_device_on_adapter, find_target_output, hash_pointer_state,
-    match_windows_system_cursor_handle, trim_transparent_cursor_padding,
+    acquire_shared_texture_write, create_d3d11_device_on_adapter, find_target_output,
+    hash_pointer_state, match_windows_system_cursor_handle, trim_transparent_cursor_padding,
 };
 use crate::{
     CaptureConfig, CapturePixelFormat, CaptureRotation, CaptureTick, CapturedFrame,
@@ -326,21 +327,24 @@ impl ScreenCapturer for WgcDesktopCapturer {
             let slot = self.staging_idx & 1;
             self.staging_idx = self.staging_idx.wrapping_add(1);
             if let Some(dst_tex) = self.staging_gpu_tex[slot].as_ref() {
-                unsafe {
-                    self.context.CopyResource(dst_tex, &src_tex);
-                    self.context.Flush();
+                if let Some(_km_guard) = acquire_shared_texture_write(dst_tex, 100) {
+                    unsafe {
+                        self.context.CopyResource(dst_tex, &src_tex);
+                        self.context.Flush();
+                    }
+                    drop(_km_guard);
+                    tick.frame = Some(CapturedFrame::D3D11(D3D11CapturedFrame {
+                        device: self.device.clone(),
+                        context: self.context.clone(),
+                        texture: dst_tex.clone(),
+                        width: self.width,
+                        height: self.height,
+                        format: CapturePixelFormat::Bgra8Unorm,
+                        rotation: CaptureRotation::Identity,
+                        pts_us: self.started_at.elapsed().as_micros() as u64,
+                        dirty_rect_count: 1,
+                    }));
                 }
-                tick.frame = Some(CapturedFrame::D3D11(D3D11CapturedFrame {
-                    device: self.device.clone(),
-                    context: self.context.clone(),
-                    texture: dst_tex.clone(),
-                    width: self.width,
-                    height: self.height,
-                    format: CapturePixelFormat::Bgra8Unorm,
-                    rotation: CaptureRotation::Identity,
-                    pts_us: self.started_at.elapsed().as_micros() as u64,
-                    dirty_rect_count: 1,
-                }));
             }
             let _ = frame.Close();
         }
@@ -510,7 +514,7 @@ fn create_staging_copy_tex(
     width: u32,
     height: u32,
 ) -> Result<ID3D11Texture2D> {
-    let desc = D3D11_TEXTURE2D_DESC {
+    let mut desc = D3D11_TEXTURE2D_DESC {
         Width: width.max(1),
         Height: height.max(1),
         MipLevels: 1,
@@ -523,10 +527,13 @@ fn create_staging_copy_tex(
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: 0,
-        MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
     };
     let mut tex = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+    if unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.is_err() {
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED.0 as u32;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+    }
     tex.context("CreateTexture2D returned None")
 }
 

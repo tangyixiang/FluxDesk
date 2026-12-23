@@ -29,8 +29,9 @@ mod win32_impl {
         CallNextHookEx, CallWindowProcW, ClipCursor, GWLP_WNDPROC, GetClientRect, GetCursorPos,
         GetForegroundWindow, HHOOK, HTCLIENT, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP,
         PostMessageW, SetCursor, SetWindowLongPtrW, SetWindowsHookExW, UnhookWindowsHookEx,
-        WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS,
-        WM_NCDESTROY, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WNDPROC,
+        WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WNDPROC,
     };
 
     use super::super::bridge::StreamBridge;
@@ -53,6 +54,12 @@ mod win32_impl {
     static ACTIVE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
     // Lock-free 256-bit bitmap tracking currently intercepted virtual-key codes for balanced keyups.
     static INTERCEPTED_VKS: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static LOCAL_HOTKEY_HIDS: [AtomicU64; 4] = [
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -94,6 +101,43 @@ mod win32_impl {
         for slot in &INTERCEPTED_VKS {
             slot.store(0, Ordering::Relaxed);
         }
+        for slot in &LOCAL_HOTKEY_HIDS {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn set_local_hotkey_hid(hid: u16, down: bool) {
+        if hid < 256 {
+            let word = (hid / 64) as usize;
+            let bit = 1u64 << (hid % 64);
+            if down {
+                LOCAL_HOTKEY_HIDS[word].fetch_or(bit, Ordering::Relaxed);
+            } else {
+                LOCAL_HOTKEY_HIDS[word].fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn is_local_hotkey_hid(hid: u16) -> bool {
+        if hid < 256 {
+            let word = (hid / 64) as usize;
+            let bit = 1u64 << (hid % 64);
+            (LOCAL_HOTKEY_HIDS[word].load(Ordering::Relaxed) & bit) != 0
+        } else {
+            false
+        }
+    }
+
+    fn is_local_fluxdesk_hotkey(hid: u16, mods: u8, panel_open: bool) -> bool {
+        if panel_open && hid == 0x29 {
+            return true;
+        }
+        let ctrl = (mods & 0x01) != 0;
+        let shift = (mods & 0x02) != 0;
+        let alt = (mods & 0x04) != 0;
+        let win = (mods & 0x08) != 0;
+        // Windows requires Ctrl+Shift+Win+M/L/H/F to avoid conflicting with common Ctrl+Shift app shortcuts.
+        ctrl && shift && !alt && win && matches!(hid, 0x10 | 0x0F | 0x0B | 0x09)
     }
 
     pub struct Win32StreamAttachment {
@@ -156,6 +200,7 @@ mod win32_impl {
             }
 
             install_ll_keyboard_hook(hwnd_isize, Arc::clone(&bridge));
+            bridge.native_keyboard_active.store(true, Ordering::Relaxed);
             sync_pointer_clip(hwnd, &bridge, focused);
 
             Ok(Self { hwnd_isize, bridge })
@@ -214,6 +259,10 @@ mod win32_impl {
         let removed = subclasses().lock().ok().and_then(|mut map| map.remove(&hwnd_isize));
         if let Some(entry) = removed {
             entry.bridge.stream_hwnd.store(0, Ordering::Relaxed);
+            entry
+                .bridge
+                .native_keyboard_active
+                .store(false, Ordering::Relaxed);
             if entry.saved_himc != 0 {
                 unsafe {
                     let _ = ImmAssociateContext(hwnd, HIMC(entry.saved_himc as *mut std::ffi::c_void));
@@ -301,25 +350,48 @@ mod win32_impl {
         }
     }
 
-    fn compute_modifiers_mask() -> u8 {
-        let pressed = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+    fn is_vk_physically_down(vk: u32) -> bool {
+        let async_down = unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+        async_down || is_vk_intercepted(vk)
+    }
+
+    fn modifier_vk_down(vk: u32, current_vk: u32, current_pressed: bool) -> bool {
+        if vk == current_vk {
+            current_pressed
+        } else {
+            is_vk_physically_down(vk)
+        }
+    }
+
+    fn compute_modifiers_mask_for(current_vk: u32, current_pressed: bool) -> u8 {
         let mut mask = 0u8;
-        if pressed(VK_CONTROL.0 as i32)
-            || pressed(VK_LCONTROL.0 as i32)
-            || pressed(VK_RCONTROL.0 as i32)
+        if modifier_vk_down(VK_LCONTROL.0 as u32, current_vk, current_pressed)
+            || modifier_vk_down(VK_RCONTROL.0 as u32, current_vk, current_pressed)
+            || (current_vk != VK_LCONTROL.0 as u32
+                && current_vk != VK_RCONTROL.0 as u32
+                && modifier_vk_down(VK_CONTROL.0 as u32, current_vk, current_pressed))
         {
             mask |= 0x01;
         }
-        if pressed(VK_SHIFT.0 as i32)
-            || pressed(VK_LSHIFT.0 as i32)
-            || pressed(VK_RSHIFT.0 as i32)
+        if modifier_vk_down(VK_LSHIFT.0 as u32, current_vk, current_pressed)
+            || modifier_vk_down(VK_RSHIFT.0 as u32, current_vk, current_pressed)
+            || (current_vk != VK_LSHIFT.0 as u32
+                && current_vk != VK_RSHIFT.0 as u32
+                && modifier_vk_down(VK_SHIFT.0 as u32, current_vk, current_pressed))
         {
             mask |= 0x02;
         }
-        if pressed(VK_MENU.0 as i32) || pressed(VK_LMENU.0 as i32) || pressed(VK_RMENU.0 as i32) {
+        if modifier_vk_down(VK_LMENU.0 as u32, current_vk, current_pressed)
+            || modifier_vk_down(VK_RMENU.0 as u32, current_vk, current_pressed)
+            || (current_vk != VK_LMENU.0 as u32
+                && current_vk != VK_RMENU.0 as u32
+                && modifier_vk_down(VK_MENU.0 as u32, current_vk, current_pressed))
+        {
             mask |= 0x04;
         }
-        if pressed(VK_LWIN.0 as i32) || pressed(VK_RWIN.0 as i32) {
+        if modifier_vk_down(VK_LWIN.0 as u32, current_vk, current_pressed)
+            || modifier_vk_down(VK_RWIN.0 as u32, current_vk, current_pressed)
+        {
             mask |= 0x08;
         }
         mask
@@ -365,26 +437,6 @@ mod win32_impl {
         false
     }
 
-    fn apply_vk_to_modifiers(mut mods: u8, vk: u32, pressed: bool) -> u8 {
-        let bit = if vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32 || vk == VK_CONTROL.0 as u32 {
-            0x01
-        } else if vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32 || vk == VK_SHIFT.0 as u32 {
-            0x02
-        } else if vk == VK_LMENU.0 as u32 || vk == VK_RMENU.0 as u32 || vk == VK_MENU.0 as u32 {
-            0x04
-        } else if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
-            0x08
-        } else {
-            return mods;
-        };
-        if pressed {
-            mods |= bit;
-        } else {
-            mods &= !bit;
-        }
-        mods
-    }
-
     unsafe extern "system" fn ll_keyboard_proc(
         code: i32,
         wparam: WPARAM,
@@ -411,13 +463,29 @@ mod win32_impl {
         let Some(bridge) = bridge else {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         };
+        let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && (kb.flags.0 & LLKHF_UP.0) == 0;
+        let mods = compute_modifiers_mask_for(kb.vkCode, pressed);
+        let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
+        if let Some(hid_usage) = win_scancode_to_hid_usage(kb.scanCode as u16, extended) {
+            let panel_open = bridge.panel_open.load(Ordering::Relaxed);
+            if pressed && is_local_fluxdesk_hotkey(hid_usage, mods, panel_open) {
+                if !is_local_hotkey_hid(hid_usage) {
+                    set_local_hotkey_hid(hid_usage, true);
+                    bridge.push_local_hotkey(hid_usage);
+                    bridge.send_input(InputEvent::ReleaseAllKeys);
+                }
+                return LRESULT(1);
+            }
+            if !pressed && is_local_hotkey_hid(hid_usage) {
+                set_local_hotkey_hid(hid_usage, false);
+                return LRESULT(1);
+            }
+        }
         if !bridge.intercept_shortcuts.load(Ordering::Relaxed) {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
-        let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
-            && (kb.flags.0 & LLKHF_UP.0) == 0;
-        let mods = apply_vk_to_modifiers(compute_modifiers_mask(), kb.vkCode, pressed);
         let already_down = is_vk_intercepted(kb.vkCode);
         let was_intercepted = !pressed && already_down;
 
@@ -431,7 +499,6 @@ mod win32_impl {
             return LRESULT(1);
         }
 
-        let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
         if let Some(hid_usage) = win_scancode_to_hid_usage(kb.scanCode as u16, extended) {
             bridge.flush_mouse_before_action();
             bridge.send_input(InputEvent::Key {
@@ -515,6 +582,65 @@ mod win32_impl {
                 if !focused {
                     clear_intercepted_vks();
                     state.bridge.send_input(InputEvent::ReleaseAllKeys);
+                }
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let is_repeat = pressed && ((lparam.0 >> 30) & 1) != 0;
+                if is_repeat && is_pure_modifier_vk(wparam.0 as u32) {
+                    return LRESULT(0);
+                }
+                let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
+                let extended = ((lparam.0 >> 24) & 1) != 0;
+                if let Some(hid_usage) = win_scancode_to_hid_usage(scan_code, extended) {
+                    let mods = compute_modifiers_mask_for(wparam.0 as u32, pressed);
+                    let panel_open = state.bridge.panel_open.load(Ordering::Relaxed);
+                    if pressed && is_local_fluxdesk_hotkey(hid_usage, mods, panel_open) {
+                        set_local_hotkey_hid(hid_usage, true);
+                        return call_prev(prev_wndproc, hwnd, msg, wparam, lparam);
+                    }
+                    if !pressed && is_local_hotkey_hid(hid_usage) {
+                        set_local_hotkey_hid(hid_usage, false);
+                        return call_prev(prev_wndproc, hwnd, msg, wparam, lparam);
+                    }
+                    state.bridge.flush_mouse_before_action();
+                    // Windows only delivers WM_KEYUP (never WM_KEYDOWN) for PrintScreen when
+                    // LL shortcut interception is off; emit a clean press+release pulse.
+                    if !pressed && wparam.0 as u32 == VK_SNAPSHOT.0 as u32 {
+                        state.bridge.send_input(InputEvent::Key {
+                            hid_usage,
+                            pressed: true,
+                            modifiers: mods,
+                        });
+                    }
+                    state.bridge.send_input(InputEvent::Key {
+                        hid_usage,
+                        pressed,
+                        modifiers: mods,
+                    });
+                    return LRESULT(0);
+                }
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                // Forward raw Windows wheel deltas directly when over the remote canvas so
+                // GPUI neither rewrites Shift+Wheel into HWheel nor multiplies by local line count.
+                if !is_cursor_in_overlay(hwnd, &state.bridge) {
+                    let raw_delta = ((wparam.0 >> 16) as u16) as i16;
+                    if raw_delta != 0 {
+                        let (dx, dy) = if msg == WM_MOUSEWHEEL {
+                            (0, raw_delta)
+                        } else {
+                            // Wire convention matches macOS/GPUI (+dx = left, -dx = right);
+                            // Windows WM_MOUSEHWHEEL uses +delta = right, so negate here.
+                            let negated = (-i32::from(raw_delta))
+                                .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                                as i16;
+                            (negated, 0)
+                        };
+                        state.bridge.flush_mouse_before_action();
+                        state.bridge.send_input(InputEvent::MouseWheel { dx, dy });
+                    }
+                    return LRESULT(0);
                 }
             }
             WM_INPUT => {

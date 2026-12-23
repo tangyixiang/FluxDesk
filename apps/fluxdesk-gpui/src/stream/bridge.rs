@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -53,6 +53,9 @@ pub struct StreamBridge {
     pub pointer_lock_manual: AtomicBool,
     pub intercept_shortcuts: AtomicBool,
     pub accessibility_tap_active: AtomicBool,
+    pub native_keyboard_active: AtomicBool,
+    pub panel_open: AtomicBool,
+    pending_local_hotkey: AtomicU16,
     pub stream_hwnd: AtomicIsize,
     pub render_us_ema: AtomicU32,
     cached_video_w: AtomicU32,
@@ -87,6 +90,9 @@ impl StreamBridge {
             pointer_lock_manual: AtomicBool::new(false),
             intercept_shortcuts: AtomicBool::new(true),
             accessibility_tap_active: AtomicBool::new(!cfg!(target_os = "macos")),
+            native_keyboard_active: AtomicBool::new(false),
+            panel_open: AtomicBool::new(false),
+            pending_local_hotkey: AtomicU16::new(0),
             stream_hwnd: AtomicIsize::new(0),
             render_us_ema: AtomicU32::new(0),
             cached_video_w: AtomicU32::new(0),
@@ -296,11 +302,10 @@ impl StreamBridge {
 
     /// Store latest remote hardware cursor shape and wake the attached stream HWND to refresh it.
     pub fn emit_cursor(&self, mut shape: CursorShapeUpdate) {
-        let game_mode = self.game_mode.load(Ordering::Relaxed);
         let manual_lock = self.pointer_lock_manual.load(Ordering::Relaxed);
         // Never hide the user's desktop cursor during normal office/desktop control
         // (e.g. Windows "hide pointer while typing" or transient DXGI cursor gaps).
-        if !shape.visible && !game_mode && !manual_lock {
+        if !shape.visible && !manual_lock {
             return;
         }
         if shape.visible && shape.system_cursor.is_none() && shape.rgba32.is_empty() {
@@ -328,8 +333,6 @@ impl StreamBridge {
 
     pub fn is_pointer_locked(&self) -> bool {
         self.pointer_lock_manual.load(Ordering::Relaxed)
-            || (self.game_mode.load(Ordering::Relaxed)
-                && self.remote_cursor_hidden.load(Ordering::Relaxed))
     }
 
     /// Coalesce a relative raw mouse delta and emit when its window elapses.
@@ -414,6 +417,20 @@ impl StreamBridge {
 
     pub fn is_accessibility_tap_active(&self) -> bool {
         self.accessibility_tap_active.load(Ordering::Relaxed)
+    }
+
+    pub fn is_native_keyboard_active(&self) -> bool {
+        self.native_keyboard_active.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn push_local_hotkey(&self, hid: u16) {
+        self.pending_local_hotkey.store(hid, Ordering::Relaxed);
+    }
+
+    pub fn take_local_hotkey(&self) -> Option<u16> {
+        let hid = self.pending_local_hotkey.swap(0, Ordering::Relaxed);
+        (hid != 0).then_some(hid)
     }
 
     /// Snapshot live telemetry HUD with measured DirectComposition render time.

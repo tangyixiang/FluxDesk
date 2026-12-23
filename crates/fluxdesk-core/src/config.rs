@@ -183,6 +183,9 @@ pub struct StreamPreset {
     pub yuv444: bool,
     #[serde(default)]
     pub game_mode: bool,
+    /// When true, swap macOS Command and Windows Control across platforms. Defaults to false (preserve each OS's native shortcuts).
+    #[serde(default)]
+    pub swap_cmd_ctrl: bool,
     pub clipboard_sync: bool,
     #[serde(default = "default_true")]
     pub enable_audio: bool,
@@ -210,6 +213,7 @@ impl Default for StreamPreset {
             hdr: false,
             yuv444: false,
             game_mode: false,
+            swap_cmd_ctrl: false,
             clipboard_sync: true,
             enable_audio: true,
             scale_mode: VideoScaleMode::Contain,

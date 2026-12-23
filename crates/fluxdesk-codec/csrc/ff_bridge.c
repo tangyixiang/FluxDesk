@@ -625,6 +625,7 @@ int ff_enc_encode_d3d11(
         subresource,
         NULL
     );
+    ID3D11DeviceContext_Flush(enc->d3d_ctx);
     d3d11_unlock_ctx(enc->d3d_mt);
 
     enc->frame->pts = alloc_encoder_pts(enc, pts_us);

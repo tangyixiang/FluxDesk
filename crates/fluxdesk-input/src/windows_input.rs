@@ -230,10 +230,13 @@ impl InputInjector for WindowsInputInjector {
                     });
                 }
                 if dx != 0 {
+                    // Wire convention matches macOS/GPUI (+dx = left, -dx = right);
+                    // Windows MOUSEEVENTF_HWHEEL expects +mouseData = right.
+                    let win_hwheel = (-i32::from(dx)) as u32;
                     self.send_mouse(MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (i32::from(dx)) as u32,
+                        mouseData: win_hwheel,
                         dwFlags: MOUSEEVENTF_HWHEEL,
                         time: 0,
                         dwExtraInfo: 0,
