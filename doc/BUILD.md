@@ -43,7 +43,7 @@ Windows 端通过 [crates/fluxdesk-codec/csrc/ff_bridge.c](../crates/fluxdesk-co
 | --- | --- | --- |
 | FFmpeg（上游源码） | **`8.1.4`**（SHA256: `8155BDAF6640BFCEC206D543A152832D1737A225EB64EDF7D9E4F912F0F04BAC`） | 精简 LGPL 动态库：仅构建 `avcodec`（`avcodec-62.dll`）与 `avutil`（`avutil-60.dll`）；原生支持 AMF `forced_idr` |
 | `amd-amf` | `1.5.3#1`（`x64-windows`） | AMD AMF 硬件编码头文件（`h264_amf` / `hevc_amf`） |
-| `ffnvcodec` | `13.1.15.0`（`x64-windows`） | NVIDIA NVENC 头文件（运行期按需动态加载 `nvcuda.dll`） |
+| `nv-codec-headers` | `n11.1.5.3`（源码构建自 GitHub tag） | NVIDIA NVENC 头文件（兼容老款驱动；运行期按需动态加载 `nvcuda.dll`） |
 | `libvpl` | `2.17.0#1`（`x64-windows`） | Intel oneVPL 调度库，随包携带 `libvpl.dll` |
 | `libvpx` | `1.17.0`（`x64-windows`） | VP9 软件编解码器（以静态库编入 `avcodec-62.dll`） |
 | `openh264` | `2.7.0`（`x64-windows`） | H.264 软件编码回退，随包携带 `openh264-8.dll` |
@@ -52,7 +52,7 @@ Windows 端通过 [crates/fluxdesk-codec/csrc/ff_bridge.c](../crates/fluxdesk-co
 
 FFmpeg `8.1.4` 裁剪规格由 [build-ffmpeg-lgpl.ps1](../scripts/windows/build-ffmpeg-lgpl.ps1) 固定，输出至 `third_party\ffmpeg-lgpl-win64`：
 - 全局开关：`--toolchain=msvc --arch=x86_64 --enable-shared --disable-static --disable-programs --disable-doc --disable-everything --disable-network --disable-avdevice --disable-avformat --disable-avfilter --disable-swresample --disable-swscale`。
-- 启用编码器：`h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,libopenh264,libvpx_vp9`。
+- 启用编码器：`h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,h264_mf,hevc_mf,libopenh264,libvpx_vp9`。
 - 启用解码器与硬解：`h264,hevc,vp9,libvpx_vp9` 及 `h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2`。
 
 ### 2.3 Windows 环境关键注意事项
@@ -61,7 +61,8 @@ FFmpeg `8.1.4` 裁剪规格由 [build-ffmpeg-lgpl.ps1](../scripts/windows/build-
 2. **`VCPKG_ROOT` 冲突隔离**：`vcvars64.bat` 会把 `VCPKG_ROOT` 指向 Visual Studio 内置空目录；构建脚本已显式传 `--vcpkg-root`，手动执行 `vcpkg` 时也需清空 `VCPKG_ROOT` 或显式指定 `--vcpkg-root=C:\vcpkg`。
 3. **中文 Windows MSVC 适配**：FFmpeg `8.1.4` 上游 `configure` 默认用 `grep -q ^Microsoft` 识别 MSVC，在中文版 Visual Studio 输出“用于 x64 的 Microsoft ...”且缺失英文语言包时会探测失败，且 `CC_IDENT` 含非 ASCII 字符会导致 `rc.exe` 报错；[build-ffmpeg-lgpl.ps1](../scripts/windows/build-ffmpeg-lgpl.ps1) 已在配置阶段自动适配这两项环境问题，不修改任何编解码器 C 源码。
 4. **CRT 一致性**：`vcpkg` 的 `x64-windows` triplet 使用 `/MD` 动态 CRT，FFmpeg `--extra-cflags` 必须包含 `-MD`。
-5. **跨版本重建**：SDK 目录内通过 `.ffmpeg-version` 记录当前构建版本，仅在 `lib\avcodec.lib` 存在且版本一致时跳过重建；升级版本号时脚本会自动清理旧 `bin`/`include`/`lib`/`share` 目录。
+5. **MSYS2 `pkg-config` 隔离**：若系统 `PATH` 中存在 Strawberry Perl 自带的 `pkg-config`，其不支持多区间版本约束查询（`ffnvcodec >= 11.1.5.3 ffnvcodec < 12.0`）；[build-ffmpeg-lgpl.ps1](../scripts/windows/build-ffmpeg-lgpl.ps1) 会显式检测并传入 MSYS2 的 `/usr/bin/pkg-config`（或 `/mingw64/bin/pkg-config`）。
+6. **跨版本重建**：SDK 目录内通过 `.ffmpeg-version` 记录当前构建版本（如 `8.1.4-nv11.1.5.3-mf`），仅在 `lib\avcodec.lib` 存在且版本一致时跳过重建；升级版本号时脚本会自动清理旧 `bin`/`include`/`lib`/`share` 目录。
 
 ### 2.4 Windows 标准构建与验证命令
 

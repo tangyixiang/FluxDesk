@@ -19,10 +19,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/msvc-dev-cmd@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "windows-release"
-          cache-on-failure: true
       - name: Ensure NSIS is available
         shell: pwsh
         run: |
@@ -73,6 +69,9 @@ jobs:
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         shell: pwsh
         run: pwsh -File scripts/windows/build-ffmpeg-lgpl.ps1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-release"
       - name: Build Windows portable and NSIS installer
         shell: pwsh
         env:
@@ -91,10 +90,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "macos-release"
-          cache-on-failure: true
       - name: Cache static libopus (macOS arm64)
         id: cache-opus-macos
         uses: actions/cache@v4
@@ -126,6 +121,9 @@ jobs:
           mkdir -p sidecar/easytier
           curl -fsSL "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-macos-aarch64-v2.6.4.zip" -o et.zip
           unzip -q et.zip -d sidecar/easytier
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-release"
       - name: Build macOS .dmg
         env:
           EASYTIER_DIR: ${{ github.workspace }}/sidecar/easytier/easytier-macos-aarch64
@@ -134,3 +132,31 @@ jobs:
         with:
           name: FluxDesk-macOS-arm64
           path: dist/macos/*.dmg
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: release-artifacts
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          shopt -s globstar nullglob
+          files=(release-artifacts/**/*.{zip,exe,dmg})
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release artifacts found" >&2
+            exit 1
+          fi
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$TAG_NAME" "${files[@]}" --title "FluxDesk $TAG_NAME" --generate-notes
+          fi
