@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::app::FluxDeskApp;
@@ -81,7 +82,79 @@ pub fn render_sidebar(
                             ActiveView::Settings,
                             cx,
                         )),
-                ),
+                )
+                .when(!snap.active_streams.is_empty(), |el| {
+                    let mut list = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .child(format!("正在远控 ({})", snap.active_streams.len())),
+                        );
+                    for (idx, sess) in snap.active_streams.iter().enumerate() {
+                        let sid = sess.session_id.clone();
+                        list = list.child(
+                            div()
+                                .id(("sidebar-sess", idx))
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(theme::green_soft())
+                                .hover(|s| s.opacity(0.9))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.focus_stream_window(&sid, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(theme::green()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::green_text())
+                                                .child(sess.hostname.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::green_text())
+                                        .child("唤起"),
+                                ),
+                        );
+                    }
+                    el.child(list)
+                }),
         )
         .child(
             div()
@@ -205,7 +278,49 @@ pub fn render_sidebar(
                             "仅控制端"
                         })
                         .child(format!(":{host_port}")),
-                ),
+                )
+                .when_some(snap.incoming_host_session.clone(), |el, inc| {
+                    el.child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::amber_text())
+                                    .child(format!("正被 {} 远控", inc.peer_name)),
+                            )
+                            .child(
+                                div()
+                                    .id("disconnect-incoming-host")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme::red_soft())
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::red_text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend
+                                            .send(BackendCommand::DisconnectIncomingHost);
+                                        cx.notify();
+                                    }))
+                                    .child("断开"),
+                            ),
+                    )
+                }),
         )
 }
 

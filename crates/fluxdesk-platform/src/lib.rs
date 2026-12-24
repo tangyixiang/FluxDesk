@@ -9,7 +9,11 @@ pub mod privacy;
 pub mod process;
 pub mod secrets;
 
-pub use logging::{init_daily_file_logging, DailyFileLogMakeWriter};
+pub use logging::{
+    CategorizedLogFormatter, DailyFileLogMakeWriter, LOG_AUDIO, LOG_DISPLAY, LOG_INPUT,
+    LOG_NETWORK, LOG_SESSION, LOG_SYSTEM, LOG_TRANSFER, current_log_dir, init_daily_file_logging,
+    log_category_tag,
+};
 
 pub use desktop::{
     SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,

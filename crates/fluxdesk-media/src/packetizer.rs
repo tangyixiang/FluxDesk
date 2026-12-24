@@ -263,7 +263,7 @@ impl FrameReassembler {
             last_emitted_frame_id: None,
             emitted_recent: std::collections::VecDeque::with_capacity(32),
             pending: HashMap::new(),
-            max_pending_frames: 12,
+            max_pending_frames: 24,
             fec: FecCodec::new(),
             window_started: std::time::Instant::now(),
             window_received_bytes: 0,
@@ -285,44 +285,69 @@ impl FrameReassembler {
         min_age: std::time::Duration,
         now: std::time::Instant,
     ) -> Option<(u32, u8, u16, u64)> {
-        let (&fid, frame) = self
+        self.incomplete_block_ranges(min_age, now, 1).into_iter().next()
+    }
+
+    /// Return up to `max_count` incomplete 64-shard block windows older than `min_age`, ordered
+    /// oldest frame first, so multi-block keyframes and concurrent 60/120fps frames recover in 1 RTT.
+    pub fn incomplete_block_ranges(
+        &self,
+        min_age: std::time::Duration,
+        now: std::time::Instant,
+        max_count: usize,
+    ) -> Vec<(u32, u8, u16, u64)> {
+        if max_count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(max_count);
+        let mut frame_ids: Vec<u32> = self
             .pending
             .iter()
             .filter(|(_, p)| now.duration_since(p.first_seen) >= min_age)
-            .min_by_key(|&(fid, _)| *fid)?;
+            .map(|(&fid, _)| fid)
+            .collect();
+        frame_ids.sort_unstable();
 
-        // Check in-progress blocks first.
-        let mut block_ids: Vec<u8> = frame.blocks.keys().copied().collect();
-        block_ids.sort_unstable();
-        for b_idx in block_ids {
-            let blk = &frame.blocks[&b_idx];
-            if now.duration_since(blk.first_seen) < min_age {
-                continue;
+        for fid in frame_ids {
+            let frame = &self.pending[&fid];
+            let mut block_ids: Vec<u8> = frame.blocks.keys().copied().collect();
+            block_ids.sort_unstable();
+            for b_idx in block_ids {
+                let blk = &frame.blocks[&b_idx];
+                if now.duration_since(blk.first_seen) < min_age {
+                    continue;
+                }
+                let mut base = 0u16;
+                while base < blk.data_shards {
+                    let end = base.saturating_add(64).min(blk.data_shards);
+                    let mut bitmap = 0u64;
+                    for idx in base..end {
+                        if !blk.shards.contains_key(&idx) {
+                            bitmap |= 1u64 << (idx - base);
+                        }
+                    }
+                    if bitmap != 0 {
+                        out.push((fid, b_idx, base, bitmap));
+                        if out.len() >= max_count {
+                            return out;
+                        }
+                    }
+                    base = base.saturating_add(64);
+                }
             }
-            if let Some(first_missing) =
-                (0..blk.data_shards).find(|idx| !blk.shards.contains_key(idx))
-            {
-                let base = (first_missing / 64) * 64;
-                let end = base.saturating_add(64).min(blk.data_shards);
-                let mut bitmap = 0u64;
-                for idx in base..end {
-                    if !blk.shards.contains_key(&idx) {
-                        bitmap |= 1u64 << (idx - base);
+
+            // If an entire block of a multi-block frame never arrived, request its first shard window.
+            for b_idx in 0..frame.block_count {
+                if !frame.completed_blocks.contains_key(&b_idx) && !frame.blocks.contains_key(&b_idx)
+                {
+                    out.push((fid, b_idx, 0, u64::MAX));
+                    if out.len() >= max_count {
+                        return out;
                     }
                 }
-                if bitmap != 0 {
-                    return Some((fid, b_idx, base, bitmap));
-                }
             }
         }
-
-        // If an entire block of a multi-block frame never arrived, request its first shard window.
-        for b_idx in 0..frame.block_count {
-            if !frame.completed_blocks.contains_key(&b_idx) && !frame.blocks.contains_key(&b_idx) {
-                return Some((fid, b_idx, 0, u64::MAX));
-            }
-        }
-        None
+        out
     }
 
     pub fn take_window_stats(&mut self) -> ReassemblerStats {
@@ -594,7 +619,15 @@ impl FrameReassembler {
                 .min()
                 .or_else(|| self.pending.keys().copied().min());
             if let Some(oldest) = evict_id {
-                self.pending.remove(&oldest);
+                if let Some(evicted) = self.pending.remove(&oldest) {
+                    for b in evicted.blocks.values() {
+                        let expected = u64::from(b.data_shards);
+                        let missing =
+                            u64::from(b.data_shards.saturating_sub(b.shards.len() as u16)).max(1);
+                        self.window_expected_shards += expected;
+                        self.window_missing_shards += missing;
+                    }
+                }
             }
         }
         Ok(None)
@@ -656,5 +689,49 @@ mod tests {
         let frame = out.expect("small WAN P-frame recovered via baseline FEC");
         assert!(frame.recovered_via_fec);
         assert_eq!(frame.data, payload);
+    }
+
+    #[test]
+    fn incomplete_block_ranges_reports_multiple_missing_blocks_in_one_batch() {
+        let mut pkt = MediaPacketizer::new(EASYTIER_SAFE_PAYLOAD_BYTES);
+        pkt.set_session_epoch(3);
+        let payload: Vec<u8> = (0..220_000).map(|i| (i % 251) as u8).collect();
+        let (fid, dgs) = pkt
+            .packetize_video_frame(&payload, true, 50_000, 0.0, true)
+            .unwrap();
+
+        let mut rx = FrameReassembler::new(3);
+        // Feed only the first packet of block 0 so block 0 is partially missing and blocks 1.. are completely missing.
+        assert!(rx.push_datagram(&dgs[0]).unwrap().is_none());
+
+        let later = std::time::Instant::now() + std::time::Duration::from_millis(25);
+        let ranges = rx.incomplete_block_ranges(std::time::Duration::from_millis(10), later, 4);
+        assert_eq!(ranges.len(), 4, "expected 4 missing windows in one batch, got {ranges:?}");
+        assert_eq!((ranges[0].0, ranges[0].1, ranges[0].2), (fid, 0, 0));
+        assert_eq!((ranges[1].0, ranges[1].1, ranges[1].2), (fid, 0, 64));
+        assert_eq!((ranges[2].0, ranges[2].1, ranges[2].2), (fid, 1, 0));
+        assert_eq!((ranges[3].0, ranges[3].1, ranges[3].2), (fid, 2, 0));
+    }
+
+    #[test]
+    fn evicted_incomplete_frames_count_toward_window_loss_rate() {
+        let mut pkt = MediaPacketizer::new(EASYTIER_SAFE_PAYLOAD_BYTES);
+        pkt.set_session_epoch(4);
+        let payload: Vec<u8> = (0..4_000).map(|i| (i % 241) as u8).collect();
+        let mut rx = FrameReassembler::new(4);
+
+        // Push 26 incomplete frames (each with only shard 0) so oldest incomplete frames get evicted.
+        for i in 0..26u32 {
+            let (_, dgs) = pkt
+                .packetize_video_frame(&payload, false, i * 16_667, 0.0, true)
+                .unwrap();
+            assert!(rx.push_datagram(&dgs[0]).unwrap().is_none());
+        }
+        let stats = rx.take_window_stats();
+        assert!(
+            stats.loss_rate_pct > 0.0,
+            "evicted incomplete frames must report non-zero loss_rate_pct, got {}",
+            stats.loss_rate_pct
+        );
     }
 }

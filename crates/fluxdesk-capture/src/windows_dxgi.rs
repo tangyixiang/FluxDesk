@@ -161,7 +161,7 @@ impl DxgiDesktopCapturer {
         self.access_lost_events.clear();
     }
 
-    fn init_duplication(&mut self) -> Result<()> {
+    pub(crate) fn init_duplication(&mut self) -> Result<()> {
         self.duplication = None;
         self.staging_gpu_tex = [None, None, None];
         let init = open_duplication(self.config.display_id.as_deref())?;
@@ -419,6 +419,17 @@ fn open_duplication(display_id: Option<&str>) -> Result<DuplicationInit> {
         unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
 
     let (adapter, output) = find_target_output(&factory, display_id)?;
+    let output_name = unsafe { output.GetDesc() }
+        .ok()
+        .map(|d| {
+            let len = d
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(d.DeviceName.len());
+            String::from_utf16_lossy(&d.DeviceName[..len])
+        })
+        .unwrap_or_else(|| "<unknown>".to_string());
     let (device, context) = create_d3d11_device_on_adapter(&adapter)?;
 
     if let Ok(mt) = device.cast::<ID3D11Multithread>() {
@@ -447,8 +458,8 @@ fn open_duplication(display_id: Option<&str>) -> Result<DuplicationInit> {
     let staging_gpu_tex_b = create_gpu_copy_texture(&device, width, height, dxgi_fmt)?;
     let staging_gpu_tex_c = create_gpu_copy_texture(&device, width, height, dxgi_fmt)?;
     info!(
-        "DXGI Desktop Duplication initialized: {}x{} fmt={:?} rot={:?}",
-        width, height, format, rotation
+        "DXGI Desktop Duplication initialized: {}x{} fmt={:?} rot={:?} output={} requested={:?}",
+        width, height, format, rotation, output_name, display_id
     );
 
     Ok(DuplicationInit {

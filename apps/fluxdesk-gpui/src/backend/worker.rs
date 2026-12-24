@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,20 +8,20 @@ use fluxdesk_core::{
     TransportMode, stop_easytier_slot,
 };
 use fluxdesk_platform::{
-    FluxDeskPaths, open_file, open_permission_pane, refresh_permissions_cache,
-    reveal_in_file_manager,
+    FluxDeskPaths, LOG_NETWORK, LOG_SESSION, LOG_SYSTEM, LOG_TRANSFER, current_log_dir, open_file,
+    open_permission_pane, refresh_permissions_cache, reveal_in_file_manager,
 };
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, warn};
 
-use crate::backend::types::{BackendCommand, UiSnapshot};
+use crate::backend::types::{ActiveStreamSummary, BackendCommand, UiSnapshot};
 use crate::stream::{ActiveStreamMeta, StreamBridge};
 
 #[derive(Clone)]
 pub struct BackendHandle {
     pub snapshot: Arc<Mutex<UiSnapshot>>,
     pub tx: mpsc::UnboundedSender<BackendCommand>,
-    pub stream_bridge: Arc<StreamBridge>,
+    pub stream_bridges: Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
     easytier_slot: EasyTierSlot,
 }
 
@@ -28,8 +29,9 @@ impl BackendHandle {
     pub fn spawn() -> anyhow::Result<Self> {
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
         let (tx, mut rx) = mpsc::unbounded_channel::<BackendCommand>();
-        let stream_bridge = Arc::new(StreamBridge::new());
-        let stream_bridge_bg = Arc::clone(&stream_bridge);
+        let stream_bridges: Arc<Mutex<HashMap<String, Arc<StreamBridge>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stream_bridges_bg = Arc::clone(&stream_bridges);
         let snapshot_holder: Arc<Mutex<Option<Arc<Mutex<UiSnapshot>>>>> =
             Arc::new(Mutex::new(None));
         let snapshot_holder_bg = Arc::clone(&snapshot_holder);
@@ -59,9 +61,9 @@ impl BackendHandle {
                         pending_pair: None,
                         status_message: None,
                         last_error: None,
-                        active_stream_device: None,
-                        active_stream_session_id: None,
-                        connecting_device_id: None,
+                        active_streams: Vec::new(),
+                        connecting_device_ids: Vec::new(),
+                        incoming_host_session: None,
                     };
                     let snap = Arc::new(Mutex::new(initial));
                     if let Ok(mut g) = snapshot_holder_bg.lock() {
@@ -102,19 +104,14 @@ impl BackendHandle {
                     {
                         let mut eng = engine.write().await;
                         if let Err(err) = eng.start_services().await {
-                            warn!("initial service startup warning: {err:#}");
+                            warn!(target: LOG_SYSTEM, "initial service startup warning: {err:#}");
                             set_error(&snapshot_bg, format!("{err:#}"));
                         }
                     }
 
                     refresh_snapshot(&engine, &snapshot_bg).await;
-
-                    // Probe live OS permissions (e.g. Windows firewall via netsh) once in a blocking
-                    // worker thread so startup and the Tokio select loop never stall.
                     spawn_permission_refresh(Arc::clone(&snapshot_bg), Duration::ZERO);
 
-                    // Warm codec capability cache off the UI & Tokio threads so cold-start
-                    // window creation is immediate while hardware codecs are probed in background.
                     {
                         let eng_warm = Arc::clone(&engine);
                         let snap_warm = Arc::clone(&snapshot_bg);
@@ -127,25 +124,26 @@ impl BackendHandle {
                         });
                     }
 
-                    let active_stream: Arc<Mutex<Option<ActiveStreamSession>>> =
-                        Arc::new(Mutex::new(None));
-                    let promoting_lan = Arc::new(AtomicBool::new(false));
+                    let active_streams: Arc<Mutex<HashMap<String, ActiveStreamSession>>> =
+                        Arc::new(Mutex::new(HashMap::new()));
+                    let promoting_sessions: Arc<Mutex<HashSet<String>>> =
+                        Arc::new(Mutex::new(HashSet::new()));
                     let refreshing = Arc::new(AtomicBool::new(false));
-                    let connecting_flag = Arc::new(AtomicBool::new(false));
-                    let connect_lock = Arc::new(tokio::sync::Mutex::new(()));
+                    let connecting_devices: Arc<Mutex<HashSet<String>>> =
+                        Arc::new(Mutex::new(HashSet::new()));
                     let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
                     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                     loop {
                         tokio::select! {
                             _ = poll_tick.tick() => {
-                                poll_active_stream(&active_stream, &snapshot_bg, &stream_bridge_bg);
+                                poll_active_streams(&active_streams, &snapshot_bg, &stream_bridges_bg);
                                 if !refreshing.swap(true, Ordering::AcqRel) {
                                     let eng_poll = Arc::clone(&engine);
                                     let snap_poll = Arc::clone(&snapshot_bg);
-                                    let active_poll = Arc::clone(&active_stream);
-                                    let bridge_poll = Arc::clone(&stream_bridge_bg);
-                                    let promo_poll = Arc::clone(&promoting_lan);
+                                    let active_poll = Arc::clone(&active_streams);
+                                    let bridges_poll = Arc::clone(&stream_bridges_bg);
+                                    let promo_poll = Arc::clone(&promoting_sessions);
                                     let flag_poll = Arc::clone(&refreshing);
                                     tokio::spawn(async move {
                                         #[cfg(target_os = "macos")]
@@ -165,11 +163,11 @@ impl BackendHandle {
                                             }
                                         }
                                         refresh_snapshot(&eng_poll, &snap_poll).await;
-                                        reconcile_active_stream_route(
+                                        reconcile_active_stream_routes(
                                             &eng_poll,
                                             &active_poll,
                                             &snap_poll,
-                                            &bridge_poll,
+                                            &bridges_poll,
                                             &promo_poll,
                                         );
                                         flag_poll.store(false, Ordering::Release);
@@ -178,8 +176,17 @@ impl BackendHandle {
                             }
                             Some(cmd) = rx.recv() => {
                                 if let BackendCommand::Shutdown(done_tx) = cmd {
-                                    stream_bridge_bg.set_active_meta(None);
-                                    if let Some(mut session) = active_stream.lock().ok().and_then(|mut g| g.take()) {
+                                    if let Ok(mut map) = stream_bridges_bg.lock() {
+                                        for (_, bridge) in map.drain() {
+                                            bridge.set_active_meta(None);
+                                        }
+                                    }
+                                    let sessions: Vec<ActiveStreamSession> = active_streams
+                                        .lock()
+                                        .ok()
+                                        .map(|mut g| g.drain().map(|(_, s)| s).collect())
+                                        .unwrap_or_default();
+                                    for mut session in sessions {
                                         session.close().await;
                                     }
                                     if let Ok(mut eng) = engine.try_write() {
@@ -195,10 +202,9 @@ impl BackendHandle {
                                     cmd,
                                     &engine,
                                     &snapshot_bg,
-                                    &active_stream,
-                                    &stream_bridge_bg,
-                                    &connecting_flag,
-                                    &connect_lock,
+                                    &active_streams,
+                                    &stream_bridges_bg,
+                                    &connecting_devices,
                                 ).await;
                             }
                         }
@@ -225,9 +231,23 @@ impl BackendHandle {
         Ok(Self {
             snapshot,
             tx,
-            stream_bridge,
+            stream_bridges,
             easytier_slot,
         })
+    }
+
+    pub fn list_active_stream_metas(&self) -> Vec<(String, ActiveStreamMeta, Arc<StreamBridge>)> {
+        let Ok(guard) = self.stream_bridges.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter_map(|(sid, bridge)| {
+                bridge
+                    .active_meta()
+                    .map(|meta| (sid.clone(), meta, Arc::clone(bridge)))
+            })
+            .collect()
     }
 
     pub async fn shutdown(&self) {
@@ -266,10 +286,9 @@ async fn dispatch_command(
     cmd: BackendCommand,
     engine: &Arc<RwLock<FluxDeskEngine>>,
     snapshot: &Arc<Mutex<UiSnapshot>>,
-    active_stream: &Arc<Mutex<Option<ActiveStreamSession>>>,
-    stream_bridge: &Arc<StreamBridge>,
-    connecting_flag: &Arc<AtomicBool>,
-    connect_lock: &Arc<tokio::sync::Mutex<()>>,
+    active_streams: &Arc<Mutex<HashMap<String, ActiveStreamSession>>>,
+    stream_bridges: &Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
+    connecting_devices: &Arc<Mutex<HashSet<String>>>,
 ) {
     match cmd {
         BackendCommand::Refresh => {
@@ -341,49 +360,73 @@ async fn dispatch_command(
             refresh_snapshot(engine, snapshot).await;
         }
         BackendCommand::ConnectDevice { device, preset } => {
-            if connecting_flag.swap(true, Ordering::AcqRel) {
+            // Skip duplicate connection attempts for the same device; allow connecting to other devices concurrently.
+            let already_active = active_streams
+                .lock()
+                .ok()
+                .map(|g| g.values().any(|s| s.device_id == device.device_id))
+                .unwrap_or(false);
+            if already_active {
                 debug!(
-                    "ignoring duplicate ConnectDevice for {} while another connection is in flight",
+                    target: LOG_SESSION,
+                    "device {} already has an active remote session",
+                    device.hostname
+                );
+                return;
+            }
+            let inserted = connecting_devices
+                .lock()
+                .ok()
+                .map(|mut set| set.insert(device.device_id.clone()))
+                .unwrap_or(false);
+            if !inserted {
+                debug!(
+                    target: LOG_SESSION,
+                    "ignoring duplicate ConnectDevice for {} while connection is in flight",
                     device.hostname
                 );
                 return;
             }
             if let Ok(mut s) = snapshot.lock() {
-                s.connecting_device_id = Some(device.device_id.clone());
+                if !s.connecting_device_ids.contains(&device.device_id) {
+                    s.connecting_device_ids.push(device.device_id.clone());
+                }
                 s.last_error = None;
                 s.status_message = Some(format!("正在协商并连接 {}...", device.hostname));
                 s.revision = s.revision.wrapping_add(1);
             }
             let eng_arc = Arc::clone(engine);
             let snap = Arc::clone(snapshot);
-            let stream_slot = Arc::clone(active_stream);
-            let bridge = Arc::clone(stream_bridge);
-            let in_flight = Arc::clone(connecting_flag);
-            let lock_arc = Arc::clone(connect_lock);
+            let streams_map = Arc::clone(active_streams);
+            let bridges_map = Arc::clone(stream_bridges);
+            let in_flight_set = Arc::clone(connecting_devices);
             tokio::spawn(async move {
                 struct ConnectingReset {
-                    flag: Arc<AtomicBool>,
+                    device_id: String,
+                    set: Arc<Mutex<HashSet<String>>>,
                     snap: Arc<Mutex<UiSnapshot>>,
                 }
                 impl Drop for ConnectingReset {
                     fn drop(&mut self) {
-                        self.flag.store(false, Ordering::Release);
+                        if let Ok(mut g) = self.set.lock() {
+                            g.remove(&self.device_id);
+                        }
                         if let Ok(mut s) = self.snap.lock() {
-                            if s.connecting_device_id.take().is_some() {
+                            let before = s.connecting_device_ids.len();
+                            s.connecting_device_ids.retain(|id| id != &self.device_id);
+                            if s.connecting_device_ids.len() != before {
                                 s.revision = s.revision.wrapping_add(1);
                             }
                         }
                     }
                 }
                 let _reset_guard = ConnectingReset {
-                    flag: in_flight,
+                    device_id: device.device_id.clone(),
+                    set: in_flight_set,
                     snap: Arc::clone(&snap),
                 };
-                let _conn_guard = lock_arc.lock().await;
-                if let Some(mut prev) = stream_slot.lock().ok().and_then(|mut g| g.take()) {
-                    bridge.set_active_meta(None);
-                    prev.close().await;
-                }
+
+                let bridge = Arc::new(StreamBridge::new());
                 let name = device.hostname.clone();
                 let bridge_frame = Arc::clone(&bridge);
                 let frame_sink: fluxdesk_core::DecodedFrameSink =
@@ -435,7 +478,7 @@ async fn dispatch_command(
                             game_mode,
                             scale_mode,
                             sharpen,
-                            route_label,
+                            route_label: route_label.clone(),
                             input_tx: session.input_tx.clone(),
                             ctrl_cmd_tx: session.ctrl_cmd_tx.clone(),
                             hud_stats: Arc::clone(&session.hud_stats),
@@ -443,12 +486,25 @@ async fn dispatch_command(
                             audio_muted: Arc::clone(&session.audio_muted),
                             clipboard_enabled: Arc::clone(&session.clipboard_enabled),
                         }));
-                        if let Ok(mut g) = stream_slot.lock() {
-                            *g = Some(session);
+                        if let Ok(mut map) = bridges_map.lock() {
+                            map.insert(session_id.clone(), bridge);
                         }
+                        if let Ok(mut g) = streams_map.lock() {
+                            g.insert(session_id.clone(), session);
+                        }
+                        info!(
+                            target: LOG_SESSION,
+                            "remote session established: host={} session_id={} {:?} {}x{}@{} route={}",
+                            name, session_id, codec, w, h, fps, route_label
+                        );
                         if let Ok(mut s) = snap.lock() {
-                            s.active_stream_device = Some(name.clone());
-                            s.active_stream_session_id = Some(session_id);
+                            s.active_streams.retain(|a| a.session_id != session_id);
+                            s.active_streams.push(ActiveStreamSummary {
+                                session_id,
+                                device_id: device.device_id.clone(),
+                                hostname: name.clone(),
+                                route_label,
+                            });
                             s.last_error = None;
                             s.status_message = Some(format!(
                                 "已建立会话 {name} ({codec:?} {w}x{h}@{fps})"
@@ -457,25 +513,68 @@ async fn dispatch_command(
                         }
                     }
                     Err(e) => {
-                        error!("connect failed: {e:#}");
+                        error!(target: LOG_SESSION, "connect failed for {name}: {e:#}");
                         set_error(&snap, format!("连接 {name} 失败: {e:#}"));
                     }
                 }
             });
         }
-        BackendCommand::DisconnectStream => {
-            let prev = active_stream.lock().ok().and_then(|mut g| g.take());
-            stream_bridge.set_active_meta(None);
+        BackendCommand::DisconnectStream { session_id } => {
+            let prev = active_streams
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&session_id));
+            if let Ok(mut map) = stream_bridges.lock() {
+                if let Some(bridge) = map.remove(&session_id) {
+                    bridge.set_active_meta(None);
+                }
+            }
+            let host_name = prev.as_ref().map(|s| s.device_name.clone());
             if let Ok(mut s) = snapshot.lock() {
-                s.active_stream_device = None;
-                s.active_stream_session_id = None;
-                s.status_message = Some("已断开远程串流会话".to_string());
+                s.active_streams.retain(|a| a.session_id != session_id);
+                s.status_message = Some(match host_name {
+                    Some(n) => format!("已断开与 {n} 的远程会话"),
+                    None => "已断开远程串流会话".to_string(),
+                });
                 s.revision = s.revision.wrapping_add(1);
             }
             if let Some(mut session) = prev {
+                info!(
+                    target: LOG_SESSION,
+                    "disconnecting remote session: host={} session_id={}",
+                    session.device_name, session_id
+                );
                 tokio::spawn(async move {
                     session.close().await;
                 });
+            }
+        }
+        BackendCommand::DisconnectAllStreams => {
+            let sessions: Vec<ActiveStreamSession> = active_streams
+                .lock()
+                .ok()
+                .map(|mut g| g.drain().map(|(_, s)| s).collect())
+                .unwrap_or_default();
+            if let Ok(mut map) = stream_bridges.lock() {
+                for (_, bridge) in map.drain() {
+                    bridge.set_active_meta(None);
+                }
+            }
+            if let Ok(mut s) = snapshot.lock() {
+                s.active_streams.clear();
+                s.status_message = Some("已断开全部远程会话".to_string());
+                s.revision = s.revision.wrapping_add(1);
+            }
+            tokio::spawn(async move {
+                for mut session in sessions {
+                    session.close().await;
+                }
+            });
+        }
+        BackendCommand::DisconnectIncomingHost => {
+            let eng = engine.read().await;
+            if eng.disconnect_active_host_session() {
+                set_status(snapshot, "已断开当前远端控制");
             }
         }
         BackendCommand::PairDevice(device) => {
@@ -504,7 +603,10 @@ async fn dispatch_command(
                 s.pending_pair = None;
                 s.revision = s.revision.wrapping_add(1);
             }
-            info!("responded to pair request {request_id}: approved={approved}");
+            info!(
+                target: LOG_SESSION,
+                "responded to pair request {request_id}: approved={approved}"
+            );
         }
         BackendCommand::SendFile { device, path } => {
             let eng_arc = Arc::clone(engine);
@@ -517,10 +619,17 @@ async fn dispatch_command(
                     eng.send_file(&device, &path).await
                 };
                 match res {
-                    Ok(rec) => set_status(
-                        &snap,
-                        format!("{} 已发送至 {name} (SHA256 已校验)", rec.file_name),
-                    ),
+                    Ok(rec) => {
+                        info!(
+                            target: LOG_TRANSFER,
+                            "file sent to {name}: {} ({} bytes)",
+                            rec.file_name, rec.total_bytes
+                        );
+                        set_status(
+                            &snap,
+                            format!("{} 已发送至 {name} (SHA256 已校验)", rec.file_name),
+                        );
+                    }
                     Err(e) => set_error(&snap, format!("发送文件失败: {e}")),
                 }
             });
@@ -561,6 +670,20 @@ async fn dispatch_command(
                 Err(e) => set_error(&snap_err, format!("打开系统设置失败: {e}")),
             }
         }
+        BackendCommand::OpenLogsDir => {
+            let snap_err = Arc::clone(snapshot);
+            let log_dir = current_log_dir();
+            let res = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(&log_dir);
+                open_file(&log_dir)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => set_error(&snap_err, format!("打开日志目录失败: {e}")),
+                Err(e) => set_error(&snap_err, format!("打开日志目录失败: {e}")),
+            }
+        }
         BackendCommand::Shutdown(_) => {}
     }
 }
@@ -583,6 +706,7 @@ fn apply_engine_event(snapshot: &Arc<Mutex<UiSnapshot>>, evt: EngineEvent) {
             EngineEvent::PairApprovalNeeded(req) => s.pending_pair = Some(req),
             EngineEvent::TransferUpdated(rec) => upsert_transfer(&mut s.transfers, rec),
             EngineEvent::StatusMessage(msg) => s.status_message = Some(msg),
+            EngineEvent::HostSessionChanged(info) => s.incoming_host_session = info,
         }
         s.revision = s.revision.wrapping_add(1);
     }
@@ -591,159 +715,204 @@ fn apply_engine_event(snapshot: &Arc<Mutex<UiSnapshot>>, evt: EngineEvent) {
 fn route_kind_label(route: RouteKind) -> String {
     match route {
         RouteKind::LanDirect => "LAN 直连".to_string(),
+        RouteKind::DirectUdpP2p => "UDP P2P 直连".to_string(),
         RouteKind::EasyTierP2p => "EasyTier P2P".to_string(),
         RouteKind::EasyTierRelay => "EasyTier Relay".to_string(),
         RouteKind::Offline => "离线".to_string(),
     }
 }
 
-/// Monitor live EasyTier route state for the active session:
+/// Monitor live EasyTier route state for all active sessions:
 /// 1) Transparently refresh Relay -> P2P route label when EasyTier NAT punching succeeds;
 /// 2) Trigger Make-Before-Break promotion from EasyTier to LAN Direct when mDNS discovers a LAN IP.
-fn reconcile_active_stream_route(
+fn reconcile_active_stream_routes(
     engine: &Arc<RwLock<FluxDeskEngine>>,
-    active_stream: &Arc<Mutex<Option<ActiveStreamSession>>>,
+    active_streams: &Arc<Mutex<HashMap<String, ActiveStreamSession>>>,
     snapshot: &Arc<Mutex<UiSnapshot>>,
-    stream_bridge: &Arc<StreamBridge>,
-    promoting_lan: &Arc<std::sync::atomic::AtomicBool>,
+    stream_bridges: &Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
+    promoting_sessions: &Arc<Mutex<HashSet<String>>>,
 ) {
     let (devices, allow_lan) = {
         let Ok(s) = snapshot.lock() else { return; };
         (s.devices.clone(), s.config.host.transport_mode != TransportMode::EasyTierUdp)
     };
 
-    let promote_candidate = {
-        let Ok(mut g) = active_stream.lock() else { return; };
-        let Some(sess) = g.as_mut() else { return; };
-        if !sess.endpoint.is_wan_tunnel {
-            return;
-        }
-        let matching = devices
-            .iter()
-            .find(|d| d.device_id == sess.device_id || d.hostname == sess.device_name);
-        let Some(dev) = matching else { return; };
+    let mut promote_candidates = Vec::new();
+    let mut updated_route_labels: Vec<(String, String)> = Vec::new();
 
-        if matches!(dev.route, RouteKind::EasyTierP2p | RouteKind::EasyTierRelay)
-            && dev.route != sess.endpoint.route
-        {
-            sess.update_observed_route(dev.route);
-        }
+    if let Ok(mut map) = active_streams.lock() {
+        for (sid, sess) in map.iter_mut() {
+            if !sess.endpoint.is_wan_tunnel {
+                continue;
+            }
+            let Some(dev) = devices
+                .iter()
+                .find(|d| d.device_id == sess.device_id || d.hostname == sess.device_name)
+            else {
+                continue;
+            };
 
-        if allow_lan {
-            dev.lan_ipv4.clone().map(|lan_ip| {
-                (
-                    dev.clone(),
-                    lan_ip,
-                    sess.session_id.clone(),
-                    sess.is_audio_muted(),
-                    sess.is_clipboard_enabled(),
-                )
-            })
-        } else {
-            None
-        }
-    };
+            if matches!(dev.route, RouteKind::EasyTierP2p | RouteKind::EasyTierRelay)
+                && dev.route != sess.endpoint.route
+            {
+                sess.update_observed_route(dev.route);
+                updated_route_labels.push((sid.clone(), route_kind_label(dev.route)));
+            }
 
-    let Some((dev, lan_ip, session_id, prev_muted, prev_clip_enabled)) = promote_candidate else {
-        return;
-    };
-    if promoting_lan
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Relaxed,
-        )
-        .is_err()
-    {
-        return;
+            if allow_lan {
+                if let Some(lan_ip) = dev.lan_ipv4.clone() {
+                    promote_candidates.push((
+                        sid.clone(),
+                        dev.clone(),
+                        lan_ip,
+                        sess.session_id.clone(),
+                        sess.is_audio_muted(),
+                        sess.is_clipboard_enabled(),
+                    ));
+                }
+            }
+        }
     }
 
-    let eng_arc = Arc::clone(engine);
-    let stream_slot = Arc::clone(active_stream);
-    let bridge = Arc::clone(stream_bridge);
-    let snap = Arc::clone(snapshot);
-    let flag = Arc::clone(promoting_lan);
-    tokio::spawn(async move {
-        let bridge_frame = Arc::clone(&bridge);
-        let frame_sink: fluxdesk_core::DecodedFrameSink =
-            Arc::new(move |frame| bridge_frame.emit_frame(&frame));
-        let bridge_cursor = Arc::clone(&bridge);
-        let cursor_sink: fluxdesk_core::CursorShapeSink = Arc::new(move |shape| {
-            bridge_cursor.emit_cursor(shape);
-        });
-        let promoted = {
-            let eng = eng_arc.read().await;
-            eng.promote_device_to_lan(&dev, &lan_ip, &session_id, frame_sink, cursor_sink)
-                .await
-        };
-        if let Ok(new_session) = promoted {
-            new_session.set_audio_muted(prev_muted);
-            new_session.set_clipboard_enabled(prev_clip_enabled);
-            let prev_game_mode = bridge
-                .active_meta()
-                .map(|m| m.game_mode)
-                .unwrap_or(false);
-            bridge.set_active_meta(Some(ActiveStreamMeta {
-                session_id: new_session.session_id.clone(),
-                device: dev.clone(),
-                negotiated: new_session.negotiated.clone(),
-                remote_os: new_session.remote_os,
-                remote_displays: new_session.remote_displays.clone(),
-                remote_virtual_display_supported: new_session.remote_virtual_display_supported,
-                remote_privacy_supported: new_session.remote_privacy_supported,
-                remote_display_match_supported: new_session.remote_display_match_supported,
-                supports_yuv444: new_session.supports_yuv444,
-                game_mode: prev_game_mode,
-                scale_mode: bridge.scale_mode(),
-                sharpen: bridge.sharpen(),
-                route_label: route_kind_label(new_session.endpoint.route),
-                input_tx: new_session.input_tx.clone(),
-                ctrl_cmd_tx: new_session.ctrl_cmd_tx.clone(),
-                hud_stats: Arc::clone(&new_session.hud_stats),
-                ui_state: new_session.ui_state.clone(),
-                audio_muted: Arc::clone(&new_session.audio_muted),
-                clipboard_enabled: Arc::clone(&new_session.clipboard_enabled),
-            }));
-            // Atomic swap drops the old EasyTier session & tears down its UDP port-forward.
-            if let Ok(mut g) = stream_slot.lock() {
-                *g = Some(new_session);
+    if !updated_route_labels.is_empty() {
+        if let Ok(mut s) = snapshot.lock() {
+            for (sid, label) in updated_route_labels {
+                if let Some(entry) = s.active_streams.iter_mut().find(|a| a.session_id == sid) {
+                    entry.route_label = label;
+                }
             }
-            set_status(&snap, format!("{} 已无感切换至 LAN 直连", dev.hostname));
+            s.revision = s.revision.wrapping_add(1);
         }
-        flag.store(false, std::sync::atomic::Ordering::Release);
-    });
+    }
+
+    for (sid, dev, lan_ip, session_id, prev_muted, prev_clip_enabled) in promote_candidates {
+        let already = promoting_sessions
+            .lock()
+            .ok()
+            .map(|mut set| !set.insert(sid.clone()))
+            .unwrap_or(true);
+        if already {
+            continue;
+        }
+        let Some(bridge) = stream_bridges
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&sid).cloned())
+        else {
+            if let Ok(mut set) = promoting_sessions.lock() {
+                set.remove(&sid);
+            }
+            continue;
+        };
+
+        let eng_arc = Arc::clone(engine);
+        let streams_map = Arc::clone(active_streams);
+        let snap = Arc::clone(snapshot);
+        let promo_set = Arc::clone(promoting_sessions);
+        tokio::spawn(async move {
+            let bridge_frame = Arc::clone(&bridge);
+            let frame_sink: fluxdesk_core::DecodedFrameSink =
+                Arc::new(move |frame| bridge_frame.emit_frame(&frame));
+            let bridge_cursor = Arc::clone(&bridge);
+            let cursor_sink: fluxdesk_core::CursorShapeSink = Arc::new(move |shape| {
+                bridge_cursor.emit_cursor(shape);
+            });
+            let promoted = {
+                let eng = eng_arc.read().await;
+                eng.promote_device_to_lan(&dev, &lan_ip, &session_id, frame_sink, cursor_sink)
+                    .await
+            };
+            if let Ok(new_session) = promoted {
+                new_session.set_audio_muted(prev_muted);
+                new_session.set_clipboard_enabled(prev_clip_enabled);
+                let prev_game_mode = bridge
+                    .active_meta()
+                    .map(|m| m.game_mode)
+                    .unwrap_or(false);
+                let new_route_label = route_kind_label(new_session.endpoint.route);
+                bridge.set_active_meta(Some(ActiveStreamMeta {
+                    session_id: sid.clone(),
+                    device: dev.clone(),
+                    negotiated: new_session.negotiated.clone(),
+                    remote_os: new_session.remote_os,
+                    remote_displays: new_session.remote_displays.clone(),
+                    remote_virtual_display_supported: new_session.remote_virtual_display_supported,
+                    remote_privacy_supported: new_session.remote_privacy_supported,
+                    remote_display_match_supported: new_session.remote_display_match_supported,
+                    supports_yuv444: new_session.supports_yuv444,
+                    game_mode: prev_game_mode,
+                    scale_mode: bridge.scale_mode(),
+                    sharpen: bridge.sharpen(),
+                    route_label: new_route_label.clone(),
+                    input_tx: new_session.input_tx.clone(),
+                    ctrl_cmd_tx: new_session.ctrl_cmd_tx.clone(),
+                    hud_stats: Arc::clone(&new_session.hud_stats),
+                    ui_state: new_session.ui_state.clone(),
+                    audio_muted: Arc::clone(&new_session.audio_muted),
+                    clipboard_enabled: Arc::clone(&new_session.clipboard_enabled),
+                }));
+                if let Ok(mut map) = streams_map.lock() {
+                    map.insert(sid.clone(), new_session);
+                }
+                info!(
+                    target: LOG_NETWORK,
+                    "promoted session {} ({}) to LAN Direct ({})",
+                    sid, dev.hostname, lan_ip
+                );
+                if let Ok(mut s) = snap.lock() {
+                    if let Some(entry) = s.active_streams.iter_mut().find(|a| a.session_id == sid) {
+                        entry.route_label = new_route_label;
+                    }
+                    s.last_error = None;
+                    s.status_message = Some(format!("{} 已无感切换至 LAN 直连", dev.hostname));
+                    s.revision = s.revision.wrapping_add(1);
+                }
+            }
+            if let Ok(mut set) = promo_set.lock() {
+                set.remove(&sid);
+            }
+        });
+    }
 }
 
-fn poll_active_stream(
-    active_stream: &Arc<Mutex<Option<ActiveStreamSession>>>,
+fn poll_active_streams(
+    active_streams: &Arc<Mutex<HashMap<String, ActiveStreamSession>>>,
     snapshot: &Arc<Mutex<UiSnapshot>>,
-    stream_bridge: &Arc<StreamBridge>,
+    stream_bridges: &Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
 ) {
-    let exited = active_stream
-        .lock()
-        .ok()
-        .map(|mut guard| {
-            if guard
-                .as_mut()
-                .map(ActiveStreamSession::has_exited)
-                .unwrap_or(false)
-            {
-                *guard = None;
-                true
-            } else {
-                false
+    let mut exited_sessions: Vec<(String, String)> = Vec::new();
+    if let Ok(mut guard) = active_streams.lock() {
+        let dead_ids: Vec<String> = guard
+            .iter_mut()
+            .filter_map(|(sid, sess)| sess.has_exited().then(|| sid.clone()))
+            .collect();
+        for sid in dead_ids {
+            if let Some(sess) = guard.remove(&sid) {
+                exited_sessions.push((sid, sess.device_name.clone()));
             }
-        })
-        .unwrap_or(false);
+        }
+    }
 
-    if exited {
-        warn!("active stream session ended; closing viewport");
-        stream_bridge.set_active_meta(None);
+    if !exited_sessions.is_empty() {
+        for (sid, name) in &exited_sessions {
+            warn!(
+                target: LOG_SESSION,
+                "active stream session ended: host={} session_id={}",
+                name, sid
+            );
+            if let Ok(mut map) = stream_bridges.lock() {
+                if let Some(bridge) = map.remove(sid) {
+                    bridge.set_active_meta(None);
+                }
+            }
+        }
         if let Ok(mut s) = snapshot.lock() {
-            s.active_stream_device = None;
-            s.active_stream_session_id = None;
-            s.status_message = Some("串流会话已结束".to_string());
+            for (sid, _) in &exited_sessions {
+                s.active_streams.retain(|a| &a.session_id != sid);
+            }
+            if let Some((_, last_name)) = exited_sessions.last() {
+                s.status_message = Some(format!("{last_name} 串流会话已结束"));
+            }
             s.revision = s.revision.wrapping_add(1);
         }
     }

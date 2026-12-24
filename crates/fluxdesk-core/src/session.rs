@@ -114,14 +114,17 @@ impl ActiveStreamSession {
         }
     }
 
-    /// Update displayed route transparently when EasyTier upgrades Relay -> P2P.
+    /// Update displayed route transparently when EasyTier upgrades Relay -> P2P,
+    /// without clobbering an already-active native direct UDP P2P hot-upgrade.
     pub fn update_observed_route(&mut self, route: RouteKind) {
         if self.endpoint.is_wan_tunnel
             && matches!(route, RouteKind::EasyTierP2p | RouteKind::EasyTierRelay)
         {
             self.endpoint.route = route;
             if let Ok(mut hud) = self.hud_stats.lock() {
-                hud.route = Some(route);
+                if hud.route != Some(RouteKind::DirectUdpP2p) {
+                    hud.route = Some(route);
+                }
             }
         }
     }
@@ -376,6 +379,7 @@ pub async fn start_stream_session(
     client_params.clipboard_enabled = Arc::clone(&clipboard_enabled);
     client_params.clipboard_shared_hash = clipboard_shared_hash;
     client_params.initial_compat_mode = cfg.host.compat_mode;
+    client_params.stun_servers = cfg.host.stun_servers.clone();
     let media_task = spawn_client_media_pipeline(
         control_session,
         media_channel,
@@ -583,6 +587,7 @@ pub async fn promote_stream_to_lan(
     client_params.clipboard_enabled = Arc::clone(&clipboard_enabled);
     client_params.clipboard_shared_hash = clipboard_shared_hash;
     client_params.initial_compat_mode = cfg.host.compat_mode;
+    client_params.stun_servers = cfg.host.stun_servers.clone();
     let media_task = spawn_client_media_pipeline(
         control_session,
         media_channel,

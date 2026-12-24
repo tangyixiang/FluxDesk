@@ -468,4 +468,10 @@ pub enum ControlMessage {
         ok: bool,
         reason: Option<String>,
     },
+    /// Exchange candidate public/local UDP endpoints (`ip:port`) for direct NAT hole punching
+    /// so media traffic can bypass EasyTier port-forwarding tunnels once punched.
+    UdpPunchOffer {
+        session_id: String,
+        candidates: Vec<String>,
+    },
 }

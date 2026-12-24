@@ -291,18 +291,23 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         ctx->color_trc = AVCOL_TRC_BT709;
     }
 
+    double pixels_per_sec = (double)cfg->width * (double)cfg->height * (double)fps;
+    double bpp = pixels_per_sec > 0.0 ? ((double)cfg->bitrate_bps / pixels_per_sec) : 0.10;
+
     switch (cfg->backend) {
     case FF_BACKEND_NVENC:
         if (backend_variant == 0) {
-            av_opt_set(ctx->priv_data, "preset", "p3", 0);
+            int init_qp = (bpp >= 0.22) ? 15 : (bpp >= 0.14) ? 18 : (bpp >= 0.08) ? 22 : 25;
+            int max_qp  = (bpp >= 0.22) ? 24 : (bpp >= 0.14) ? 28 : (bpp >= 0.08) ? 32 : 36;
+            av_opt_set(ctx->priv_data, "preset", (bpp >= 0.14) ? "p4" : "p3", 0);
             av_opt_set(ctx->priv_data, "tune", "ll", 0);
             av_opt_set(ctx->priv_data, "rc", "vbr", 0);
             av_opt_set_int(ctx->priv_data, "spatial-aq", 1, 0);
-            av_opt_set_int(ctx->priv_data, "aq-strength", 6, 0);
-            av_opt_set_int(ctx->priv_data, "init_qpI", 24, 0);
-            av_opt_set_int(ctx->priv_data, "init_qpP", 24, 0);
-            ctx->qmin = 10;
-            ctx->qmax = 33;
+            av_opt_set_int(ctx->priv_data, "aq-strength", (bpp >= 0.14) ? 8 : 6, 0);
+            av_opt_set_int(ctx->priv_data, "init_qpI", init_qp, 0);
+            av_opt_set_int(ctx->priv_data, "init_qpP", init_qp, 0);
+            ctx->qmin = 8;
+            ctx->qmax = max_qp;
         } else {
             av_opt_set(ctx->priv_data, "preset", "p1", 0);
             av_opt_set(ctx->priv_data, "tune", "ull", 0);
@@ -323,7 +328,7 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     case FF_BACKEND_AMF:
         if (backend_variant == 0) {
             av_opt_set(ctx->priv_data, "usage", "lowlatency", 0);
-            av_opt_set(ctx->priv_data, "quality", "balanced", 0);
+            av_opt_set(ctx->priv_data, "quality", (bpp >= 0.14) ? "quality" : "balanced", 0);
             av_opt_set(ctx->priv_data, "rc", "vbr_peak", 0);
         } else {
             av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);

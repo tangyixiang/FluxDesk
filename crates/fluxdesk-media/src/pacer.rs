@@ -12,23 +12,19 @@ pub enum PacerPriority {
     Video,
 }
 
-#[derive(Debug, Clone)]
-struct QueuedVideoPacket {
-    is_keyframe: bool,
-    bytes: Vec<u8>,
-}
-
 /// Frame-aware microsecond-smooth packet pacer preventing UDP microbursts from overflowing
 /// Wi-Fi, router, or EasyTier tunnel queues.
 pub struct MediaPacer {
+    target_bitrate_kbps: u32,
     target_bytes_per_sec: f64,
     burst_budget_bytes: f64,
     max_burst_bytes: f64,
     bypass_pacing: bool,
+    wan_mode: bool,
     last_refill: Instant,
     urgent: VecDeque<Vec<u8>>,
     retransmit: VecDeque<Vec<u8>>,
-    video: VecDeque<QueuedVideoPacket>,
+    video: VecDeque<Vec<u8>>,
     queued_video_bytes: usize,
     max_video_packets: usize,
 }
@@ -36,10 +32,12 @@ pub struct MediaPacer {
 impl MediaPacer {
     pub fn new(initial_bitrate_kbps: u32, now: Instant) -> Self {
         let mut pacer = Self {
+            target_bitrate_kbps: initial_bitrate_kbps.max(2_000),
             target_bytes_per_sec: 1.0,
             burst_budget_bytes: 0.0,
             max_burst_bytes: 16_000.0,
             bypass_pacing: false,
+            wan_mode: false,
             last_refill: now,
             urgent: VecDeque::with_capacity(64),
             retransmit: VecDeque::with_capacity(128),
@@ -58,14 +56,28 @@ impl MediaPacer {
         self.bypass_pacing = bypass;
     }
 
-    /// Update pacing rate with 1.8x pacing headroom (WebRTC-style burst smoothing) so 2K
-    /// keyframes drain briskly without stalling subsequent frames or flooding WAN queues.
+    /// Tighten pacing headroom and burst window on WAN / EasyTier tunnel paths so large
+    /// high-bitrate IDR keyframes do not overflow intermediate UDP queues.
+    pub fn set_wan_mode(&mut self, is_wan: bool) {
+        self.wan_mode = is_wan;
+        let kbps = self.target_bitrate_kbps;
+        self.set_target_bitrate_kbps(kbps);
+        self.burst_budget_bytes = self.burst_budget_bytes.min(self.max_burst_bytes);
+    }
+
+    /// Update pacing rate with WebRTC-style burst smoothing so keyframes drain briskly
+    /// without stalling subsequent frames or flooding WAN/EasyTier tunnel queues.
     pub fn set_target_bitrate_kbps(&mut self, bitrate_kbps: u32) {
-        let kbps = f64::from(bitrate_kbps.max(2_000));
-        self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * 1.8;
-        // 5ms pacing window (~16-64 KB) avoids Windows timer quantization stalls
-        // while still smoothing large WAN/EasyTier keyframes across multiple bursts.
-        self.max_burst_bytes = (self.target_bytes_per_sec * 0.005).clamp(16_000.0, 64_000.0);
+        let clamped_kbps = bitrate_kbps.max(2_000);
+        self.target_bitrate_kbps = clamped_kbps;
+        let kbps = f64::from(clamped_kbps);
+        let headroom = if self.wan_mode { 1.25 } else { 1.8 };
+        self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * headroom;
+        self.max_burst_bytes = if self.wan_mode {
+            (self.target_bytes_per_sec * 0.0025).clamp(8_000.0, 16_000.0)
+        } else {
+            (self.target_bytes_per_sec * 0.005).clamp(16_000.0, 64_000.0)
+        };
     }
 
     pub fn push_urgent(&mut self, packet: Vec<u8>) {
@@ -84,24 +96,22 @@ impl MediaPacer {
 
     /// Enqueue a complete encoded video frame's shards.
     /// Frame-aware queue management:
-    /// - A new keyframe atomically drops any queued stale P-frames so the IDR is never stuck behind them.
+    /// - A new keyframe atomically replaces any queued stale frames (including an unfinished older
+    ///   keyframe) so PLI-triggered IDRs never pile up back-to-back and congest WAN tunnels.
     /// - Never drops an already-encoded P-frame out of an active GOP (which would break the
     ///   reference chain of every subsequent P-frame and trigger an IDR storm). Backpressure is
     ///   enforced before encoding via `estimated_video_drain_ms()`.
     pub fn push_video_frame(&mut self, _frame_id: u32, is_keyframe: bool, shards: Vec<Vec<u8>>) {
         if is_keyframe {
-            self.video.retain(|p| p.is_keyframe);
-            self.queued_video_bytes = self.video.iter().map(|p| p.bytes.len()).sum();
+            self.video.clear();
+            self.queued_video_bytes = 0;
         }
         for bytes in shards {
             if self.video.len() >= self.max_video_packets {
                 break;
             }
             self.queued_video_bytes = self.queued_video_bytes.saturating_add(bytes.len());
-            self.video.push_back(QueuedVideoPacket {
-                is_keyframe,
-                bytes,
-            });
+            self.video.push_back(bytes);
         }
     }
 
@@ -149,12 +159,12 @@ impl MediaPacer {
             return Some(pkt);
         }
         if self.bypass_pacing || self.burst_budget_bytes >= 0.0 {
-            if let Some(pkt) = self.video.pop_front() {
-                self.queued_video_bytes = self.queued_video_bytes.saturating_sub(pkt.bytes.len());
+            if let Some(bytes) = self.video.pop_front() {
+                self.queued_video_bytes = self.queued_video_bytes.saturating_sub(bytes.len());
                 if !self.bypass_pacing {
-                    self.burst_budget_bytes -= pkt.bytes.len() as f64;
+                    self.burst_budget_bytes -= bytes.len() as f64;
                 }
-                return Some(pkt.bytes);
+                return Some(bytes);
             }
         }
         None
@@ -209,5 +219,21 @@ mod tests {
         // All 150 + 8 packets must remain intact (zero middle P-frame amputations).
         assert_eq!(pacer.video_queue_len(), 158);
         assert!(pacer.estimated_video_drain_ms() > 50);
+    }
+
+    #[test]
+    fn pacer_replaces_stale_keyframe_and_caps_wan_burst() {
+        let t0 = Instant::now();
+        let mut pacer = MediaPacer::new(45_000, t0);
+        pacer.set_wan_mode(true);
+        assert!(pacer.max_burst_bytes <= 16_000.0);
+
+        pacer.push_video_frame(1, true, vec![vec![1u8; 1000]; 300]);
+        assert_eq!(pacer.video_queue_len(), 300);
+
+        pacer.push_video_frame(2, true, vec![vec![2u8; 1000]; 120]);
+        assert_eq!(pacer.video_queue_len(), 120);
+        let first = pacer.pop_due(t0).unwrap();
+        assert_eq!(first[0], 2);
     }
 }

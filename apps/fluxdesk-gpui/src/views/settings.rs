@@ -475,6 +475,62 @@ fn render_system_checks(snap: &UiSnapshot, cx: &mut Context<FluxDeskApp>) -> imp
                         }),
                 ),
         )
+        // Logs & Diagnostics
+        .child(
+            panel()
+                .gap(px(10.0))
+                .child(panel_title("日志与诊断"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme::text_secondary())
+                                        .child("日志按 [DISPLAY] / [NETWORK] / [INPUT] / [AUDIO] / [SESSION] 分类记录"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme::text_muted())
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(fluxdesk_platform::current_log_dir().display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("open-logs-dir-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(theme::bg_surface())
+                                .border_1()
+                                .border_color(theme::border())
+                                .hover(|s| s.bg(theme::bg_surface_hover()))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.backend.send(BackendCommand::OpenLogsDir);
+                                    cx.notify();
+                                }))
+                                .child("打开日志目录"),
+                        ),
+                ),
+        )
 }
 
 fn host_toggle_row(

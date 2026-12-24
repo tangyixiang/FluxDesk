@@ -105,6 +105,10 @@ pub struct HostConfig {
     /// Default compatibility/software mode toggle (skips Tier 1/2 hardware links when enabled).
     #[serde(default)]
     pub compat_mode: bool,
+    /// Optional custom STUN servers (`host:port`) for direct UDP P2P hole punching.
+    /// When empty, built-in low-latency public STUN endpoints are used automatically.
+    #[serde(default)]
+    pub stun_servers: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -122,6 +126,7 @@ impl Default for HostConfig {
             enable_privacy_screen: false,
             use_system_service: false,
             compat_mode: false,
+            stun_servers: Vec::new(),
         }
     }
 }

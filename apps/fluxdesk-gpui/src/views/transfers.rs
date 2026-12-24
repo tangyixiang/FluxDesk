@@ -15,10 +15,15 @@ pub fn render_transfers(
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
     let clip_enabled = snap.config.stream_defaults.clipboard_sync;
-    let active_device = snap
-        .active_stream_device
-        .as_deref()
-        .unwrap_or("暂无活动会话");
+    let active_device = if snap.active_streams.is_empty() {
+        "暂无活动会话".to_string()
+    } else {
+        snap.active_streams
+            .iter()
+            .map(|s| s.hostname.as_str())
+            .collect::<Vec<_>>()
+            .join("、")
+    };
 
     let selected_device = app
         .drafts

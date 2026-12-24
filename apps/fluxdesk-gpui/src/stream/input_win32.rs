@@ -240,6 +240,15 @@ mod win32_impl {
         }
         let _ = register_mouse_raw_input(hwnd, false);
 
+        let (removed, no_remaining) = subclasses()
+            .lock()
+            .ok()
+            .map(|mut map| {
+                let r = map.remove(&hwnd_isize);
+                (r, map.is_empty())
+            })
+            .unwrap_or((None, true));
+
         if ACTIVE_HOOK_HWND.load(Ordering::Relaxed) == hwnd_isize {
             ACTIVE_HOOK_HWND.store(0, Ordering::Relaxed);
             for slot in &INTERCEPTED_VKS {
@@ -248,6 +257,8 @@ mod win32_impl {
             if let Ok(mut slot) = hook_bridge_slot().lock() {
                 *slot = None;
             }
+        }
+        if no_remaining {
             let hh = LL_HOOK_HANDLE.swap(0, Ordering::Relaxed);
             if hh != 0 {
                 unsafe {
@@ -256,7 +267,6 @@ mod win32_impl {
             }
         }
 
-        let removed = subclasses().lock().ok().and_then(|mut map| map.remove(&hwnd_isize));
         if let Some(entry) = removed {
             entry.bridge.stream_hwnd.store(0, Ordering::Relaxed);
             entry

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum RouteKind {
     LanDirect,
+    DirectUdpP2p,
     EasyTierP2p,
     EasyTierRelay,
     Offline,

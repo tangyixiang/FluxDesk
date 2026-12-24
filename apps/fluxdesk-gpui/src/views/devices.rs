@@ -452,6 +452,12 @@ fn render_device_card(
             theme::green_soft(),
             theme::green_text(),
         ),
+        RouteKind::DirectUdpP2p => (
+            format!("P2P 直连{lat_suffix}"),
+            theme::green(),
+            theme::green_soft(),
+            theme::green_text(),
+        ),
         RouteKind::EasyTierP2p => (
             format!("直连{lat_suffix}"),
             theme::green(),
@@ -488,6 +494,11 @@ fn render_device_card(
     let loss_hint = device.loss_rate.clone();
 
     let has_custom_preset = snap.config.device_presets.contains_key(&device.device_id);
+    let active_session = snap
+        .active_streams
+        .iter()
+        .find(|s| s.device_id == device.device_id);
+    let active_sid = active_session.map(|s| s.session_id.clone());
     let dev_connect = device.clone();
     let dev_transfer = device.clone();
     let dev_preset = device.clone();
@@ -497,7 +508,11 @@ fn render_device_card(
         .min_w_0()
         .bg(theme::bg_surface())
         .border_1()
-        .border_color(theme::border())
+        .border_color(if active_sid.is_some() {
+            theme::green()
+        } else {
+            theme::border()
+        })
         .rounded(px(12.0))
         .p(px(16.0))
         .flex()
@@ -579,7 +594,20 @@ fn render_device_card(
                 .text_color(theme::text_secondary())
                 .child(os_label)
                 .child(port_hint)
-                .when_some(loss_hint, |el, loss| el.child(format!("丢包 {loss}"))),
+                .when_some(loss_hint, |el, loss| el.child(format!("丢包 {loss}")))
+                .when(active_sid.is_some(), |el| {
+                    el.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded(px(99.0))
+                            .bg(theme::green_soft())
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::green_text())
+                            .child("远控中"),
+                    )
+                }),
         )
         .child(
             div()
@@ -587,9 +615,10 @@ fn render_device_card(
                 .items_center()
                 .gap(px(8.0))
                 .child({
-                    let is_this_connecting = snap.connecting_device_id.as_deref()
-                        == Some(device.device_id.as_str());
-                    let any_connecting = snap.connecting_device_id.is_some();
+                    let is_this_connecting = snap
+                        .connecting_device_ids
+                        .iter()
+                        .any(|id| id == &device.device_id);
                     let mut btn = div()
                         .id(("connect-btn", global_idx))
                         .flex_1()
@@ -600,7 +629,18 @@ fn render_device_card(
                         .justify_center()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM);
-                    if offline {
+                    if let Some(sid) = active_sid.clone() {
+                        btn = btn
+                            .cursor_pointer()
+                            .bg(theme::green())
+                            .hover(|s| s.opacity(0.9))
+                            .text_color(theme::text_on_accent())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_stream_window(&sid, cx);
+                                cx.notify();
+                            }))
+                            .child("唤起窗口");
+                    } else if offline {
                         btn = btn
                             .bg(theme::bg_subtle())
                             .text_color(theme::text_muted())
@@ -610,11 +650,6 @@ fn render_device_card(
                             .bg(theme::accent_soft())
                             .text_color(theme::accent())
                             .child("连接中...");
-                    } else if any_connecting {
-                        btn = btn
-                            .bg(theme::bg_subtle())
-                            .text_color(theme::text_muted())
-                            .child("连接");
                     } else {
                         btn = btn
                             .cursor_pointer()
@@ -631,6 +666,31 @@ fn render_device_card(
                             .child("连接");
                     }
                     btn
+                })
+                .when_some(active_sid.clone(), |el, sid| {
+                    el.child(
+                        div()
+                            .id(("disconnect-btn", global_idx))
+                            .cursor_pointer()
+                            .h(px(34.0))
+                            .px(px(11.0))
+                            .rounded(px(8.0))
+                            .bg(theme::red_soft())
+                            .hover(|s| s.opacity(0.88))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::red_text())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.backend.send(BackendCommand::DisconnectStream {
+                                    session_id: sid.clone(),
+                                });
+                                cx.notify();
+                            }))
+                            .child("断开"),
+                    )
                 })
                 .when(!offline, |el| {
                     el.child(

@@ -50,11 +50,12 @@ const ORB_TUCK_OFFSET: f32 = 14.0;
 const ORB_IDLE_TUCK_MS: u64 = 2500;
 const PANEL_WIDTH: f32 = 308.0;
 const QUALITY_PRESETS: &[(&str, u16, u32)] = &[
-    ("流畅", 30, 15_000),
-    ("高清", 60, 25_000),
-    ("超清", 60, 45_000),
+    ("流畅", 30, 10_000),
+    ("高清", 60, 20_000),
+    ("超清", 60, 40_000),
     ("原画", 120, 60_000),
 ];
+const BITRATE_OPTIONS_MBPS: &[u32] = &[8, 15, 25, 40, 60, 80];
 
 /// Transparent GPUI interactive overlay composited above the native video layer.
 pub struct StreamViewport {
@@ -240,11 +241,11 @@ fn hud_fingerprint(hud: &LiveStreamHudStats) -> (u32, u32, u32, u32, u32, u32, u
 impl StreamViewport {
     pub fn new(
         backend: BackendHandle,
+        bridge: Arc<StreamBridge>,
         meta: ActiveStreamMeta,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let bridge = Arc::clone(&backend.stream_bridge);
         let hwnd_isize = extract_raw_hwnd(window);
         let scale = window.scale_factor();
         let vp = window.viewport_size();
@@ -324,10 +325,13 @@ impl StreamViewport {
         let backend_close = backend.clone();
         let bridge_close = Arc::clone(&bridge);
         let closing_flag = Arc::clone(&window_closing);
+        let session_id_close = meta.session_id.clone();
         window.on_window_should_close(cx, move |_window, _cx| {
             closing_flag.store(true, Ordering::Relaxed);
             bridge_close.detach_renderer();
-            backend_close.send(BackendCommand::DisconnectStream);
+            backend_close.send(BackendCommand::DisconnectStream {
+                session_id: session_id_close.clone(),
+            });
             true
         });
 
@@ -386,6 +390,21 @@ impl StreamViewport {
                             view.ui_state = st;
                             should_notify = true;
                         }
+                    }
+                    if let Some(shot_res) = view.bridge.take_screenshot_result() {
+                        match shot_res {
+                            Ok(path) => {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("screenshot.png");
+                                view.show_notice(format!("截图已保存: {name}"));
+                            }
+                            Err(err) => {
+                                view.show_notice(format!("截图失败: {err}"));
+                            }
+                        }
+                        should_notify = true;
                     }
                     if let Some((_, ts)) = &view.local_notice {
                         if ts.elapsed() >= Duration::from_secs(4) {
@@ -716,6 +735,20 @@ impl StreamViewport {
         self.persist_device_preset();
     }
 
+    fn active_display_max_fps(&self) -> u16 {
+        let displays = self.remote_displays();
+        let active = self
+            .active_display_id
+            .as_deref()
+            .and_then(|id| displays.iter().find(|d| d.id.eq_ignore_ascii_case(id)))
+            .or_else(|| displays.iter().find(|d| d.is_primary))
+            .or_else(|| displays.first());
+        match active.map(|d| d.refresh_hz).unwrap_or(0) {
+            hz if hz >= 30 => u16::try_from(hz).unwrap_or(120),
+            _ => 120,
+        }
+    }
+
     fn apply_quality_preset(&mut self, fps: u16, bitrate_kbps: u32) {
         let width = if self.selected_native_res {
             0
@@ -727,16 +760,106 @@ impl StreamViewport {
         } else {
             self.meta.negotiated.encode_height
         };
-        self.meta.negotiated.fps = fps;
+        let effective_fps = fps.min(self.active_display_max_fps()).max(15);
+        self.meta.negotiated.fps = effective_fps;
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
         self.bridge
             .send_control_cmd(ControlMessage::RequestStreamReconfig {
                 width,
                 height,
-                fps,
+                fps: effective_fps,
                 bitrate_kbps,
             });
+        self.show_notice(format!(
+            "已切换: {}fps · {}Mbps",
+            effective_fps,
+            bitrate_kbps / 1000
+        ));
         self.persist_device_preset();
+    }
+
+    fn apply_bitrate(&mut self, bitrate_kbps: u32) {
+        let clamped = bitrate_kbps.clamp(2_000, 150_000);
+        let width = if self.selected_native_res {
+            0
+        } else {
+            self.meta.negotiated.encode_width
+        };
+        let height = if self.selected_native_res {
+            0
+        } else {
+            self.meta.negotiated.encode_height
+        };
+        let fps = self.meta.negotiated.fps.max(15);
+        self.meta.negotiated.bitrate_kbps = clamped;
+        self.bridge
+            .send_control_cmd(ControlMessage::RequestStreamReconfig {
+                width,
+                height,
+                fps,
+                bitrate_kbps: clamped,
+            });
+        self.show_notice(format!("目标码率已设为 {} Mbps", clamped / 1000));
+        self.persist_device_preset();
+    }
+
+    fn capture_screenshot(&mut self) {
+        let dir = fluxdesk_platform::FluxDeskPaths::discover()
+            .map(|p| p.transfers_dir.join("screenshots"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("fluxdesk-screenshots"));
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let safe_host: String = self
+            .meta
+            .device
+            .hostname
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let path = dir.join(format!("fluxdesk-{safe_host}-{ts}.png"));
+        self.bridge.request_screenshot(path);
+        self.show_notice("正在截取远端画面...");
+    }
+
+    fn send_hid_combo(&self, modifiers_hids: &[u16], key_hid: u16, mod_mask: u8) {
+        self.bridge.flush_mouse_before_action();
+        for &m in modifiers_hids {
+            self.bridge.send_input(InputEvent::Key {
+                hid_usage: m,
+                pressed: true,
+                modifiers: mod_mask,
+            });
+        }
+        self.bridge.send_input(InputEvent::Key {
+            hid_usage: key_hid,
+            pressed: true,
+            modifiers: mod_mask,
+        });
+        self.bridge.send_input(InputEvent::Key {
+            hid_usage: key_hid,
+            pressed: false,
+            modifiers: mod_mask,
+        });
+        for &m in modifiers_hids.iter().rev() {
+            self.bridge.send_input(InputEvent::Key {
+                hid_usage: m,
+                pressed: false,
+                modifiers: 0,
+            });
+        }
+    }
+
+    fn reconnect_session(&self, window: &mut Window) {
+        let dev = self.meta.device.clone();
+        let sid = self.meta.session_id.clone();
+        self.window_closing.store(true, Ordering::Relaxed);
+        self.bridge.detach_renderer();
+        self.backend
+            .send(BackendCommand::DisconnectStream { session_id: sid });
+        self.backend.send(BackendCommand::ConnectDevice {
+            device: dev,
+            preset: None,
+        });
+        window.remove_window();
     }
 
     fn set_match_client_resolution(&mut self, enable: bool, window: &Window) {
@@ -933,7 +1056,9 @@ impl StreamViewport {
     fn disconnect_and_close(&self, window: &mut Window) {
         self.window_closing.store(true, Ordering::Relaxed);
         self.bridge.detach_renderer();
-        self.backend.send(BackendCommand::DisconnectStream);
+        self.backend.send(BackendCommand::DisconnectStream {
+            session_id: self.meta.session_id.clone(),
+        });
         window.remove_window();
     }
 
@@ -1222,7 +1347,8 @@ impl Render for StreamViewport {
         };
         let route_label = match self.hud.route {
             Some(RouteKind::LanDirect) => "局域网".to_string(),
-            Some(RouteKind::EasyTierP2p) => "直连".to_string(),
+            Some(RouteKind::DirectUdpP2p) => "UDP 直连".to_string(),
+            Some(RouteKind::EasyTierP2p) => "隧道 P2P".to_string(),
             Some(RouteKind::EasyTierRelay) => "中继".to_string(),
             _ => "直连".to_string(),
         };
@@ -1569,13 +1695,15 @@ impl Render for StreamViewport {
         if self.show_hud {
             let cap_w = self.meta.negotiated.capture_width;
             let cap_h = self.meta.negotiated.capture_height;
+            let target_mbps = (self.meta.negotiated.bitrate_kbps as f32 / 1000.0).max(1.0);
             let bitrate_str = if self.hud.stats.bitrate_kbps > 0 {
-                format!("{:.1}Mbps", self.hud.stats.bitrate_kbps as f32 / 1000.0)
-            } else {
                 format!(
-                    "{:.0}Mbps",
-                    self.meta.negotiated.bitrate_kbps as f32 / 1000.0
+                    "{:.1}/{:.0}Mbps",
+                    self.hud.stats.bitrate_kbps as f32 / 1000.0,
+                    target_mbps
                 )
+            } else {
+                format!("--/{:.0}Mbps", target_mbps)
             };
             let codec_tag = match self.ui_state.codec {
                 VideoCodec::Hevc => "HEVC",
@@ -1842,10 +1970,12 @@ impl StreamViewport {
         let match_res = self.match_client_resolution;
         let yuv444_active = self.meta.negotiated.yuv444;
 
+        let max_disp_fps = self.active_display_max_fps();
         let mut preset_row = div().flex().items_center().gap(px(5.0));
         for (idx, &(label, fps_val, kbps)) in QUALITY_PRESETS.iter().enumerate() {
-            let active = self.meta.negotiated.fps == fps_val
-                && (i64::from(self.meta.negotiated.bitrate_kbps) - i64::from(kbps)).abs() <= 4000;
+            let eff_fps = fps_val.min(max_disp_fps);
+            let active = self.meta.negotiated.fps == eff_fps
+                && (i64::from(self.meta.negotiated.bitrate_kbps) - i64::from(kbps)).abs() <= 3000;
             preset_row = preset_row.child(
                 div()
                     .id(("q-preset", idx))
@@ -1998,7 +2128,66 @@ impl StreamViewport {
             col = col.child(pop_section("显示器", disp_chips));
         }
 
+        let cur_mbps = (self.meta.negotiated.bitrate_kbps / 1000).clamp(2, 150);
+        let mut bitrate_chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+        for (idx, &mbps) in BITRATE_OPTIONS_MBPS.iter().enumerate() {
+            let active = cur_mbps == mbps;
+            bitrate_chips = bitrate_chips.child(chip_btn(
+                ("pop-br", idx),
+                format!("{mbps}M"),
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    this.apply_bitrate(mbps * 1000);
+                    cx.notify();
+                }),
+            ));
+        }
+        let bitrate_stepper = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_secondary())
+                    .child(format!("当前上限: {cur_mbps} Mbps")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(chip_btn(
+                        "pop-br-dec",
+                        "-5M",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            let next = this.meta.negotiated.bitrate_kbps.saturating_sub(5_000).max(2_000);
+                            this.apply_bitrate(next);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(chip_btn(
+                        "pop-br-inc",
+                        "+5M",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            let next = (this.meta.negotiated.bitrate_kbps + 5_000).min(150_000);
+                            this.apply_bitrate(next);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        let bitrate_body = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(bitrate_chips)
+            .child(bitrate_stepper);
+
         let mut col = col
+            .child(pop_section("码率上限", bitrate_body))
             .child(pop_section("分辨率", res_chips))
             .child(pop_section("帧率", fps_chips))
             .child(pop_section("画面缩放", scale_chips));
@@ -2097,7 +2286,44 @@ impl StreamViewport {
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .child(action_row)
+            .child(action_row);
+
+        if self.meta.remote_os == OsKind::Windows {
+            let quick_keys = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(chip_btn(
+                    "pop-hk-taskmgr",
+                    "任务管理器",
+                    false,
+                    cx.listener(|this, _, _, _cx| {
+                        // Ctrl + Shift + Esc
+                        this.send_hid_combo(&[0xE0, 0xE1], 0x29, 0x03);
+                    }),
+                ))
+                .child(chip_btn(
+                    "pop-hk-lock",
+                    "锁屏",
+                    false,
+                    cx.listener(|this, _, _, _cx| {
+                        // Win + L
+                        this.send_hid_combo(&[0xE3], 0x0F, 0x08);
+                    }),
+                ))
+                .child(chip_btn(
+                    "pop-hk-desktop",
+                    "显示桌面",
+                    false,
+                    cx.listener(|this, _, _, _cx| {
+                        // Win + D
+                        this.send_hid_combo(&[0xE3], 0x07, 0x08);
+                    }),
+                ));
+            col = col.child(pop_section("快捷组合键", quick_keys));
+        }
+
+        let mut col = col
             .child(pop_toggle_row(
                 "拦截本地系统快捷键",
                 "pop-in-shortcuts",
@@ -2140,6 +2366,27 @@ impl StreamViewport {
         let is_compat = self.ui_state.compat_mode;
 
         let mut col = div().flex().flex_col().gap(px(9.0));
+        col = col.child(
+            div()
+                .id("pop-more-screenshot")
+                .cursor_pointer()
+                .h(px(30.0))
+                .rounded(px(8.0))
+                .bg(theme::overlay_btn_bg())
+                .border_1()
+                .border_color(theme::overlay_border())
+                .hover(|s| s.bg(theme::overlay_btn_hover()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(theme::text_primary())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.capture_screenshot();
+                    cx.notify();
+                }))
+                .child("截取当前画面 (PNG)"),
+        );
         if self.meta.remote_privacy_supported {
             col = col.child(pop_toggle_row(
                 "被控端隐私屏",
@@ -2283,6 +2530,14 @@ impl StreamViewport {
                         cx.write_to_clipboard(ClipboardItem::new_string(report));
                         this.diag_copied = true;
                         cx.notify();
+                    }),
+                ))
+                .child(chip_btn(
+                    "btn-diag-reconnect",
+                    "重新连接",
+                    false,
+                    cx.listener(|this, _, window, _cx| {
+                        this.reconnect_session(window);
                     }),
                 ))
                 .child(chip_btn(

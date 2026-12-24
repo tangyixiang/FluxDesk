@@ -86,6 +86,7 @@ pub fn build_profile_ladder(
     let hdr_supported = spec.hdr && host_caps.media.hdr_supported && client_caps.media.hdr_supported;
     let mtu = match route {
         RouteKind::LanDirect => 1452,
+        RouteKind::DirectUdpP2p => 1400,
         RouteKind::EasyTierP2p | RouteKind::EasyTierRelay | RouteKind::Offline => 1260,
     };
     let audio_opus_frame_ms = if !spec.enable_audio {

@@ -277,17 +277,13 @@ fn load_macos_fallback_cursor(kind: SystemCursorKind) -> *mut AnyObject {
     }
 }
 
-struct ActiveCursorSync {
-    ns_view: isize,
-    bridge: Arc<StreamBridge>,
-}
-
-static ACTIVE_CURSOR_SYNC: OnceLock<Mutex<Option<ActiveCursorSync>>> = OnceLock::new();
+static ACTIVE_CURSOR_SYNCS: OnceLock<Mutex<HashMap<isize, Arc<StreamBridge>>>> =
+    OnceLock::new();
 static CURSOR_CACHE: OnceLock<Mutex<MacCursorCache>> = OnceLock::new();
 static CURSOR_SYNC_QUEUED: AtomicBool = AtomicBool::new(false);
 
-fn active_cursor_sync() -> &'static Mutex<Option<ActiveCursorSync>> {
-    ACTIVE_CURSOR_SYNC.get_or_init(|| Mutex::new(None))
+fn active_cursor_syncs() -> &'static Mutex<HashMap<isize, Arc<StreamBridge>>> {
+    ACTIVE_CURSOR_SYNCS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn cursor_cache() -> &'static Mutex<MacCursorCache> {
@@ -331,16 +327,21 @@ fn is_mouse_in_stream_canvas(ns_view_isize: isize, bridge: &StreamBridge) -> boo
 }
 
 extern "C" fn resolve_remote_cursor_for_gpui() -> *mut c_void {
-    let slot = active_cursor_sync()
+    let entries: Vec<(isize, Arc<StreamBridge>)> = active_cursor_syncs()
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|s| (s.ns_view, Arc::clone(&s.bridge))));
-    let Some((ns_view, bridge)) = slot else {
+        .map(|g| g.iter().map(|(&v, b)| (v, Arc::clone(b))).collect())
+        .unwrap_or_default();
+    let matched = entries.into_iter().find(|(ns_view, bridge)| {
+        *ns_view != 0
+            && bridge.stream_hwnd.load(Ordering::Relaxed) == *ns_view
+            && bridge.active_meta().is_some()
+            && !bridge.is_pointer_locked()
+            && is_mouse_in_stream_canvas(*ns_view, bridge)
+    });
+    let Some((_, bridge)) = matched else {
         return std::ptr::null_mut();
     };
-    if bridge.is_pointer_locked() || !is_mouse_in_stream_canvas(ns_view, &bridge) {
-        return std::ptr::null_mut();
-    }
     let Some(shape) = bridge.latest_cursor() else {
         return std::ptr::null_mut();
     };
@@ -856,6 +857,7 @@ fn install_local_key_monitor(
 ///   and `CGAssociateMouseAndMouseCursorPosition(false)` relative pointer lock;
 /// - Hardware cursor visibility sync.
 pub struct MacOsInputAttachment {
+    ns_view_isize: isize,
     bridge: Arc<StreamBridge>,
     kb: Arc<MacKeyboardState>,
     local_monitor: *mut AnyObject,
@@ -896,6 +898,7 @@ impl MacOsInputAttachment {
         let ctx_ptr = Box::into_raw(ctx);
 
         let mut att = Self {
+            ns_view_isize,
             bridge,
             kb,
             local_monitor,
@@ -908,11 +911,8 @@ impl MacOsInputAttachment {
         if !att.try_attach_event_tap() {
             warn!("macOS CGEventTapCreate returned null (grant Accessibility permission to intercept Cmd+Tab/Cmd+Space and lock pointer)");
         }
-        if let Ok(mut g) = active_cursor_sync().lock() {
-            *g = Some(ActiveCursorSync {
-                ns_view: ns_view_isize,
-                bridge: Arc::clone(&att.bridge),
-            });
+        if let Ok(mut g) = active_cursor_syncs().lock() {
+            g.insert(ns_view_isize, Arc::clone(&att.bridge));
         }
         gpui::set_macos_arrow_cursor_resolver(Some(resolve_remote_cursor_for_gpui));
         notify_cursor_updated();
@@ -1007,12 +1007,17 @@ impl MacOsInputAttachment {
 
 impl Drop for MacOsInputAttachment {
     fn drop(&mut self) {
-        gpui::set_macos_arrow_cursor_resolver(None);
-        if let Ok(mut g) = active_cursor_sync().lock() {
-            *g = None;
-        }
-        if let Ok(mut c) = cursor_cache().lock() {
-            c.clear();
+        let empty = if let Ok(mut g) = active_cursor_syncs().lock() {
+            g.remove(&self.ns_view_isize);
+            g.is_empty()
+        } else {
+            true
+        };
+        if empty {
+            gpui::set_macos_arrow_cursor_resolver(None);
+            if let Ok(mut c) = cursor_cache().lock() {
+                c.clear();
+            }
         }
         self.kb.clear_all();
         self.bridge.stream_hwnd.store(0, Ordering::Relaxed);

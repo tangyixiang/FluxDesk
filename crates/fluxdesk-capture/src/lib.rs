@@ -171,6 +171,13 @@ pub trait ScreenCapturer: Send {
     fn backend_name(&self) -> &'static str;
     fn acquire_next(&mut self, timeout_ms: u32) -> Result<CaptureTick>;
     fn reconfigure(&mut self, config: CaptureConfig) -> Result<()>;
+
+    /// Recover from a stalled capture backend that delivered zero frames before
+    /// `FirstFrameTimeout` (e.g. hot-switch DXGI -> WGC on Windows).
+    /// Returns `Ok(true)` when a backend switch or reinitialization was performed.
+    fn recover_stalled(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub fn create_default_capturer(config: CaptureConfig) -> Result<Box<dyn ScreenCapturer>> {
@@ -365,5 +372,36 @@ impl ScreenCapturer for AdaptiveWgcDxgiCapturer {
                 wgc.reconfigure(config)
             }
         }
+    }
+
+    fn recover_stalled(&mut self) -> Result<bool> {
+        let should_switch_to_wgc = match &mut self.mode {
+            AdaptiveCaptureMode::PrimaryDxgi(dxgi) => {
+                if fluxdesk_platform::is_secure_desktop_active() {
+                    tracing::warn!(
+                        "DXGI produced zero frames before FirstFrameTimeout on secure desktop; rebuilding DXGI duplication"
+                    );
+                    dxgi.init_duplication()?;
+                    return Ok(true);
+                }
+                true
+            }
+            AdaptiveCaptureMode::WgcWithSecureDxgi { .. } => false,
+        };
+        if !should_switch_to_wgc {
+            return Ok(false);
+        }
+        tracing::warn!(
+            "DXGI produced zero frames before FirstFrameTimeout; hot-switching to WGC capturer (DXGI retained for UAC/secure desktop)"
+        );
+        let wgc = windows_wgc::WgcDesktopCapturer::new_with_clock(
+            self.config.clone(),
+            self.started_at,
+        )?;
+        self.mode = AdaptiveCaptureMode::WgcWithSecureDxgi {
+            wgc,
+            dxgi_secure: None,
+        };
+        Ok(true)
     }
 }

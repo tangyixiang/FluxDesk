@@ -183,13 +183,15 @@ impl AbrController {
             .unwrap_or(self.max_bitrate_kbps);
 
         let bw_state = self.kalman.update(delay_gradient_us, now);
-        let congested = loss_rate >= 0.02 || bw_state == BandwidthState::Overusing;
+        // Treat mild isolated packet loss (< 4% with stable queueing delay) as recoverable by
+        // FEC + fast selective NACK rather than slashing bitrate/FPS on every transient drop.
+        let congested = loss_rate >= 0.04 || bw_state == BandwidthState::Overusing;
 
         if congested {
             self.zero_loss_since = None;
             let reduction = if loss_rate >= 0.10 {
                 0.78
-            } else if loss_rate >= 0.04 {
+            } else if loss_rate >= 0.06 {
                 0.86
             } else {
                 0.92
@@ -223,20 +225,22 @@ impl AbrController {
             self.current.bitrate_kbps = headroom_cap;
         }
 
-        if loss_rate < 0.005 && bw_state != BandwidthState::Overusing && self.kalman.estimate_us() < 2_500.0 {
+        if loss_rate < 0.01 && bw_state != BandwidthState::Overusing && self.kalman.estimate_us() < 3_500.0 {
             let start = *self.zero_loss_since.get_or_insert(now);
-            if now.duration_since(start) >= Duration::from_millis(1_200) {
-                let next_kbps = ((self.current.bitrate_kbps as f32) * 1.12) as u32;
+            if now.duration_since(start) >= Duration::from_millis(600) {
+                let next_kbps = ((self.current.bitrate_kbps as f32) * 1.15) as u32;
                 self.current.bitrate_kbps = next_kbps.min(headroom_cap);
                 self.zero_loss_since = Some(now);
 
-                if now.duration_since(self.last_step_change) >= Duration::from_secs(4) {
+                if now.duration_since(self.last_step_change) >= Duration::from_millis(1_500) {
                     if self.current.resolution_scale_pct < 100 {
                         self.current.resolution_scale_pct = 100;
                         self.last_step_change = now;
                     } else if self.current.fps < self.base_fps {
                         self.current.fps = if self.current.fps < 45 {
                             45.min(self.base_fps)
+                        } else if self.current.fps < 60 {
+                            60.min(self.base_fps)
                         } else {
                             self.base_fps
                         };
@@ -267,5 +271,33 @@ mod tests {
         assert_eq!(decision.resolution_scale_pct, 100);
         assert!(decision.bitrate_kbps >= 6_000);
         assert_eq!(decision.fps, 30);
+    }
+
+    #[test]
+    fn mild_isolated_loss_preserves_fps_and_bitrate_and_recovers_quickly() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::with_floor(24_000, 40_000, 120, 6_000, false);
+        // 2.5% isolated loss with zero delay inflation should not slash bitrate or FPS.
+        let mut decision = abr.current();
+        for step in 1..=5 {
+            decision = abr.on_feedback(0.025, 0.0, t0 + Duration::from_millis(step * 200));
+        }
+        assert_eq!(decision.bitrate_kbps, 24_000);
+        assert_eq!(decision.fps, 120);
+
+        // After real congestion drops FPS, clean feedback recovers FPS back to 120 rapidly.
+        let mut t = t0 + Duration::from_secs(2);
+        for _ in 0..25 {
+            t += Duration::from_millis(300);
+            decision = abr.on_feedback(0.10, 15_000.0, t);
+        }
+        assert!(decision.fps < 120);
+
+        for _ in 0..32 {
+            t += Duration::from_millis(400);
+            decision = abr.on_feedback(0.0, 0.0, t);
+        }
+        assert_eq!(decision.fps, 120);
+        assert!(decision.bitrate_kbps >= 20_000);
     }
 }

@@ -1,5 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use fluxdesk_platform::LOG_SESSION;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -16,7 +18,7 @@ pub struct FluxDeskApp {
     pub drafts: FormDrafts,
     pub focus_handle: FocusHandle,
     last_rendered_revision: u64,
-    opened_stream_session_id: Option<String>,
+    stream_windows: HashMap<String, AnyWindowHandle>,
 }
 
 impl FluxDeskApp {
@@ -51,7 +53,7 @@ impl FluxDeskApp {
             drafts,
             focus_handle: cx.focus_handle(),
             last_rendered_revision: initial_rev,
-            opened_stream_session_id: None,
+            stream_windows: HashMap::new(),
         }
     }
 
@@ -70,58 +72,101 @@ impl FluxDeskApp {
         .detach();
     }
 
+    /// Bring an already-open remote control window to the foreground and focus it.
+    pub fn focus_stream_window(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(handle) = self.stream_windows.get(session_id).copied() {
+            let ok = handle
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok();
+            if ok {
+                cx.activate(true);
+                return true;
+            }
+            self.stream_windows.remove(session_id);
+        }
+        // Fallback: if window was closed externally while session is still alive, re-open it.
+        self.maybe_open_stream_window(cx);
+        if let Some(handle) = self.stream_windows.get(session_id).copied() {
+            let ok = handle
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok();
+            if ok {
+                cx.activate(true);
+                return true;
+            }
+        }
+        false
+    }
+
     fn maybe_open_stream_window(&mut self, cx: &mut Context<Self>) {
-        let meta = self.backend.stream_bridge.active_meta();
-        let current_id = meta.as_ref().map(|m| m.session_id.clone());
-        if current_id.is_none() {
-            self.opened_stream_session_id = None;
+        let active_list = self.backend.list_active_stream_metas();
+        let active_ids: HashSet<String> = active_list.iter().map(|(sid, _, _)| sid.clone()).collect();
+        self.stream_windows.retain(|sid, _| active_ids.contains(sid));
+
+        if active_list.is_empty() {
             return;
         }
-        if current_id == self.opened_stream_session_id {
-            return;
-        }
-        let Some(meta) = meta else { return };
-        self.opened_stream_session_id = Some(meta.session_id.clone());
 
         let snap = self.backend.read_snapshot();
-        let prefer_fullscreen = snap
-            .config
-            .device_presets
-            .get(&meta.device.device_id)
-            .map(|p| p.fullscreen)
-            .unwrap_or(snap.config.stream_defaults.fullscreen);
+        for (session_id, meta, bridge) in active_list {
+            if self.stream_windows.contains_key(&session_id) {
+                continue;
+            }
 
-        let backend = self.backend.clone();
-        let cap_w = meta.negotiated.capture_width.max(640) as f32;
-        let cap_h = meta.negotiated.capture_height.max(360) as f32;
-        let aspect = cap_w / cap_h;
-        let win_w = cap_w.min(1360.0).max(960.0);
-        let win_h = (win_w / aspect).clamp(580.0, 920.0);
-        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
-        let window_bounds = if prefer_fullscreen {
-            WindowBounds::Fullscreen(bounds)
-        } else {
-            WindowBounds::Windowed(bounds)
-        };
+            let prefer_fullscreen = snap
+                .config
+                .device_presets
+                .get(&meta.device.device_id)
+                .map(|p| p.fullscreen)
+                .unwrap_or(snap.config.stream_defaults.fullscreen);
 
-        let options = WindowOptions {
-            window_bounds: Some(window_bounds),
-            window_background: WindowBackgroundAppearance::Opaque,
-            titlebar: Some(TitlebarOptions {
-                title: Some(format!("FluxDesk - {}", meta.device.hostname).into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            ..Default::default()
-        };
+            let backend = self.backend.clone();
+            let cap_w = meta.negotiated.capture_width.max(640) as f32;
+            let cap_h = meta.negotiated.capture_height.max(360) as f32;
+            let aspect = cap_w / cap_h;
+            let win_w = cap_w.min(1360.0).max(960.0);
+            let win_h = (win_w / aspect).clamp(580.0, 920.0);
+            let offset_px = (self.stream_windows.len() as f32) * 28.0;
+            let mut bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            bounds.origin.x += px(offset_px);
+            bounds.origin.y += px(offset_px);
+            let window_bounds = if prefer_fullscreen {
+                WindowBounds::Fullscreen(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
 
-        if let Err(err) = cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| StreamViewport::new(backend, meta, window, cx));
-            let focus = view.read(cx).focus_handle();
-            window.focus(&focus);
-            view
-        }) {
-            tracing::warn!("failed to open stream viewport window: {err}");
+            let options = WindowOptions {
+                window_bounds: Some(window_bounds),
+                window_background: WindowBackgroundAppearance::Opaque,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(format!("FluxDesk - {}", meta.device.hostname).into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            };
+
+            match cx.open_window(options, move |window, cx| {
+                let view = cx.new(|cx| StreamViewport::new(backend, bridge, meta, window, cx));
+                let focus = view.read(cx).focus_handle();
+                window.focus(&focus);
+                view
+            }) {
+                Ok(handle) => {
+                    self.stream_windows.insert(session_id, handle.into());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: LOG_SESSION,
+                        "failed to open stream viewport window: {err}"
+                    );
+                }
+            }
         }
     }
 
@@ -251,11 +296,89 @@ impl Render for FluxDeskApp {
                             .gap(px(12.0))
                             .child(
                                 div()
-                                    .text_size(px(17.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_primary())
-                                    .flex_shrink_0()
-                                    .child(self.active_view.title()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(17.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_primary())
+                                            .flex_shrink_0()
+                                            .child(self.active_view.title()),
+                                    )
+                                    .when(!snap.active_streams.is_empty(), |el| {
+                                        let mut pills = div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .overflow_hidden();
+                                        for (idx, sess) in snap.active_streams.iter().enumerate() {
+                                            let sid_focus = sess.session_id.clone();
+                                            let sid_close = sess.session_id.clone();
+                                            pills = pills.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(99.0))
+                                                    .bg(theme::green_soft())
+                                                    .border_1()
+                                                    .border_color(theme::green())
+                                                    .child(
+                                                        div()
+                                                            .id(("topbar-sess-focus", idx))
+                                                            .cursor_pointer()
+                                                            .pl(px(9.0))
+                                                            .pr(px(6.0))
+                                                            .py(px(3.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.focus_stream_window(&sid_focus, cx);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(6.0))
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(theme::green()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme::green_text())
+                                                                    .child(format!("远控中 · {}", sess.hostname)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("topbar-sess-close", idx))
+                                                            .cursor_pointer()
+                                                            .pr(px(7.0))
+                                                            .pl(px(2.0))
+                                                            .py(px(3.0))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.backend.send(
+                                                                    BackendCommand::DisconnectStream {
+                                                                        session_id: sid_close.clone(),
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            }))
+                                                            .child(icon(
+                                                                "icons/close.svg",
+                                                                10.0,
+                                                                theme::green_text(),
+                                                            )),
+                                                    ),
+                                            );
+                                        }
+                                        el.child(pills)
+                                    }),
                             )
                             .child(
                                 div()

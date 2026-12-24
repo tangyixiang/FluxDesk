@@ -1,6 +1,7 @@
 pub mod control_tcp;
 pub mod media_udp;
 pub mod session_sm;
+pub mod stun;
 
 pub use control_tcp::{
     ControlServer, ControlSession, ControlSessionAcceptHandler, FILE_TRANSFER_BANDWIDTH_RATIO,

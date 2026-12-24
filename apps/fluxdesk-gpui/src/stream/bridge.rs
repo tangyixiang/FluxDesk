@@ -1,10 +1,11 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fluxdesk_core::{
     DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, StreamUiState,
-    VideoScaleMode,
+    VideoScaleMode, save_decoded_frame_png,
 };
 use fluxdesk_proto::{
     ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, OsKind, StreamProfile,
@@ -67,6 +68,9 @@ pub struct StreamBridge {
     cached_client_h: AtomicU32,
     scale_mode: AtomicU8,
     sharpen: AtomicBool,
+    screenshot_pending: AtomicBool,
+    screenshot_target: Mutex<Option<PathBuf>>,
+    screenshot_result: Mutex<Option<Result<PathBuf, String>>>,
 }
 
 impl Default for StreamBridge {
@@ -104,6 +108,9 @@ impl StreamBridge {
             cached_client_h: AtomicU32::new(0),
             scale_mode: AtomicU8::new(VideoScaleMode::Contain.to_u8()),
             sharpen: AtomicBool::new(true),
+            screenshot_pending: AtomicBool::new(false),
+            screenshot_target: Mutex::new(None),
+            screenshot_result: Mutex::new(None),
         }
     }
 
@@ -277,8 +284,40 @@ impl StreamBridge {
         (draw_scale * (client_dpi / host_dpi)).clamp(0.45, 1.35)
     }
 
+    /// Request saving the next decoded frame as a PNG at `path`.
+    pub fn request_screenshot(&self, path: PathBuf) {
+        if let Ok(mut g) = self.screenshot_target.lock() {
+            *g = Some(path);
+        }
+        self.screenshot_pending.store(true, Ordering::Release);
+        let epoch = self
+            .snapshot_ui_state()
+            .map(|s| s.session_epoch)
+            .unwrap_or(1);
+        self.send_control_cmd(ControlMessage::RequestKeyFrame {
+            session_epoch: epoch,
+            last_good_frame_id: None,
+        });
+    }
+
+    /// Take the latest completed screenshot result, if any.
+    pub fn take_screenshot_result(&self) -> Option<Result<PathBuf, String>> {
+        self.screenshot_result.lock().ok().and_then(|mut g| g.take())
+    }
+
     /// Directly render decoded video frames onto the native video swapchain/layer.
     pub fn emit_frame(&self, frame: &DecodedVideoFrame) -> anyhow::Result<()> {
+        if self.screenshot_pending.swap(false, Ordering::AcqRel) {
+            if let Some(target_path) = self.screenshot_target.lock().ok().and_then(|mut g| g.take())
+            {
+                let res = save_decoded_frame_png(frame, &target_path)
+                    .map(|()| target_path)
+                    .map_err(|e| format!("{e:#}"));
+                if let Ok(mut out) = self.screenshot_result.lock() {
+                    *out = Some(res);
+                }
+            }
+        }
         if let Ok(mut g) = self.video_renderer.lock() {
             if let Some(renderer) = g.as_mut() {
                 renderer.render_frame(frame)?;

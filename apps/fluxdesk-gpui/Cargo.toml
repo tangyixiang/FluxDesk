@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 fluxdesk-core = { path = "../../crates/fluxdesk-core" }
 fluxdesk-platform = { path = "../../crates/fluxdesk-platform" }
 fluxdesk-proto = { path = "../../crates/fluxdesk-proto" }

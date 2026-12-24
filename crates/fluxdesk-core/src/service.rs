@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use fluxdesk_codec::{create_encoder, load_cached_capabilities_only, load_or_probe_capabilities};
 use fluxdesk_platform::{
-    DisplayManager, FluxDeskPaths, PermissionCheck, SecretStore, check_permissions,
+    DisplayManager, FluxDeskPaths, LOG_SESSION, PermissionCheck, SecretStore, check_permissions,
     check_permissions_cached, local_ipv4_addresses, machine_hostname,
     recover_displays_if_sentinel_present,
 };
@@ -37,12 +37,20 @@ use crate::session::{
 };
 use crate::transport::{PortForwardBackend, RouteKind};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingHostSessionInfo {
+    pub session_id: String,
+    pub peer_name: String,
+    pub route: RouteKind,
+}
+
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     DevicesUpdated(Vec<DeviceSnapshot>),
     PairApprovalNeeded(PendingPairRequest),
     TransferUpdated(TransferRecord),
     StatusMessage(String),
+    HostSessionChanged(Option<IncomingHostSessionInfo>),
 }
 
 #[derive(Clone)]
@@ -139,6 +147,23 @@ impl FluxDeskEngine {
             .lock()
             .map(|c| *c > 0)
             .unwrap_or(false)
+    }
+
+    /// Terminate the currently active incoming host remote-control session, if any.
+    pub fn disconnect_active_host_session(&self) -> bool {
+        let flag = self
+            .active_host_shutdown
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(f) = flag {
+            f.store(true, Ordering::Relaxed);
+            info!(target: LOG_SESSION, "local user disconnected active incoming host session");
+            let _ = self.events_tx.send(EngineEvent::HostSessionChanged(None));
+            true
+        } else {
+            false
+        }
     }
 
     pub fn save_config(&self, new_cfg: AppConfig) -> Result<()> {
@@ -280,16 +305,17 @@ impl FluxDeskEngine {
                     let transfers_dir = transfers_dir_for_ctrl.clone();
                     let media_srv = Arc::clone(&media_srv_for_handler);
                     let local_caps = caps_for_handler();
-                    let (take_over, initial_privacy, host_compat_mode) = take_over_cfg
+                    let (take_over, initial_privacy, host_compat_mode, stun_servers) = take_over_cfg
                         .read()
                         .map(|c| {
                             (
                                 c.host.take_over_if_busy,
                                 c.host.enable_privacy_screen,
                                 c.host.compat_mode,
+                                c.host.stun_servers.clone(),
                             )
                         })
-                        .unwrap_or((true, false, false));
+                        .unwrap_or((true, false, false, Vec::new()));
                     tokio::spawn(async move {
                         handle_incoming_control_session(
                             sess,
@@ -298,6 +324,7 @@ impl FluxDeskEngine {
                             take_over,
                             initial_privacy,
                             host_compat_mode,
+                            stun_servers,
                             coord,
                             pipeline_lock,
                             shutdown_slot,
@@ -627,6 +654,7 @@ async fn handle_incoming_control_session(
     take_over: bool,
     initial_privacy_screen: bool,
     host_compat_mode: bool,
+    stun_servers: Vec<String>,
     coord: Arc<Mutex<HostSessionCoordinator>>,
     pipeline_lock: Arc<tokio::sync::Mutex<()>>,
     shutdown_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -925,6 +953,7 @@ async fn handle_incoming_control_session(
                 events_tx,
                 state_dir,
                 transfers_dir,
+                stun_servers,
             );
         }
         ControlMessage::ResumeSession { session_id, .. } => {
@@ -1001,6 +1030,7 @@ async fn handle_incoming_control_session(
                 events_tx,
                 state_dir,
                 transfers_dir,
+                stun_servers,
             );
         }
         _ => {}
@@ -1061,6 +1091,7 @@ fn launch_host_pipeline(
     events_tx: broadcast::Sender<EngineEvent>,
     state_dir: std::path::PathBuf,
     transfers_dir: std::path::PathBuf,
+    stun_servers: Vec<String>,
 ) {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -1076,8 +1107,24 @@ fn launch_host_pipeline(
         *slot = Some(p_tx);
     }
     let coord_exit = Arc::clone(&coord);
+    let events_tx_transfer = events_tx.clone();
+    let events_tx_exit = events_tx.clone();
+    let session_id_evt = session_id.clone();
+    let peer_name_evt = peer_name.clone();
+    let _ = events_tx.send(EngineEvent::HostSessionChanged(Some(
+        IncomingHostSessionInfo {
+            session_id: session_id_evt,
+            peer_name: peer_name_evt.clone(),
+            route,
+        },
+    )));
+    info!(
+        target: LOG_SESSION,
+        "incoming host session started: peer={} route={:?} session_id={}",
+        peer_name_evt, route, session_id
+    );
     let on_transfer: Arc<dyn Fn(TransferRecord) + Send + Sync> = Arc::new(move |rec| {
-        let _ = events_tx.send(EngineEvent::TransferUpdated(rec));
+        let _ = events_tx_transfer.send(EngineEvent::TransferUpdated(rec));
     });
     let initial_game_mode = spec.game_mode;
 
@@ -1100,12 +1147,19 @@ fn launch_host_pipeline(
             peer_name,
             state_dir,
             transfers_dir,
+            stun_servers,
             preempt_rx: p_rx,
             shutdown,
             on_transfer,
             encoder_factory: Arc::new(create_encoder),
             on_exit: Box::new(move |clean_end| {
                 let _done = done_signal;
+                let _ = events_tx_exit.send(EngineEvent::HostSessionChanged(None));
+                info!(
+                    target: LOG_SESSION,
+                    "incoming host session ended: peer={} clean_end={}",
+                    peer_name_evt, clean_end
+                );
                 if clean_end {
                     if let Ok(mut c) = coord_exit.lock() {
                         c.close_for(coord_sid, CloseReason::UserRequested);
@@ -1428,6 +1482,7 @@ mod tests {
             events_tx,
             temp_dir.clone(),
             temp_dir.clone(),
+            Vec::new(),
         );
 
         let (_input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();

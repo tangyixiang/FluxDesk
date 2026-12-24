@@ -6,6 +6,7 @@ pub mod mux;
 pub mod negotiation;
 pub mod pipeline;
 pub mod runtime;
+pub mod screenshot;
 pub mod service;
 pub mod session;
 pub mod transport;
@@ -36,6 +37,9 @@ pub use pipeline::{
     HostPipelineParams, LiveStreamHudStats, StreamPhase, StreamUiState,
 };
 pub use runtime::EasyTierPeer;
-pub use service::{EasyTierSlot, EngineEvent, FluxDeskEngine, stop_easytier_slot};
+pub use screenshot::save_decoded_frame_png;
+pub use service::{
+    EasyTierSlot, EngineEvent, FluxDeskEngine, IncomingHostSessionInfo, stop_easytier_slot,
+};
 pub use session::{ActiveStreamSession, PendingPairRequest};
 pub use transport::{PortForwardBackend, RouteKind, StreamEndpoint};

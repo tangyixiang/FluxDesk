@@ -4,7 +4,7 @@ use std::process::Command;
 
 const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="io.fluxdesk.FluxDesk" type="win32"/>
+  <assemblyIdentity version="0.3.2.0" processorArchitecture="amd64" name="io.fluxdesk.FluxDesk" type="win32"/>
   <description>FluxDesk Remote Desktop</description>
   <dependency>
     <dependentAssembly>
@@ -42,8 +42,8 @@ const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalon
 
 const VERSION_INFO_RC: &str = r#"
 1 VERSIONINFO
-FILEVERSION     0,1,0,0
-PRODUCTVERSION  0,1,0,0
+FILEVERSION     0,3,0,0
+PRODUCTVERSION  0,3,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -56,11 +56,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "FluxDesk"
             VALUE "FileDescription",  "FluxDesk Remote Desktop"
-            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "FileVersion",      "0.3.2.0"
             VALUE "InternalName",     "FluxDesk"
             VALUE "OriginalFilename", "fluxdesk-gpui.exe"
             VALUE "ProductName",      "FluxDesk"
-            VALUE "ProductVersion",   "0.1.0.0"
+            VALUE "ProductVersion",   "0.3.2.0"
         END
     END
     BLOCK "VarFileInfo"

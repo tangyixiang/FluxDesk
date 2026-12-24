@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -21,7 +22,8 @@ use fluxdesk_media::{
     RecoveryScheduler, min_bitrate_for_resolution,
 };
 use fluxdesk_platform::{
-    DisplayManager, DisplaySessionGuard, HostPowerGuard, PrivacyScreenGuard, TimerResolutionGuard,
+    DisplayManager, DisplaySessionGuard, HostPowerGuard, LOG_DISPLAY, LOG_INPUT, LOG_NETWORK,
+    LOG_SESSION, LOG_TRANSFER, PrivacyScreenGuard, TimerResolutionGuard,
     attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
     is_foreground_window_uipi_blocked, is_secure_desktop_active,
 };
@@ -32,7 +34,7 @@ use fluxdesk_proto::{
     TwccFeedbackDatagram, VideoCodec, decode_audio_datagram, decode_fast_nack_datagram,
     decode_fast_pli_datagram, decode_mouse_abs_datagram, decode_mouse_rel_datagram,
     decode_twcc_feedback_datagram, encode_audio_datagram, encode_fast_nack_datagram,
-    encode_fast_pli_datagram, encode_frame, encode_media_ping, encode_media_pong,
+    encode_fast_pli_datagram, encode_frame, encode_media_hello, encode_media_ping, encode_media_pong,
     encode_mouse_abs_datagram, encode_mouse_rel_datagram, encode_twcc_feedback_datagram,
     read_frame, write_frame,
 };
@@ -51,7 +53,9 @@ pub const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_RECONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONSECUTIVE_ERROR_FALLBACK_THRESHOLD: u32 = 5;
 const ABR_EPOCH_WARMUP: Duration = Duration::from_secs(4);
-const NACK_RING_CAPACITY: usize = 12;
+const NACK_RING_CAPACITY: usize = 48;
+const NACK_RING_MAX_BYTES: usize = 16 * 1024 * 1024;
+const DIRECT_P2P_SAFE_PAYLOAD_BYTES: usize = 1280;
 
 /// Explicit finite-state machine phases for the client streaming pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +164,7 @@ pub struct HostPipelineParams {
     pub peer_name: String,
     pub state_dir: PathBuf,
     pub transfers_dir: PathBuf,
+    pub stun_servers: Vec<String>,
     pub preempt_rx: oneshot::Receiver<String>,
     pub shutdown: Arc<AtomicBool>,
     pub on_transfer: Arc<dyn Fn(TransferRecord) + Send + Sync>,
@@ -181,6 +186,7 @@ pub struct ClientPipelineParams {
     pub clipboard_enabled: Arc<AtomicBool>,
     pub clipboard_shared_hash: Arc<Mutex<Option<String>>>,
     pub initial_compat_mode: bool,
+    pub stun_servers: Vec<String>,
     pub ended: Arc<AtomicBool>,
     pub preempted_flag: Arc<AtomicBool>,
     pub ui_state_tx: watch::Sender<StreamUiState>,
@@ -218,6 +224,7 @@ impl ClientPipelineParams {
             clipboard_enabled: Arc::new(AtomicBool::new(true)),
             clipboard_shared_hash: Arc::new(Mutex::new(None)),
             initial_compat_mode: false,
+            stun_servers: Vec::new(),
             ended,
             preempted_flag,
             ui_state_tx,
@@ -388,7 +395,9 @@ pub fn spawn_host_media_pipeline(
     let nack_ring: Arc<Mutex<VecDeque<(u32, Vec<Vec<u8>>)>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(NACK_RING_CAPACITY)));
     let mut initial_pacer = MediaPacer::new(initial_profile.bitrate_kbps, Instant::now());
-    initial_pacer.set_bypass_pacing(matches!(params.route, RouteKind::LanDirect));
+    let is_wan_route = !matches!(params.route, RouteKind::LanDirect);
+    initial_pacer.set_bypass_pacing(!is_wan_route);
+    initial_pacer.set_wan_mode(is_wan_route);
     let pacer = Arc::new(Mutex::new(initial_pacer));
     let pacer_notify = Arc::new(Notify::new());
 
@@ -437,7 +446,7 @@ pub fn spawn_host_media_pipeline(
                             if blocked_now != last_uipi_blocked {
                                 last_uipi_blocked = blocked_now;
                                 if blocked_now {
-                                    warn!("host foreground window is elevated above FluxDesk user session; Windows UIPI will block simulated input");
+                                    warn!(target: LOG_INPUT, "host foreground window is elevated above FluxDesk user session; Windows UIPI will block simulated input");
                                 }
                                 let _ = ctrl_out_uipi.send(ControlMessage::InputBlockedByUipi {
                                     active: blocked_now,
@@ -533,7 +542,7 @@ pub fn spawn_host_media_pipeline(
                 maybe_msg = ctrl_out_rx.recv() => {
                     let Some(msg) = maybe_msg else { break; };
                     if let Err(err) = write_frame(&mut ctrl_send, &msg).await {
-                        warn!("host mTLS-TCP ctrl write failed: {err:#}");
+                        warn!(target: LOG_NETWORK, "host mTLS-TCP ctrl write failed: {err:#}");
                         shutdown_tw.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -588,6 +597,9 @@ pub fn spawn_host_media_pipeline(
     let feedback_epoch_origin = Instant::now();
     let last_udp_twcc_ms = Arc::new(AtomicU64::new(0));
     let last_udp_twcc_tr = Arc::clone(&last_udp_twcc_ms);
+    let media_tx_punch_tr = media_tx.clone();
+    let epoch_punch_tr = Arc::clone(&active_epoch);
+    let stun_servers_tr = params.stun_servers.clone();
     let ctrl_read_task = tokio::spawn(async move {
         let clip_sink = host_clip_sink;
         let mut last_idr_log_at = Instant::now() - Duration::from_secs(1);
@@ -612,6 +624,7 @@ pub fn spawn_host_media_pipeline(
                     if last_idr_log_at.elapsed() >= Duration::from_millis(500) {
                         last_idr_log_at = Instant::now();
                         info!(
+                            target: LOG_DISPLAY,
                             "host received RequestKeyFrame: epoch={} last_good={:?}",
                             session_epoch, last_good_frame_id
                         );
@@ -739,7 +752,7 @@ pub fn spawn_host_media_pipeline(
                     clip_sink.apply(payload);
                 }
                 Ok(ControlMessage::ClipboardSyncToggle { enabled }) => {
-                    info!("host received ClipboardSyncToggle: enabled={enabled}");
+                    info!(target: LOG_TRANSFER, "host received ClipboardSyncToggle: enabled={enabled}");
                     host_clip_enabled_tr.store(enabled, Ordering::Relaxed);
                 }
                 Ok(ControlMessage::SendSas) => {
@@ -800,6 +813,52 @@ pub fn spawn_host_media_pipeline(
                             });
                         }
                     }
+                }
+                Ok(ControlMessage::UdpPunchOffer {
+                    session_id,
+                    candidates,
+                }) => {
+                    let remote_addrs: Vec<SocketAddr> = candidates
+                        .into_iter()
+                        .filter_map(|s| s.parse::<SocketAddr>().ok())
+                        .filter(|a| !a.ip().is_loopback() && !a.ip().is_unspecified() && a.port() != 0)
+                        .collect();
+                    let media_punch = media_tx_punch_tr.clone();
+                    let ctrl_punch = ctrl_out_tr.clone();
+                    let shutdown_punch = Arc::clone(&shutdown_tr);
+                    let epoch_punch = Arc::clone(&epoch_punch_tr);
+                    let stun_servers = stun_servers_tr.clone();
+                    tokio::spawn(async move {
+                        let host_cands = media_punch.discover_candidates(&stun_servers).await;
+                        if !host_cands.is_empty() {
+                            let cand_strings: Vec<String> =
+                                host_cands.iter().map(|a| a.to_string()).collect();
+                            info!(
+                                "host sending UdpPunchOffer ({} candidates: {:?}, remote={:?})",
+                                cand_strings.len(),
+                                cand_strings,
+                                remote_addrs
+                            );
+                            let _ = ctrl_punch.send(ControlMessage::UdpPunchOffer {
+                                session_id,
+                                candidates: cand_strings,
+                            });
+                        }
+                        if remote_addrs.is_empty() {
+                            return;
+                        }
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(2500)
+                            && !shutdown_punch.load(Ordering::Relaxed)
+                            && !media_punch.is_direct_udp_active()
+                        {
+                            let ep = epoch_punch.load(Ordering::Relaxed);
+                            for &target in &remote_addrs {
+                                let _ = media_punch.send_punch_probe(target, ep).await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    });
                 }
                 Ok(ControlMessage::EndStream { .. }) => {
                     info!("host received EndStream from client");
@@ -1306,8 +1365,8 @@ impl HostAbrState {
         }
 
         // After manual bitrate/resolution override, allow smooth bitrate backoff on real packet loss
-        // OR RTT bufferbloat, while protecting manually chosen resolution except in extreme collapse.
-        let congestion_override = loss_ratio >= 0.02 || rtt_inflated;
+        // (>= 4%) OR RTT bufferbloat, while letting mild isolated drops recover via FEC + NACK.
+        let congestion_override = loss_ratio >= 0.04 || rtt_inflated;
 
         let effective_grad_us = if rtt_inflated {
             let excess_ms = (rtt_ms - base_rtt).max(10.0);
@@ -1350,7 +1409,10 @@ impl HostAbrState {
                 bitrate_kbps: next.bitrate_kbps,
             });
         }
-        if (congestion_override || !manual_override || next.bitrate_kbps > self.last_decision.bitrate_kbps)
+        if (congestion_override
+            || !manual_override
+            || next.bitrate_kbps > self.last_decision.bitrate_kbps
+            || next.fps > self.last_decision.fps)
             && (next.bitrate_kbps != self.last_decision.bitrate_kbps || next.fps != self.last_decision.fps)
         {
             self.last_decision.bitrate_kbps = next.bitrate_kbps;
@@ -1422,7 +1484,33 @@ struct CaptureMailbox {
     fresh: bool,
     reconfig_req: Option<CaptureConfig>,
     reconfig_done_gen: u64,
+    recover_req: bool,
+    recover_done_gen: u64,
+    recover_last_ok: bool,
     closed: bool,
+}
+
+fn request_capture_stall_recovery(mailbox: &Arc<(Mutex<CaptureMailbox>, Condvar)>) -> bool {
+    let (lock, cvar) = &**mailbox;
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    let target_gen = guard.recover_done_gen.wrapping_add(1);
+    guard.recover_req = true;
+    guard.recover_last_ok = false;
+    cvar.notify_all();
+    let deadline = Instant::now() + Duration::from_millis(3_000);
+    while guard.recover_done_gen < target_gen && !guard.closed {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let Ok((g, _)) = cvar.wait_timeout(guard, rem) else {
+            return false;
+        };
+        guard = g;
+    }
+    guard.recover_done_gen >= target_gen && guard.recover_last_ok
 }
 
 fn request_capture_reconfig(
@@ -1500,6 +1588,9 @@ fn run_host_capture_encode_loop(
             fresh: false,
             reconfig_req: None,
             reconfig_done_gen: 0,
+            recover_req: false,
+            recover_done_gen: 0,
+            recover_last_ok: false,
             closed: false,
         }),
         Condvar::new(),
@@ -1521,14 +1612,18 @@ fn run_host_capture_encode_loop(
                 let mut capturer = Some(initial_capturer);
                 let (lock, cvar) = &*mb;
                 while !shutdown_cap.load(Ordering::Relaxed) {
-                    let pending_reconfig = {
+                    let (pending_reconfig, pending_recover) = {
                         let Ok(mut g) = lock.lock() else {
                             break;
                         };
                         if g.closed {
                             break;
                         }
-                        g.reconfig_req.take()
+                        if let Some(cfg) = g.reconfig_req.take() {
+                            (Some(cfg), false)
+                        } else {
+                            (None, std::mem::replace(&mut g.recover_req, false))
+                        }
                     };
                     if let Some(cfg) = pending_reconfig {
                         let same_display = active_cap_cfg.display_id == cfg.display_id;
@@ -1557,6 +1652,36 @@ fn run_host_capture_encode_loop(
                             g.latest_frame = None;
                             g.fresh = false;
                             g.reconfig_done_gen = g.reconfig_done_gen.wrapping_add(1);
+                            cvar.notify_all();
+                        }
+                        continue;
+                    }
+                    if pending_recover {
+                        let recovered = match capturer.as_mut() {
+                            Some(cap) => match cap.recover_stalled() {
+                                Ok(ok) => ok,
+                                Err(err) => {
+                                    warn!("capture stall recovery failed: {err:#}");
+                                    false
+                                }
+                            },
+                            None => match create_default_capturer_with_clock(
+                                active_cap_cfg.clone(),
+                                session_clock,
+                            ) {
+                                Ok(next_cap) => {
+                                    capturer = Some(next_cap);
+                                    true
+                                }
+                                Err(err) => {
+                                    warn!("capture recreate during stall recovery failed: {err:#}");
+                                    false
+                                }
+                            },
+                        };
+                        if let Ok(mut g) = lock.lock() {
+                            g.recover_last_ok = recovered;
+                            g.recover_done_gen = g.recover_done_gen.wrapping_add(1);
                             cvar.notify_all();
                         }
                         continue;
@@ -1627,12 +1752,17 @@ fn run_host_capture_encode_loop(
         LAN_SAFE_PAYLOAD_BYTES
     };
     let mut packetizer = MediaPacketizer::new(max_route_payload);
+    let mut direct_udp_promoted = false;
     packetizer.set_session_epoch(active_epoch.load(Ordering::Relaxed));
 
     let mut encoder: Option<Box<dyn VideoEncoder>> = None;
     let mut need_idr = true;
     let mut last_idr_sent_at: Option<Instant> = None;
     let mut consecutive_encode_errors = 0u32;
+    // Tracks the previous working encoder profile after a manual/ABR ReconfigureResolution so a
+    // FirstFrameTimeout caused by excessive bitrate/IDR burst rolls back bitrate on the same
+    // hardware tier instead of prematurely demoting the codec tier to software encoding.
+    let mut reconfig_rollback: Option<(u32, u32, u32, u16, u32)> = None;
     let mut tiers_exhausted = !activate_host_tier(
         &mut encoder,
         &encoder_factory,
@@ -1657,6 +1787,7 @@ fn run_host_capture_encode_loop(
     let mut last_rtt_poll_at = Instant::now();
 
     let mut last_frame: Option<fluxdesk_capture::CapturedFrame> = None;
+    let mut capture_stall_recovery_attempted = false;
     let mut has_unencoded_fresh = false;
     let mut next_encode_deadline: Option<Instant> = None;
     let mut last_fresh_pts_us: u64 = 0;
@@ -1668,6 +1799,8 @@ fn run_host_capture_encode_loop(
     let mut sent_pts_ring: VecDeque<(u32, u64)> = VecDeque::with_capacity(64);
     let mut last_telemetry = Instant::now();
     let mut last_diag_log = Instant::now();
+    let mut pli_storm_window: VecDeque<Instant> = VecDeque::with_capacity(8);
+    let mut last_pli_backoff_at: Option<Instant> = None;
     let mut diag_cap: u32 = 0;
     let mut diag_enc: u32 = 0;
     let mut diag_idr: u32 = 0;
@@ -1723,6 +1856,14 @@ fn run_host_capture_encode_loop(
         while let Ok(cmd) = enc_cmd_rx.try_recv() {
             match cmd {
                 HostEncoderCmd::ForceIdr | HostEncoderCmd::InvalidateAfterRef { .. } => {
+                    let now_pli = Instant::now();
+                    while pli_storm_window
+                        .front()
+                        .is_some_and(|t| now_pli.saturating_duration_since(*t) > Duration::from_secs(2))
+                    {
+                        pli_storm_window.pop_front();
+                    }
+                    pli_storm_window.push_back(now_pli);
                     let min_gap = Duration::from_millis(350);
                     if last_idr_sent_at.is_none_or(|t| t.elapsed() >= min_gap) {
                         need_idr = true;
@@ -1762,41 +1903,128 @@ fn run_host_capture_encode_loop(
                         active_encoder_bounds(&host_caps, &client_decoders, &negotiated);
                     let (aligned_w, aligned_h) =
                         fit_within_bounds(req_w, req_h, max_enc_w, max_enc_h);
+                    let active_refresh_hz = host_caps
+                        .displays
+                        .iter()
+                        .find(|d| {
+                            spec.display_id
+                                .as_deref()
+                                .map(|id| d.id.eq_ignore_ascii_case(id))
+                                .unwrap_or(d.is_primary)
+                        })
+                        .or_else(|| host_caps.displays.first())
+                        .map(|d| d.refresh_hz)
+                        .unwrap_or(0);
+                    let max_display_fps = if active_refresh_hz >= 30 {
+                        u16::try_from(active_refresh_hz).unwrap_or(240)
+                    } else {
+                        240
+                    };
+                    let effective_fps = fps.min(max_display_fps).max(15);
+                    let effective_bitrate = bitrate_kbps.clamp(1_000, 150_000);
+                    let prev_w = negotiated.encode_width;
+                    let prev_h = negotiated.encode_height;
+                    let prev_fps = negotiated.fps;
+                    let prev_bitrate_kbps = negotiated.bitrate_kbps;
+
+                    let same_geometry_and_fps =
+                        aligned_w == prev_w && aligned_h == prev_h && effective_fps == prev_fps;
+                    let bpp_tier = |w: u32, h: u32, f: u16, kbps: u32| -> u8 {
+                        let px_sec = f64::from(w) * f64::from(h) * f64::from(f.max(1));
+                        let bpp = if px_sec > 0.0 {
+                            (f64::from(kbps) * 1000.0) / px_sec
+                        } else {
+                            0.10
+                        };
+                        if bpp >= 0.22 {
+                            3
+                        } else if bpp >= 0.14 {
+                            2
+                        } else if bpp >= 0.08 {
+                            1
+                        } else {
+                            0
+                        }
+                    };
+                    let same_bpp_tier = bpp_tier(prev_w, prev_h, prev_fps, prev_bitrate_kbps)
+                        == bpp_tier(aligned_w, aligned_h, effective_fps, effective_bitrate);
+
+                    // Hot-update bitrate without encoder teardown when geometry, fps, and QP tier
+                    // are unchanged for zero-flicker tuning.
+                    if same_geometry_and_fps && same_bpp_tier {
+                        if let Some(enc) = encoder.as_mut() {
+                            if enc.update_rate(effective_bitrate, effective_fps).is_ok() {
+                                negotiated.bitrate_kbps = effective_bitrate;
+                                if let Ok(mut p) = pacer.lock() {
+                                    p.set_target_bitrate_kbps(effective_bitrate);
+                                }
+                                need_idr = true;
+                                last_idr_sent_at = None;
+                                if reset_abr {
+                                    abr_state.reset(&negotiated, Instant::now());
+                                } else {
+                                    abr_state.mark_encoder_rate_applied(
+                                        effective_bitrate,
+                                        Instant::now(),
+                                    );
+                                }
+                                let cur_epoch = active_epoch.load(Ordering::Relaxed);
+                                info!(
+                                    target: LOG_DISPLAY,
+                                    "host hot-updated bitrate: epoch={} {}x{}@{}fps target={}kbps (prev={}kbps)",
+                                    cur_epoch,
+                                    aligned_w,
+                                    aligned_h,
+                                    effective_fps,
+                                    effective_bitrate,
+                                    prev_bitrate_kbps
+                                );
+                                let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
+                                    session_epoch: cur_epoch,
+                                    profile: negotiated.clone(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+
                     encoder = None;
                     match (encoder_factory)(EncoderConfig {
                         codec: negotiated.codec,
                         backend: negotiated.host_backend,
                         width: aligned_w,
                         height: aligned_h,
-                        fps: u32::from(fps.max(15)),
-                        bitrate_kbps,
+                        fps: u32::from(effective_fps),
+                        bitrate_kbps: effective_bitrate,
                         hdr: negotiated.hdr,
                         yuv444: negotiated.yuv444,
                     }) {
                         Ok(next_enc) => {
-                            let fps_changed = negotiated.fps != fps;
+                            let fps_changed = negotiated.fps != effective_fps;
                             encoder = Some(next_enc);
                             negotiated.encode_width = aligned_w;
                             negotiated.encode_height = aligned_h;
-                            negotiated.fps = fps;
-                            negotiated.bitrate_kbps = bitrate_kbps;
+                            negotiated.fps = effective_fps;
+                            negotiated.bitrate_kbps = effective_bitrate;
                             if fps_changed {
                                 request_capture_reconfig(
                                     &capture_mailbox,
                                     CaptureConfig {
                                         display_id: spec.display_id.clone(),
-                                        target_fps: u32::from(fps.max(15)),
+                                        target_fps: u32::from(effective_fps),
                                         capture_cursor_separately: true,
                                         allow_wgc_fallback: true,
                                     },
                                 );
                             }
                             if let Ok(mut p) = pacer.lock() {
-                                p.set_target_bitrate_kbps(bitrate_kbps);
+                                p.set_target_bitrate_kbps(effective_bitrate);
                                 p.clear_video();
                             }
                             consecutive_encode_errors = 0;
                             let next_epoch = active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                            reconfig_rollback =
+                                Some((next_epoch, prev_w, prev_h, prev_fps, prev_bitrate_kbps));
                             packetizer.set_session_epoch(next_epoch);
                             if let Ok(mut ring) = nack_ring.lock() {
                                 ring.clear();
@@ -1806,8 +2034,21 @@ fn run_host_capture_encode_loop(
                             if reset_abr {
                                 abr_state.reset(&negotiated, Instant::now());
                             } else {
-                                abr_state.note_encoder_recreated(bitrate_kbps, Instant::now());
+                                abr_state.note_encoder_recreated(effective_bitrate, Instant::now());
                             }
+                            info!(
+                                target: LOG_DISPLAY,
+                                "host encoder reconfigured: epoch={} {:?}/{} {}x{}@{}fps (req={}fps, display_hz={}) target={}kbps",
+                                next_epoch,
+                                negotiated.codec,
+                                backend_cli_name(negotiated.host_backend),
+                                aligned_w,
+                                aligned_h,
+                                effective_fps,
+                                fps,
+                                active_refresh_hz,
+                                effective_bitrate
+                            );
                             let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
                                 session_epoch: next_epoch,
                                 profile: negotiated.clone(),
@@ -1857,6 +2098,106 @@ fn run_host_capture_encode_loop(
                         );
                         continue;
                     }
+                    if matches!(reason, FallbackReason::FirstFrameTimeout) {
+                        if last_frame.is_none() && !capture_stall_recovery_attempted {
+                            capture_stall_recovery_attempted = true;
+                            warn!(
+                                "FirstFrameTimeout on epoch {} tier {} with zero captured frames; attempting capture recovery before demoting encoder",
+                                cur_epoch, current_tier_idx
+                            );
+                            if request_capture_stall_recovery(&capture_mailbox) {
+                                let next_epoch =
+                                    active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                                packetizer.set_session_epoch(next_epoch);
+                                if let Ok(mut ring) = nack_ring.lock() {
+                                    ring.clear();
+                                }
+                                if let Ok(mut p) = pacer.lock() {
+                                    p.clear_video();
+                                }
+                                need_idr = true;
+                                last_idr_sent_at = None;
+                                abr_state.reset(&negotiated, Instant::now());
+                                let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
+                                    session_epoch: next_epoch,
+                                    profile: negotiated.clone(),
+                                });
+                                continue;
+                            }
+                        }
+                        if let Some((rb_epoch, rb_w, rb_h, rb_fps, rb_bitrate)) =
+                            reconfig_rollback.take()
+                        {
+                            if rb_epoch == cur_epoch {
+                                let safe_bitrate =
+                                    rb_bitrate.min(negotiated.bitrate_kbps / 2).max(4_000);
+                                warn!(
+                                    target: LOG_DISPLAY,
+                                    "FirstFrameTimeout after reconfigure on epoch {} ({:?} {}x{}@{} {}kbps); retrying same tier at {}x{}@{} {}kbps instead of demoting codec",
+                                    cur_epoch,
+                                    negotiated.codec,
+                                    negotiated.encode_width,
+                                    negotiated.encode_height,
+                                    negotiated.fps,
+                                    negotiated.bitrate_kbps,
+                                    rb_w,
+                                    rb_h,
+                                    rb_fps,
+                                    safe_bitrate
+                                );
+                                encoder = None;
+                                if let Ok(next_enc) = (encoder_factory)(EncoderConfig {
+                                    codec: negotiated.codec,
+                                    backend: negotiated.host_backend,
+                                    width: rb_w,
+                                    height: rb_h,
+                                    fps: u32::from(rb_fps.max(15)),
+                                    bitrate_kbps: safe_bitrate,
+                                    hdr: negotiated.hdr,
+                                    yuv444: negotiated.yuv444,
+                                }) {
+                                    let fps_changed = negotiated.fps != rb_fps;
+                                    encoder = Some(next_enc);
+                                    negotiated.encode_width = rb_w;
+                                    negotiated.encode_height = rb_h;
+                                    negotiated.fps = rb_fps;
+                                    negotiated.bitrate_kbps = safe_bitrate;
+                                    manual_quality_override.store(false, Ordering::Relaxed);
+                                    if fps_changed {
+                                        request_capture_reconfig(
+                                            &capture_mailbox,
+                                            CaptureConfig {
+                                                display_id: spec.display_id.clone(),
+                                                target_fps: u32::from(rb_fps.max(15)),
+                                                capture_cursor_separately: true,
+                                                allow_wgc_fallback: true,
+                                            },
+                                        );
+                                    }
+                                    if let Ok(mut p) = pacer.lock() {
+                                        p.set_target_bitrate_kbps(safe_bitrate);
+                                        p.clear_video();
+                                    }
+                                    consecutive_encode_errors = 0;
+                                    let next_epoch =
+                                        active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                                    packetizer.set_session_epoch(next_epoch);
+                                    if let Ok(mut ring) = nack_ring.lock() {
+                                        ring.clear();
+                                    }
+                                    need_idr = true;
+                                    last_idr_sent_at = None;
+                                    abr_state.reset(&negotiated, Instant::now());
+                                    let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
+                                        session_epoch: next_epoch,
+                                        profile: negotiated.clone(),
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    reconfig_rollback = None;
                     let next_tier = current_tier_idx + 1;
                     tiers_exhausted = !activate_host_tier(
                         &mut encoder,
@@ -2006,6 +2347,7 @@ fn run_host_capture_encode_loop(
                                 },
                             );
                             last_frame = None;
+                            capture_stall_recovery_attempted = false;
                             has_unencoded_fresh = false;
                             next_encode_deadline = None;
                             let target_disp = spec
@@ -2124,6 +2466,7 @@ fn run_host_capture_encode_loop(
                         );
                         spec.display_id = Some(resolved.clone());
                         last_frame = None;
+                        capture_stall_recovery_attempted = false;
                         has_unencoded_fresh = false;
                         next_encode_deadline = None;
                         if let Some(disp) = host_caps
@@ -2336,6 +2679,7 @@ fn run_host_capture_encode_loop(
             cap_samples.push(pulled_cap_us);
         }
         if let Some(fresh_frame) = pulled_frame {
+            capture_stall_recovery_attempted = false;
             last_fresh_pts_us = fresh_frame.pts_us();
             last_frame_update_at = Instant::now();
             last_idle_refine_at = last_frame_update_at;
@@ -2467,7 +2811,47 @@ fn run_host_capture_encode_loop(
             if pkt.is_keyframe {
                 diag_idr = diag_idr.saturating_add(1);
                 diag_max_idr_bytes = diag_max_idr_bytes.max(pkt.data.len());
-                last_idr_sent_at = Some(Instant::now());
+                let now_idr = Instant::now();
+                last_idr_sent_at = Some(now_idr);
+                while pli_storm_window
+                    .front()
+                    .is_some_and(|t| now_idr.saturating_duration_since(*t) > Duration::from_secs(2))
+                {
+                    pli_storm_window.pop_front();
+                }
+                if is_wan
+                    && pkt.data.len() >= 160 * 1024
+                    && pli_storm_window.len() >= 3
+                    && last_pli_backoff_at
+                        .is_none_or(|prev| now_idr.saturating_duration_since(prev) >= Duration::from_secs(2))
+                {
+                    let floor = min_bitrate_for_resolution(
+                        negotiated.encode_width,
+                        negotiated.encode_height,
+                    );
+                    let next_kbps = ((negotiated.bitrate_kbps as f32) * 0.75)
+                        .round() as u32;
+                    let clamped_kbps = next_kbps.max(floor);
+                    if clamped_kbps < negotiated.bitrate_kbps {
+                        warn!(
+                            "host PLI storm ({} requests/2s with {}KB IDR); backing off bitrate {} -> {} kbps",
+                            pli_storm_window.len(),
+                            pkt.data.len() / 1024,
+                            negotiated.bitrate_kbps,
+                            clamped_kbps
+                        );
+                        negotiated.bitrate_kbps = clamped_kbps;
+                        if let Ok(mut p) = pacer.lock() {
+                            p.set_target_bitrate_kbps(clamped_kbps);
+                        }
+                        if let Some(enc) = encoder.as_mut() {
+                            let _ = enc.update_rate(clamped_kbps, negotiated.fps);
+                        }
+                        abr_state.note_encoder_recreated(clamped_kbps, now_idr);
+                        last_pli_backoff_at = Some(now_idr);
+                        pli_storm_window.clear();
+                    }
+                }
             }
 
             // Wait briefly if client UDP MediaHello has not arrived yet on frame 1.
@@ -2478,6 +2862,32 @@ fn run_host_capture_encode_loop(
                     && wait_start.elapsed() < Duration::from_millis(200)
                 {
                     std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            if is_wan {
+                let direct_now = media_tx.is_direct_udp_active();
+                if direct_now != direct_udp_promoted {
+                    direct_udp_promoted = direct_now;
+                    if direct_now {
+                        packetizer.set_max_payload_bytes(DIRECT_P2P_SAFE_PAYLOAD_BYTES);
+                        if let Ok(mut p) = pacer.lock() {
+                            p.set_wan_mode(false);
+                        }
+                        info!(
+                            "host media path hot-upgraded to direct UDP P2P (payload={}B)",
+                            DIRECT_P2P_SAFE_PAYLOAD_BYTES
+                        );
+                    } else {
+                        packetizer.set_max_payload_bytes(EASYTIER_SAFE_PAYLOAD_BYTES);
+                        if let Ok(mut p) = pacer.lock() {
+                            p.set_wan_mode(true);
+                        }
+                        warn!(
+                            "host media path reverted to tunnel mode (payload={}B)",
+                            EASYTIER_SAFE_PAYLOAD_BYTES
+                        );
+                    }
                 }
             }
 
@@ -2505,10 +2915,19 @@ fn run_host_capture_encode_loop(
             diag_send_ok = diag_send_ok.saturating_add(1);
 
             if let Ok(mut ring) = nack_ring.lock() {
-                if ring.len() >= NACK_RING_CAPACITY {
-                    ring.pop_front();
-                }
                 ring.push_back((fid, shards.clone()));
+                let mut total_bytes: usize = ring
+                    .iter()
+                    .map(|(_, s)| s.iter().map(|pkt| pkt.len()).sum::<usize>())
+                    .sum();
+                while ring.len() > NACK_RING_CAPACITY
+                    || (ring.len() > 4 && total_bytes > NACK_RING_MAX_BYTES)
+                {
+                    if let Some((_, evicted)) = ring.pop_front() {
+                        let ev_bytes: usize = evicted.iter().map(|pkt| pkt.len()).sum();
+                        total_bytes = total_bytes.saturating_sub(ev_bytes);
+                    }
+                }
             }
             if let Ok(mut p) = pacer.lock() {
                 p.push_video_frame(fid, pkt.is_keyframe, shards);
@@ -2553,7 +2972,8 @@ fn run_host_capture_encode_loop(
                 last_diag_log = Instant::now();
                 let in_ev = host_in_ev.swap(0, Ordering::Relaxed);
                 info!(
-                    "host pipeline stats (2s): tier={}/{} epoch={} cap={} enc={} idr={} max_idr_kb={} max_shards={} send_ok={} pacer_drop={} in_ev={} | cap={:.1}ms csc={:.1}ms enc={:.1}ms rtt={:.1}ms {}kbps {}fps",
+                    target: LOG_DISPLAY,
+                    "host pipeline stats (2s): tier={}/{} epoch={} cap={} enc={} idr={} max_idr_kb={} max_shards={} send_ok={} pacer_drop={} in_ev={} | cap={:.1}ms csc={:.1}ms enc={:.1}ms rtt={:.1}ms {}kbps(target={}kbps) {}fps",
                     current_tier_idx + 1,
                     tiers.len(),
                     stats.session_epoch,
@@ -2570,6 +2990,7 @@ fn run_host_capture_encode_loop(
                     stats.encode_p50_us as f32 / 1000.0,
                     stats.rtt_ms,
                     stats.bitrate_kbps,
+                    negotiated.bitrate_kbps,
                     stats.fps
                 );
                 diag_cap = 0;
@@ -2742,11 +3163,11 @@ fn spawn_client_decode_worker(
                 let gap_timeout = if is_wan_decode {
                     rtt_dur
                         .saturating_mul(5)
-                        .clamp(Duration::from_millis(130), Duration::from_millis(260))
+                        .clamp(Duration::from_millis(75), Duration::from_millis(180))
                 } else {
                     rtt_dur
                         .saturating_mul(3)
-                        .clamp(Duration::from_millis(80), Duration::from_millis(160))
+                        .clamp(Duration::from_millis(60), Duration::from_millis(120))
                 };
                 let gap_idr_cooldown = if is_wan_decode {
                     Duration::from_millis(500)
@@ -2883,7 +3304,7 @@ fn spawn_client_decode_worker(
                                 );
                                 awaiting_keyframe = true;
                                 gap_started_at = None;
-                                dec.flush();
+                                reorder_buf.clear();
                                 if last_gap_idr_at.elapsed() >= gap_idr_cooldown {
                                     last_gap_idr_at = Instant::now();
                                     let _ = decode_ev_tx.send(ClientDecodeEvent::RequestKeyFrame {
@@ -2963,7 +3384,7 @@ fn spawn_client_decode_worker(
                                 && !fallback_emitted_for_epoch
                                 && started.elapsed() >= gap_timeout
                             {
-                                if let Some(dec) = decoder.as_mut() {
+                                if decoder.is_some() {
                                     warn!(
                                         "client decode frame gap timeout: prev={:?} buffered_min={:?} len={} waited={}ms epoch={} -> flush & request IDR",
                                         last_decoded_frame_id,
@@ -2974,7 +3395,7 @@ fn spawn_client_decode_worker(
                                     );
                                     awaiting_keyframe = true;
                                     gap_started_at = None;
-                                    dec.flush();
+                                    reorder_buf.clear();
                                     if last_gap_idr_at.elapsed() >= gap_idr_cooldown {
                                         last_gap_idr_at = Instant::now();
                                         let _ = decode_ev_tx.send(
@@ -3185,7 +3606,11 @@ pub fn spawn_client_media_pipeline(
         let mut epoch_rx_frames: u64 = 0;
         let mut epoch_rx_idr_dg: u64 = 0;
 
+        let mut active_route = params.route;
+        let mut last_direct_rx_at = Instant::now();
         let mut recovery_tick = tokio::time::interval(Duration::from_millis(25));
+        let mut nack_tick = tokio::time::interval(Duration::from_millis(10));
+        nack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut audio_tick = tokio::time::interval(Duration::from_millis(5));
         audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -3207,14 +3632,14 @@ pub fn spawn_client_media_pipeline(
             "client mTLS-TCP ctrl",
         ));
 
-        let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(512);
         let media_rx = media.clone();
         let udp_recv_task = tokio::spawn(async move {
             let mut raw_buf = vec![0u8; 65536];
             loop {
-                match media_rx.recv_datagram(&mut raw_buf).await {
-                    Ok(plain) => {
-                        if udp_in_tx.send(plain).await.is_err() {
+                match media_rx.recv_datagram_with_src(&mut raw_buf).await {
+                    Ok((plain, src)) => {
+                        if udp_in_tx.send((plain, src)).await.is_err() {
                             break;
                         }
                     }
@@ -3225,6 +3650,30 @@ pub fn spawn_client_media_pipeline(
                 }
             }
         });
+
+        let mut punch_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        if matches!(params.route, RouteKind::EasyTierP2p | RouteKind::EasyTierRelay) {
+            let media_probe = media.clone();
+            let ctrl_probe = ctrl_out_tx.clone();
+            let sid_probe = params.session_id.clone();
+            let stun_probe = params.stun_servers.clone();
+            punch_tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let cands = media_probe.discover_candidates(&stun_probe).await;
+                if !cands.is_empty() {
+                    let cand_strings: Vec<String> = cands.iter().map(|a| a.to_string()).collect();
+                    info!(
+                        "client sending UdpPunchOffer ({} candidates: {:?})",
+                        cand_strings.len(),
+                        cand_strings
+                    );
+                    let _ = ctrl_probe.send(ControlMessage::UdpPunchOffer {
+                        session_id: sid_probe,
+                        candidates: cand_strings,
+                    });
+                }
+            }));
+        }
 
         // Trigger initial decoder creation immediately.
         push_ui_state(
@@ -3534,14 +3983,30 @@ pub fn spawn_client_media_pipeline(
                     }
                 }
                 maybe_dg = udp_in_rx.recv() => {
-                    let Some(bytes) = maybe_dg else {
+                    let Some((bytes, src_addr)) = maybe_dg else {
                         warn!("client UDP media rx closed");
                         if phase != StreamPhase::Error {
                             break;
                         }
                         continue;
                     };
+                    if src_addr != media.fallback_addr() && !src_addr.ip().is_loopback() {
+                        last_direct_rx_at = Instant::now();
+                        if !media.is_using_direct_upgrade() {
+                            media.switch_active_remote(src_addr);
+                            active_route = RouteKind::DirectUdpP2p;
+                            if let Ok(mut hud) = params.hud_stats.lock() {
+                                hud.route = Some(RouteKind::DirectUdpP2p);
+                            }
+                            info!("client UDP media hot-upgraded to direct P2P: {src_addr}");
+                        }
+                    }
                     if let Ok(hdr) = MediaDatagramHeader::decode(&bytes) {
+                        if hdr.packet_type() == Some(MediaDatagramType::MediaHelloAck)
+                            || hdr.packet_type() == Some(MediaDatagramType::MediaHello)
+                        {
+                            continue;
+                        }
                         if hdr.packet_type() == Some(MediaDatagramType::MediaPong) {
                             let now_us = (started_at.elapsed().as_micros() & 0xffff_ffff) as u32;
                             let sample_us = now_us.wrapping_sub(hdr.capture_ts_us).clamp(500, 2_000_000);
@@ -3725,8 +4190,42 @@ pub fn spawn_client_media_pipeline(
                         }) => {
                             if session_epoch < active_epoch {
                                 debug!(
+                                    target: LOG_DISPLAY,
                                     "ignoring stale HostSelectProfile epoch={} (active={})",
                                     session_epoch, active_epoch
+                                );
+                                continue;
+                            }
+                            let is_bitrate_only_hot_update = session_epoch == active_epoch
+                                && phase == StreamPhase::Streaming
+                                && profile.codec == current_profile.codec
+                                && profile.encode_width == current_profile.encode_width
+                                && profile.encode_height == current_profile.encode_height
+                                && profile.fps == current_profile.fps
+                                && profile.yuv444 == current_profile.yuv444
+                                && profile.hdr == current_profile.hdr
+                                && profile.client_backend == current_profile.client_backend;
+                            if is_bitrate_only_hot_update {
+                                current_profile = profile.clone();
+                                push_ui_state(
+                                    &params.ui_state_tx,
+                                    phase,
+                                    active_epoch,
+                                    total_tiers,
+                                    &current_profile,
+                                    current_rx_fps,
+                                    current_render_fps,
+                                    epoch_started_at.elapsed().as_millis() as u64,
+                                    input_uipi_blocked,
+                                    compat_mode,
+                                    privacy_screen_active,
+                                    status_notice.clone(),
+                                    last_error.clone(),
+                                );
+                                info!(
+                                    target: LOG_DISPLAY,
+                                    "client applied hot bitrate update epoch={} target={}kbps",
+                                    session_epoch, profile.bitrate_kbps
                                 );
                                 continue;
                             }
@@ -3766,18 +4265,20 @@ pub fn spawn_client_media_pipeline(
                                 profile: profile.clone(),
                             });
                             info!(
-                                "client applied HostSelectProfile epoch={} tier={} {:?} {}x{}@{} yuv444={}",
+                                target: LOG_DISPLAY,
+                                "client applied HostSelectProfile epoch={} tier={} {:?} {}x{}@{} target={}kbps yuv444={}",
                                 session_epoch,
                                 profile.tier_index,
                                 profile.codec,
                                 profile.encode_width,
                                 profile.encode_height,
                                 profile.fps,
+                                profile.bitrate_kbps,
                                 profile.yuv444
                             );
                         }
                         Ok(ControlMessage::StreamFailed { reason, .. }) => {
-                            warn!("host reported StreamFailed (tiers exhausted): {reason}");
+                            warn!(target: LOG_SESSION, "host reported StreamFailed (tiers exhausted): {reason}");
                             phase = StreamPhase::Error;
                             first_frame_deadline = None;
                             reconfig_deadline = None;
@@ -3884,6 +4385,35 @@ pub fn spawn_client_media_pipeline(
                         Ok(ControlMessage::ClipboardUpdate { payload, .. }) => {
                             clip_sink.apply(payload);
                         }
+                        Ok(ControlMessage::UdpPunchOffer { candidates, .. }) => {
+                            let targets: Vec<SocketAddr> = candidates
+                                .into_iter()
+                                .filter_map(|s| s.parse::<SocketAddr>().ok())
+                                .filter(|a| {
+                                    !a.ip().is_loopback()
+                                        && !a.ip().is_unspecified()
+                                        && a.port() != 0
+                                        && *a != media.fallback_addr()
+                                })
+                                .collect();
+                            if !targets.is_empty() && !media.is_using_direct_upgrade() {
+                                let media_punch = media.clone();
+                                let ep = active_epoch;
+                                punch_tasks.push(tokio::spawn(async move {
+                                    let start = Instant::now();
+                                    while start.elapsed() < Duration::from_millis(2500)
+                                        && !media_punch.is_using_direct_upgrade()
+                                    {
+                                        let ts = (start.elapsed().as_micros() & 0xffff_ffff) as u32;
+                                        let hello = encode_media_hello(ep, ts);
+                                        for &dst in &targets {
+                                            let _ = media_punch.send_datagram_to(dst, &hello).await;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                    }
+                                }));
+                            }
+                        }
                         Ok(ControlMessage::Telemetry(mut t)) => {
                             let sample = (shared_rtt_us.load(Ordering::Relaxed) as f32) / 1000.0;
                             if let Ok(mut hud) = params.hud_stats.lock() {
@@ -3892,7 +4422,7 @@ pub fn spawn_client_media_pipeline(
                                 t.render_p50_us = hud.local_render_us;
                                 t.loss_rate_pct = hud.stats.loss_rate_pct;
                                 t.fec_recovery_pct = hud.stats.fec_recovery_pct;
-                                hud.route = Some(params.route);
+                                hud.route = Some(active_route);
                                 hud.stats = t;
                             }
                         }
@@ -3903,10 +4433,113 @@ pub fn spawn_client_media_pipeline(
                         }
                     }
                 }
+                _ = nack_tick.tick() => {
+                    if matches!(phase, StreamPhase::ProbingFirstFrame | StreamPhase::Streaming) {
+                        let now = Instant::now();
+                        let rtt_us = shared_rtt_us.load(Ordering::Relaxed);
+                        let rtt = Duration::from_micros(u64::from(rtt_us));
+                        let min_age = (rtt / 2).clamp(Duration::from_millis(6), Duration::from_millis(20));
+                        let missing_ranges = reassembler.incomplete_block_ranges(min_age, now, 4);
+                        if !missing_ranges.is_empty() {
+                            for (fid, block_idx, base_shard_idx, bitmap) in missing_ranges {
+                                if let Some(action) = recovery.on_incomplete_block_range(
+                                    active_epoch,
+                                    fid,
+                                    block_idx,
+                                    base_shard_idx,
+                                    bitmap,
+                                    reassembler.last_emitted_frame_id(),
+                                    rtt,
+                                    now,
+                                ) {
+                                    match action {
+                                        RecoveryAction::SendNackBlock {
+                                            session_epoch,
+                                            frame_id,
+                                            block_idx,
+                                            base_shard_idx,
+                                            missing_bitmap,
+                                        } => {
+                                            let fast = encode_fast_nack_datagram(FastNackDatagram {
+                                                session_epoch,
+                                                frame_id,
+                                                block_idx,
+                                                base_shard_idx,
+                                                missing_bitmap,
+                                            });
+                                            let _ = media.try_send_datagram(&fast);
+                                        }
+                                        RecoveryAction::RequestKeyFrame {
+                                            session_epoch,
+                                            last_good_frame_id,
+                                        } => {
+                                            if can_send_pli(last_pli_sent_at, rtt, now) {
+                                                last_pli_sent_at = Some(now);
+                                                let _ = media.try_send_datagram(
+                                                    &encode_fast_pli_datagram(FastPliDatagram {
+                                                        session_epoch,
+                                                        last_good_frame_id,
+                                                    }),
+                                                );
+                                                let _ = ctrl_out_tx.send(ControlMessage::RequestKeyFrame {
+                                                    session_epoch,
+                                                    last_good_frame_id,
+                                                });
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if reassembler.last_emitted_frame_id().is_none()
+                            && now.duration_since(epoch_started_at) >= Duration::from_millis(300)
+                        {
+                            if let Some(RecoveryAction::RequestKeyFrame {
+                                session_epoch,
+                                last_good_frame_id,
+                            }) = recovery.on_incomplete_block_range(
+                                active_epoch,
+                                1,
+                                0,
+                                0,
+                                0,
+                                None,
+                                rtt,
+                                now,
+                            ) {
+                                if can_send_pli(last_pli_sent_at, rtt, now) {
+                                    last_pli_sent_at = Some(now);
+                                    let _ = media.try_send_datagram(&encode_fast_pli_datagram(
+                                        FastPliDatagram {
+                                            session_epoch,
+                                            last_good_frame_id,
+                                        },
+                                    ));
+                                    let _ = ctrl_out_tx.send(ControlMessage::RequestKeyFrame {
+                                        session_epoch,
+                                        last_good_frame_id,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 _ = recovery_tick.tick() => {
                     let now = Instant::now();
                     let rtt_us = shared_rtt_us.load(Ordering::Relaxed);
-                    let rtt = Duration::from_micros(u64::from(rtt_us));
+
+                    if media.is_using_direct_upgrade()
+                        && now.saturating_duration_since(last_direct_rx_at) >= Duration::from_millis(1500)
+                    {
+                        warn!("direct UDP P2P path stalled for 1500ms; reverting to EasyTier fallback");
+                        media.revert_to_fallback();
+                        active_route = params.route;
+                        if let Ok(mut hud) = params.hud_stats.lock() {
+                            hud.route = Some(active_route);
+                        }
+                        let ts = (started_at.elapsed().as_micros() & 0xffff_ffff) as u32;
+                        let _ = media.try_send_datagram(&encode_media_hello(active_epoch, ts));
+                    }
 
                     if now.duration_since(last_ping_at) >= Duration::from_millis(250) {
                         last_ping_at = now;
@@ -3944,90 +4577,6 @@ pub fn spawn_client_media_pipeline(
                         status_notice.clone(),
                         last_error.clone(),
                     );
-
-                    if matches!(phase, StreamPhase::ProbingFirstFrame | StreamPhase::Streaming) {
-                        if let Some((fid, block_idx, base_shard_idx, bitmap)) =
-                            reassembler.oldest_incomplete_block_range(Duration::from_millis(20), now)
-                        {
-                            if let Some(action) = recovery.on_incomplete_block_range(
-                                active_epoch,
-                                fid,
-                                block_idx,
-                                base_shard_idx,
-                                bitmap,
-                                reassembler.last_emitted_frame_id(),
-                                rtt,
-                                now,
-                            ) {
-                                match action {
-                                    RecoveryAction::SendNackBlock {
-                                        session_epoch,
-                                        frame_id,
-                                        block_idx,
-                                        base_shard_idx,
-                                        missing_bitmap,
-                                    } => {
-                                        let fast = encode_fast_nack_datagram(FastNackDatagram {
-                                            session_epoch,
-                                            frame_id,
-                                            block_idx,
-                                            base_shard_idx,
-                                            missing_bitmap,
-                                        });
-                                        let _ = media.try_send_datagram(&fast);
-                                    }
-                                    RecoveryAction::RequestKeyFrame {
-                                        session_epoch,
-                                        last_good_frame_id,
-                                    } => {
-                                        if can_send_pli(last_pli_sent_at, rtt, now) {
-                                            last_pli_sent_at = Some(now);
-                                            let _ = media.try_send_datagram(
-                                                &encode_fast_pli_datagram(FastPliDatagram {
-                                                    session_epoch,
-                                                    last_good_frame_id,
-                                                }),
-                                            );
-                                            let _ = ctrl_out_tx.send(ControlMessage::RequestKeyFrame {
-                                                session_epoch,
-                                                last_good_frame_id,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        } else if reassembler.last_emitted_frame_id().is_none()
-                            && now.duration_since(epoch_started_at) >= Duration::from_millis(300)
-                        {
-                            if let Some(RecoveryAction::RequestKeyFrame {
-                                session_epoch,
-                                last_good_frame_id,
-                            }) = recovery.on_incomplete_block_range(
-                                active_epoch,
-                                1,
-                                0,
-                                0,
-                                0,
-                                None,
-                                rtt,
-                                now,
-                            ) {
-                                if can_send_pli(last_pli_sent_at, rtt, now) {
-                                    last_pli_sent_at = Some(now);
-                                    let _ = media.try_send_datagram(&encode_fast_pli_datagram(
-                                        FastPliDatagram {
-                                            session_epoch,
-                                            last_good_frame_id,
-                                        },
-                                    ));
-                                    let _ = ctrl_out_tx.send(ControlMessage::RequestKeyFrame {
-                                        session_epoch,
-                                        last_good_frame_id,
-                                    });
-                                }
-                            }
-                        }
-                    }
 
                     if now.duration_since(last_feedback_at) >= Duration::from_millis(200) {
                         last_feedback_at = now;
@@ -4069,6 +4618,9 @@ pub fn spawn_client_media_pipeline(
         let _ = decode_thread.join();
         udp_recv_task.abort();
         ctrl_recv_task.abort();
+        for task in punch_tasks {
+            task.abort();
+        }
         params.ended.store(true, Ordering::Relaxed);
         info!(
             "client media pipeline exited: session_id={} preempted={}",
@@ -5112,8 +5664,16 @@ mod tests {
 
         let t0 = Instant::now();
         let mut abr = HostAbrState::new(&p1440, RouteKind::EasyTierP2p, t0);
-        // Normal ~15ms RTT, sparse desktop sending 2.8 Mbps with a brief 2.5% packet loss.
-        let act = abr.on_feedback_with_rtt(2.5, 0, 2_800, 15.0, false, t0 + Duration::from_secs(4));
+        // Normal ~15ms RTT, sparse desktop sending 2.8 Mbps with a brief 2.5% isolated loss:
+        // FEC + fast NACK absorbs mild loss without cutting target bitrate or FPS.
+        assert!(
+            abr.on_feedback_with_rtt(2.5, 0, 2_800, 15.0, false, t0 + Duration::from_secs(4))
+                .is_none(),
+            "mild isolated 2.5% loss should not slash bitrate on sparse desktop traffic"
+        );
+        // Sustained/heavier 4.5% loss on sparse desktop traffic applies a gentle rate step without
+        // collapsing target bitrate to the 2.8 Mbps sparse delivery figure.
+        let act = abr.on_feedback_with_rtt(4.5, 0, 2_800, 15.0, false, t0 + Duration::from_secs(5));
         match act {
             Some(HostAbrAction::Rate { bitrate_kbps, .. }) => {
                 assert!(
