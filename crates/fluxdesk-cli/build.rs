@@ -4,7 +4,7 @@ use std::process::Command;
 
 const CLI_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.3.3.0" processorArchitecture="amd64" name="io.fluxdesk.FluxDeskCLI" type="win32"/>
+  <assemblyIdentity version="0.3.4.0" processorArchitecture="amd64" name="io.fluxdesk.FluxDeskCLI" type="win32"/>
   <description>FluxDesk CLI</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -37,11 +37,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "FluxDesk"
             VALUE "FileDescription",  "FluxDesk Command Line Utility"
-            VALUE "FileVersion",      "0.3.3.0"
+            VALUE "FileVersion",      "0.3.4.0"
             VALUE "InternalName",     "fluxdesk-cli"
             VALUE "OriginalFilename", "fluxdesk-cli.exe"
             VALUE "ProductName",      "FluxDesk"
-            VALUE "ProductVersion",   "0.3.3.0"
+            VALUE "ProductVersion",   "0.3.4.0"
         END
     END
     BLOCK "VarFileInfo"

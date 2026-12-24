@@ -585,6 +585,10 @@ impl VideoEncoder for FfmpegEncoder {
         Ok(self.pending.pop_front())
     }
 
+    fn supports_dynamic_rate(&self) -> bool {
+        !matches!(self.config.backend, MediaBackend::FfmpegAmf)
+    }
+
     fn update_rate(&mut self, bitrate_kbps: u32, fps: u16) -> Result<(), MediaError> {
         let mut err_buf = [0 as c_char; 512];
         let bitrate_bps = bitrate_kbps.saturating_mul(1000).max(100_000);

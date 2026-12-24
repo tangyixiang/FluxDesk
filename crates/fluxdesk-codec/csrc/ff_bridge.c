@@ -741,13 +741,17 @@ int ff_enc_reconfigure_bitrate(
         set_err(err_buf, err_cap, "invalid encoder handle", 0);
         return FF_STATUS_ERR_RUNTIME;
     }
+    /* FFmpeg's hevc_amf/h264_amf only reads bit_rate during avcodec_open2 and ignores live
+       AVCodecContext mutations; report unsupported so the pipeline recreates the encoder. */
+    if (enc->backend == FF_BACKEND_AMF) {
+        set_err(err_buf, err_cap, "AMF requires encoder recreation for bitrate changes", 0);
+        return FF_STATUS_ERR_RUNTIME;
+    }
     /* Never mutate time_base, framerate, or rc_buffer_size on a live AVCodecContext:
        changing rc_buffer_size forces FFmpeg NVENC to call nvEncReconfigureEncoder(forceIDR=1)
        and resets VBV, causing periodic IDR bursts and QP pumping. */
     enc->ctx->bit_rate = (int64_t)bitrate_bps;
-    enc->ctx->rc_max_rate = (enc->backend == FF_BACKEND_AMF)
-        ? ((int64_t)bitrate_bps * 115) / 100
-        : ((int64_t)bitrate_bps * 125) / 100;
+    enc->ctx->rc_max_rate = ((int64_t)bitrate_bps * 125) / 100;
     return FF_STATUS_OK;
 }
 

@@ -63,6 +63,8 @@ pub struct StreamViewport {
     bridge: Arc<StreamBridge>,
     window_closing: Arc<AtomicBool>,
     meta: ActiveStreamMeta,
+    desired_fps: u16,
+    desired_bitrate_kbps: u32,
     focus_handle: FocusHandle,
     attachment: Option<StreamInputAttachment>,
     #[cfg(target_os = "macos")]
@@ -492,11 +494,16 @@ impl StreamViewport {
             .and_then(|id| displays.iter().position(|d| d.id.eq_ignore_ascii_case(id)))
             .unwrap_or(0) as u32;
 
+        let desired_fps = meta.negotiated.fps.max(15);
+        let desired_bitrate_kbps = meta.negotiated.bitrate_kbps.clamp(2_000, 150_000);
+
         Self {
             backend,
             bridge,
             window_closing,
             meta,
+            desired_fps,
+            desired_bitrate_kbps,
             focus_handle: cx.focus_handle(),
             attachment,
             #[cfg(target_os = "macos")]
@@ -761,6 +768,8 @@ impl StreamViewport {
             self.meta.negotiated.encode_height
         };
         let effective_fps = fps.min(self.active_display_max_fps()).max(15);
+        self.desired_fps = effective_fps;
+        self.desired_bitrate_kbps = bitrate_kbps;
         self.meta.negotiated.fps = effective_fps;
         self.meta.negotiated.bitrate_kbps = bitrate_kbps;
         self.bridge
@@ -790,7 +799,8 @@ impl StreamViewport {
         } else {
             self.meta.negotiated.encode_height
         };
-        let fps = self.meta.negotiated.fps.max(15);
+        let fps = self.desired_fps.max(15);
+        self.desired_bitrate_kbps = clamped;
         self.meta.negotiated.bitrate_kbps = clamped;
         self.bridge
             .send_control_cmd(ControlMessage::RequestStreamReconfig {
@@ -993,8 +1003,8 @@ impl StreamViewport {
             preset.height = Some(self.meta.negotiated.encode_height);
         }
         preset.display_id = self.active_display_id.clone();
-        preset.fps = u32::from(self.meta.negotiated.fps);
-        preset.bitrate_kbps = self.meta.negotiated.bitrate_kbps;
+        preset.fps = u32::from(self.desired_fps);
+        preset.bitrate_kbps = self.desired_bitrate_kbps;
         preset.swap_cmd_ctrl = !self.game_mode;
         preset.scale_mode = self.scale_mode;
         preset.sharpen = self.sharpen;
@@ -1008,8 +1018,8 @@ impl StreamViewport {
     fn apply_resolution(&mut self, dims: Option<(u32, u32)>) {
         self.selected_native_res = dims.is_none();
         let (width, height) = dims.unwrap_or((0, 0));
-        let fps = self.meta.negotiated.fps.max(30);
-        let bitrate_kbps = self.meta.negotiated.bitrate_kbps.max(3000);
+        let fps = self.desired_fps.max(15);
+        let bitrate_kbps = self.desired_bitrate_kbps.max(3000);
         if width > 0 && height > 0 {
             self.meta.negotiated.encode_width = width;
             self.meta.negotiated.encode_height = height;
@@ -1035,7 +1045,8 @@ impl StreamViewport {
         } else {
             self.meta.negotiated.encode_height
         };
-        let bitrate_kbps = self.meta.negotiated.bitrate_kbps.max(3000);
+        let bitrate_kbps = self.desired_bitrate_kbps.max(3000);
+        self.desired_fps = fps;
         self.meta.negotiated.fps = fps;
         self.bridge
             .send_control_cmd(ControlMessage::RequestStreamReconfig {
@@ -1974,8 +1985,8 @@ impl StreamViewport {
         let mut preset_row = div().flex().items_center().gap(px(5.0));
         for (idx, &(label, fps_val, kbps)) in QUALITY_PRESETS.iter().enumerate() {
             let eff_fps = fps_val.min(max_disp_fps);
-            let active = self.meta.negotiated.fps == eff_fps
-                && (i64::from(self.meta.negotiated.bitrate_kbps) - i64::from(kbps)).abs() <= 3000;
+            let active = self.desired_fps == eff_fps
+                && (i64::from(self.desired_bitrate_kbps) - i64::from(kbps)).abs() <= 3000;
             preset_row = preset_row.child(
                 div()
                     .id(("q-preset", idx))
@@ -2055,7 +2066,7 @@ impl StreamViewport {
 
         let mut fps_chips = div().flex().flex_wrap().gap(px(5.0));
         for (idx, &fps_val) in FPS_OPTIONS.iter().enumerate() {
-            let active = self.meta.negotiated.fps == fps_val;
+            let active = self.desired_fps == fps_val;
             fps_chips = fps_chips.child(chip_btn(
                 ("pop-fps", idx),
                 format!("{fps_val} fps"),
@@ -2128,7 +2139,7 @@ impl StreamViewport {
             col = col.child(pop_section("显示器", disp_chips));
         }
 
-        let cur_mbps = (self.meta.negotiated.bitrate_kbps / 1000).clamp(2, 150);
+        let cur_mbps = (self.desired_bitrate_kbps / 1000).clamp(2, 150);
         let mut bitrate_chips = div().flex().flex_wrap().items_center().gap(px(5.0));
         for (idx, &mbps) in BITRATE_OPTIONS_MBPS.iter().enumerate() {
             let active = cur_mbps == mbps;
@@ -2163,7 +2174,7 @@ impl StreamViewport {
                         "-5M",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            let next = this.meta.negotiated.bitrate_kbps.saturating_sub(5_000).max(2_000);
+                            let next = this.desired_bitrate_kbps.saturating_sub(5_000).max(2_000);
                             this.apply_bitrate(next);
                             cx.notify();
                         }),
@@ -2173,7 +2184,7 @@ impl StreamViewport {
                         "+5M",
                         false,
                         cx.listener(|this, _, _, cx| {
-                            let next = (this.meta.negotiated.bitrate_kbps + 5_000).min(150_000);
+                            let next = (this.desired_bitrate_kbps + 5_000).min(150_000);
                             this.apply_bitrate(next);
                             cx.notify();
                         }),

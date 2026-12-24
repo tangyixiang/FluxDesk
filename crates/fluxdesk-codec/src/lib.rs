@@ -173,6 +173,9 @@ pub trait VideoEncoder: Send {
     fn drain_pending(&mut self) -> Result<Option<EncodedPacket>, MediaError> {
         Ok(None)
     }
+    fn supports_dynamic_rate(&self) -> bool {
+        true
+    }
     fn update_rate(&mut self, bitrate_kbps: u32, fps: u16) -> Result<(), MediaError>;
 }
 

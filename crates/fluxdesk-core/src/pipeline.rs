@@ -1288,6 +1288,14 @@ impl HostAbrState {
         )
     }
 
+    fn should_recreate_encoder_for_rate(&self, target_kbps: u32, now: Instant) -> bool {
+        should_recreate_encoder_for_rate(
+            self.applied_enc_bitrate_kbps,
+            target_kbps,
+            now.saturating_duration_since(self.last_enc_rate_update_at),
+        )
+    }
+
     fn mark_encoder_rate_applied(&mut self, bitrate_kbps: u32, now: Instant) {
         self.applied_enc_bitrate_kbps = bitrate_kbps;
         self.last_enc_rate_update_at = now;
@@ -1441,6 +1449,23 @@ fn should_apply_encoder_rate_update(
     let meaningful_delta =
         u64::from(diff) * 100 >= u64::from(applied_kbps) * 18 && elapsed >= Duration::from_secs(2);
     severe_drop || meaningful_delta
+}
+
+fn should_recreate_encoder_for_rate(
+    applied_kbps: u32,
+    target_kbps: u32,
+    elapsed: Duration,
+) -> bool {
+    if applied_kbps == 0 || applied_kbps == target_kbps {
+        return false;
+    }
+    let severe_drop = target_kbps < applied_kbps
+        && u64::from(target_kbps) * 100 <= u64::from(applied_kbps) * 75
+        && elapsed >= Duration::from_secs(3);
+    let meaningful_recover = target_kbps > applied_kbps
+        && u64::from(target_kbps) * 100 >= u64::from(applied_kbps) * 125
+        && elapsed >= Duration::from_secs(5);
+    severe_drop || meaningful_recover
 }
 
 fn smooth_rtt_ms(prev_ms: f32, sample_ms: f32) -> f32 {
@@ -1783,8 +1808,11 @@ fn run_host_capture_encode_loop(
     if let Ok(mut p) = pacer.lock() {
         p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
     }
+    let mut desired_fps: u16 = negotiated.fps;
+    let mut desired_bitrate_kbps: u32 = negotiated.bitrate_kbps;
     let mut abr_state = HostAbrState::new(&negotiated, route, Instant::now());
     let mut last_rtt_poll_at = Instant::now();
+    let mut pending_pli_recreate: Option<(u32, u32, u16, u32)> = None;
 
     let mut last_frame: Option<fluxdesk_capture::CapturedFrame> = None;
     let mut capture_stall_recovery_attempted = false;
@@ -1816,29 +1844,44 @@ fn run_host_capture_encode_loop(
     let mut window_frames_sent: u16 = 0;
 
     while !shutdown.load(Ordering::Relaxed) {
-        let mut pending_abr_res: Option<(u32, u32, u16, u32)> = None;
+        let mut pending_abr_res: Option<(u32, u32, u16, u32)> = pending_pli_recreate.take();
         let cur_rtt_ms = (host_rtt_us.load(Ordering::Relaxed) as f32) / 1000.0;
         let (_, rtt_inflated_now, rtt_severe_now) = abr_state.update_rtt_baseline(cur_rtt_ms);
-        let mut apply_abr_action = |action: Option<HostAbrAction>,
-                                    abr_state: &mut HostAbrState,
-                                    encoder: &mut Option<Box<dyn VideoEncoder>>,
-                                    negotiated: &mut StreamProfile| {
+        let apply_abr_action = |action: Option<HostAbrAction>,
+                                abr_state: &mut HostAbrState,
+                                encoder: &mut Option<Box<dyn VideoEncoder>>,
+                                negotiated: &mut StreamProfile,
+                                pending_abr_res: &mut Option<(u32, u32, u16, u32)>| {
             match action {
                 Some(HostAbrAction::Rate { bitrate_kbps, fps }) => {
-                    negotiated.bitrate_kbps = bitrate_kbps;
                     negotiated.fps = fps;
-                    if let Ok(mut p) = pacer.lock() {
-                        p.set_target_bitrate_kbps(bitrate_kbps);
-                    }
+                    let supports_live = encoder
+                        .as_ref()
+                        .is_none_or(|enc| enc.supports_dynamic_rate());
                     let now = Instant::now();
-                    if abr_state.should_update_encoder_rate(bitrate_kbps, now) {
-                        if let Some(enc) = encoder.as_mut() {
-                            if let Err(err) = enc.update_rate(bitrate_kbps, fps) {
-                                warn!("host encoder update_rate failed: {err}");
-                            } else {
-                                abr_state.mark_encoder_rate_applied(bitrate_kbps, now);
+                    if supports_live {
+                        negotiated.bitrate_kbps = bitrate_kbps;
+                        if let Ok(mut p) = pacer.lock() {
+                            p.set_target_bitrate_kbps(bitrate_kbps);
+                        }
+                        if abr_state.should_update_encoder_rate(bitrate_kbps, now) {
+                            if let Some(enc) = encoder.as_mut() {
+                                if let Err(err) = enc.update_rate(bitrate_kbps, fps) {
+                                    warn!("host encoder update_rate failed: {err}");
+                                } else {
+                                    abr_state.mark_encoder_rate_applied(bitrate_kbps, now);
+                                }
                             }
                         }
+                    } else if abr_state.should_recreate_encoder_for_rate(bitrate_kbps, now) {
+                        // Backends without live bitrate update (e.g. AMF) keep pacer aligned
+                        // with the active encoder bitrate until a coarse recreate step fires.
+                        *pending_abr_res = Some((
+                            negotiated.encode_width,
+                            negotiated.encode_height,
+                            fps,
+                            bitrate_kbps,
+                        ));
                     }
                 }
                 Some(HostAbrAction::Resolution {
@@ -1847,7 +1890,7 @@ fn run_host_capture_encode_loop(
                     fps,
                     bitrate_kbps,
                 }) => {
-                    pending_abr_res = Some((width, height, fps, bitrate_kbps));
+                    *pending_abr_res = Some((width, height, fps, bitrate_kbps));
                 }
                 None => {}
             }
@@ -1882,7 +1925,7 @@ fn run_host_capture_encode_loop(
                         manual_quality_override.load(Ordering::Relaxed),
                         Instant::now(),
                     );
-                    apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated);
+                    apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated, &mut pending_abr_res);
                 }
                 HostEncoderCmd::ReconfigureResolution {
                     width,
@@ -1950,9 +1993,9 @@ fn run_host_capture_encode_loop(
                         == bpp_tier(aligned_w, aligned_h, effective_fps, effective_bitrate);
 
                     // Hot-update bitrate without encoder teardown when geometry, fps, and QP tier
-                    // are unchanged for zero-flicker tuning.
+                    // are unchanged and the active encoder backend supports live rate changes.
                     if same_geometry_and_fps && same_bpp_tier {
-                        if let Some(enc) = encoder.as_mut() {
+                        if let Some(enc) = encoder.as_mut().filter(|e| e.supports_dynamic_rate()) {
                             if enc.update_rate(effective_bitrate, effective_fps).is_ok() {
                                 negotiated.bitrate_kbps = effective_bitrate;
                                 if let Ok(mut p) = pacer.lock() {
@@ -1961,6 +2004,11 @@ fn run_host_capture_encode_loop(
                                 need_idr = true;
                                 last_idr_sent_at = None;
                                 if reset_abr {
+                                    desired_fps = effective_fps;
+                                    desired_bitrate_kbps = effective_bitrate;
+                                    pending_abr_res = None;
+                                    pli_storm_window.clear();
+                                    last_pli_backoff_at = None;
                                     abr_state.reset(&negotiated, Instant::now());
                                 } else {
                                     abr_state.mark_encoder_rate_applied(
@@ -2032,6 +2080,11 @@ fn run_host_capture_encode_loop(
                             need_idr = true;
                             last_idr_sent_at = None;
                             if reset_abr {
+                                desired_fps = effective_fps;
+                                desired_bitrate_kbps = effective_bitrate;
+                                pending_abr_res = None;
+                                pli_storm_window.clear();
+                                last_pli_backoff_at = None;
                                 abr_state.reset(&negotiated, Instant::now());
                             } else {
                                 abr_state.note_encoder_recreated(effective_bitrate, Instant::now());
@@ -2337,19 +2390,6 @@ fn run_host_capture_encode_loop(
                                     host_caps.displays = displays;
                                 }
                             }
-                            request_capture_reconfig(
-                                &capture_mailbox,
-                                CaptureConfig {
-                                    display_id: spec.display_id.clone(),
-                                    target_fps: u32::from(negotiated.fps),
-                                    capture_cursor_separately: true,
-                                    allow_wgc_fallback: true,
-                                },
-                            );
-                            last_frame = None;
-                            capture_stall_recovery_attempted = false;
-                            has_unencoded_fresh = false;
-                            next_encode_deadline = None;
                             let target_disp = spec
                                 .display_id
                                 .as_deref()
@@ -2360,7 +2400,32 @@ fn run_host_capture_encode_loop(
                                         .find(|d| d.id.eq_ignore_ascii_case(id))
                                 })
                                 .or_else(|| host_caps.displays.iter().find(|d| d.is_primary))
-                                .or_else(|| host_caps.displays.first());
+                                .or_else(|| host_caps.displays.first())
+                                .cloned();
+                            let restored_fps = target_disp
+                                .as_ref()
+                                .map(|d| {
+                                    let max_hz = if d.refresh_hz >= 30 {
+                                        u16::try_from(d.refresh_hz).unwrap_or(240)
+                                    } else {
+                                        240
+                                    };
+                                    desired_fps.min(max_hz).max(15)
+                                })
+                                .unwrap_or(desired_fps.max(15));
+                            request_capture_reconfig(
+                                &capture_mailbox,
+                                CaptureConfig {
+                                    display_id: spec.display_id.clone(),
+                                    target_fps: u32::from(restored_fps),
+                                    capture_cursor_separately: true,
+                                    allow_wgc_fallback: true,
+                                },
+                            );
+                            last_frame = None;
+                            capture_stall_recovery_attempted = false;
+                            has_unencoded_fresh = false;
+                            next_encode_deadline = None;
                             if let Some(disp) = target_disp {
                                 let cap_w = (disp.width.max(320) + 1) & !1;
                                 let cap_h = (disp.height.max(180) + 1) & !1;
@@ -2375,6 +2440,8 @@ fn run_host_capture_encode_loop(
                                 negotiated.capture_height = cap_h;
                                 negotiated.encode_width = enc_w;
                                 negotiated.encode_height = enc_h;
+                                negotiated.fps = restored_fps;
+                                negotiated.bitrate_kbps = desired_bitrate_kbps;
                                 negotiated.host_dpi_scale_pct =
                                     (disp.scale_factor.clamp(0.5, 4.0) * 100.0).round() as u16;
                                 capture_dpi_pct.store(
@@ -2400,8 +2467,12 @@ fn run_host_capture_encode_loop(
                                         ring.clear();
                                     }
                                     if let Ok(mut p) = pacer.lock() {
+                                        p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                                         p.clear_video();
                                     }
+                                    pending_abr_res = None;
+                                    pli_storm_window.clear();
+                                    last_pli_backoff_at = None;
                                     need_idr = true;
                                     last_idr_sent_at = None;
                                     abr_state.reset(&negotiated, Instant::now());
@@ -2453,13 +2524,29 @@ fn run_host_capture_encode_loop(
                                 host_caps.displays = displays;
                             }
                         }
+                        let target_disp = host_caps
+                            .displays
+                            .iter()
+                            .find(|d| d.id.eq_ignore_ascii_case(resolved))
+                            .cloned();
+                        let restored_fps = target_disp
+                            .as_ref()
+                            .map(|d| {
+                                let max_hz = if d.refresh_hz >= 30 {
+                                    u16::try_from(d.refresh_hz).unwrap_or(240)
+                                } else {
+                                    240
+                                };
+                                desired_fps.min(max_hz).max(15)
+                            })
+                            .unwrap_or(desired_fps.max(15));
                         let _ = host_input_tx
                             .send(HostInputCmd::SetActiveDisplay(Some(resolved.clone())));
                         request_capture_reconfig(
                             &capture_mailbox,
                             CaptureConfig {
                                 display_id: Some(resolved.clone()),
-                                target_fps: u32::from(negotiated.fps),
+                                target_fps: u32::from(restored_fps),
                                 capture_cursor_separately: true,
                                 allow_wgc_fallback: true,
                             },
@@ -2469,11 +2556,7 @@ fn run_host_capture_encode_loop(
                         capture_stall_recovery_attempted = false;
                         has_unencoded_fresh = false;
                         next_encode_deadline = None;
-                        if let Some(disp) = host_caps
-                            .displays
-                            .iter()
-                            .find(|d| d.id.eq_ignore_ascii_case(resolved))
-                        {
+                        if let Some(disp) = target_disp {
                             let cap_w = (disp.width.max(320) + 1) & !1;
                             let cap_h = (disp.height.max(180) + 1) & !1;
                             let (max_enc_w, max_enc_h) = active_encoder_bounds(
@@ -2498,6 +2581,8 @@ fn run_host_capture_encode_loop(
                                 Ordering::Relaxed,
                             );
                         }
+                        negotiated.fps = restored_fps;
+                        negotiated.bitrate_kbps = desired_bitrate_kbps;
                         encoder = None;
                         if let Ok(next_enc) = (encoder_factory)(EncoderConfig {
                             codec: negotiated.codec,
@@ -2517,8 +2602,12 @@ fn run_host_capture_encode_loop(
                                 ring.clear();
                             }
                             if let Ok(mut p) = pacer.lock() {
+                                p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                                 p.clear_video();
                             }
+                            pending_abr_res = None;
+                            pli_storm_window.clear();
+                            last_pli_backoff_at = None;
                             need_idr = true;
                             last_idr_sent_at = None;
                             abr_state.reset(&negotiated, Instant::now());
@@ -2545,7 +2634,7 @@ fn run_host_capture_encode_loop(
                 manual_quality_override.load(Ordering::Relaxed),
                 last_rtt_poll_at,
             );
-            apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated);
+            apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated, &mut pending_abr_res);
         }
 
         if let Some((width, height, fps, bitrate_kbps)) = pending_abr_res {
@@ -2840,14 +2929,25 @@ fn run_host_capture_encode_loop(
                             negotiated.bitrate_kbps,
                             clamped_kbps
                         );
-                        negotiated.bitrate_kbps = clamped_kbps;
-                        if let Ok(mut p) = pacer.lock() {
-                            p.set_target_bitrate_kbps(clamped_kbps);
+                        if encoder.as_ref().is_none_or(|e| e.supports_dynamic_rate()) {
+                            negotiated.bitrate_kbps = clamped_kbps;
+                            if let Ok(mut p) = pacer.lock() {
+                                p.set_target_bitrate_kbps(clamped_kbps);
+                            }
+                            if let Some(enc) = encoder.as_mut() {
+                                let _ = enc.update_rate(clamped_kbps, negotiated.fps);
+                            }
+                            abr_state.note_encoder_recreated(clamped_kbps, now_idr);
+                        } else {
+                            // AMF ignores live bitrate updates; recreate encoder + pacer together
+                            // on the next tick so IDR size and pacing rate stay aligned.
+                            pending_pli_recreate = Some((
+                                negotiated.encode_width,
+                                negotiated.encode_height,
+                                negotiated.fps,
+                                clamped_kbps,
+                            ));
                         }
-                        if let Some(enc) = encoder.as_mut() {
-                            let _ = enc.update_rate(clamped_kbps, negotiated.fps);
-                        }
-                        abr_state.note_encoder_recreated(clamped_kbps, now_idr);
                         last_pli_backoff_at = Some(now_idr);
                         pli_storm_window.clear();
                     }
@@ -5690,6 +5790,13 @@ mod tests {
         assert!(should_apply_encoder_rate_update(25_000, 19_000, Duration::from_secs(2)));
         // Severe drop (>= 30% cut) responds quickly after 800ms.
         assert!(should_apply_encoder_rate_update(25_000, 17_000, Duration::from_millis(850)));
+
+        // Non-dynamic-rate backends (e.g. AMF) only recreate on coarse steps with longer cooldown.
+        assert!(!should_recreate_encoder_for_rate(25_000, 21_000, Duration::from_secs(6)));
+        assert!(!should_recreate_encoder_for_rate(25_000, 18_000, Duration::from_secs(2)));
+        assert!(should_recreate_encoder_for_rate(25_000, 18_000, Duration::from_secs(3)));
+        assert!(!should_recreate_encoder_for_rate(18_000, 23_000, Duration::from_secs(4)));
+        assert!(should_recreate_encoder_for_rate(18_000, 23_000, Duration::from_secs(5)));
     }
 
     #[tokio::test]
