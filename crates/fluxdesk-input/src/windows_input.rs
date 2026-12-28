@@ -14,11 +14,12 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW, ReleaseDC,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput, VIRTUAL_KEY, VK_PAUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetSystemMetrics, HCURSOR, HICON, ICONINFO, IDC_APPSTARTING,
@@ -62,6 +63,30 @@ impl WindowsInputInjector {
             self.monitors_refreshed_at = Instant::now();
         }
         &self.cached_monitors
+    }
+
+    fn send_vk_key(&self, vk: VIRTUAL_KEY, pressed: bool) {
+        let flags = if pressed {
+            KEYBD_EVENT_FLAGS::default()
+        } else {
+            KEYEVENTF_KEYUP
+        };
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            log_send_input_uipi_warning();
+        }
     }
 
     fn send_key(&mut self, scan: WinScancode, pressed: bool) {
@@ -164,7 +189,19 @@ impl InputInjector for WindowsInputInjector {
             } => {
                 let mapped =
                     translate_hid_usage(hid_usage, self.source_os, OsKind::Windows, self.mode);
+                // Pause (HID 0x48) uses a multi-byte E1 scancode sequence on PS/2 that cannot
+                // be injected cleanly via single-byte KEYEVENTF_SCANCODE; inject VK_PAUSE directly.
+                if mapped == 0x48 {
+                    self.send_vk_key(VK_PAUSE, pressed);
+                    return Ok(());
+                }
                 if let Some(scan) = hid_usage_to_win_scancode(mapped) {
+                    // Suppress duplicate press events for lock keys (CapsLock/ScrollLock/NumLock)
+                    // while already held so remote key-repeat bursts never flicker toggle state.
+                    let is_lock_key = matches!(mapped, 0x39 | 0x47 | 0x53);
+                    if pressed && is_lock_key && self.pressed_scancodes.contains(&(scan.code, scan.extended)) {
+                        return Ok(());
+                    }
                     self.send_key(scan, pressed);
                 }
             }

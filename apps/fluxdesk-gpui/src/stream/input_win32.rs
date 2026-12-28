@@ -17,9 +17,9 @@ mod win32_impl {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-        VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
-        VK_TAB,
+        GetAsyncKeyState, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LCONTROL, VK_LMENU,
+        VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
     };
     use windows::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -418,6 +418,13 @@ mod win32_impl {
             || vk == VK_RSHIFT.0 as u32
     }
 
+    fn is_non_repeating_vk(vk: u32) -> bool {
+        is_pure_modifier_vk(vk)
+            || vk == VK_CAPITAL.0 as u32
+            || vk == VK_NUMLOCK.0 as u32
+            || vk == VK_SCROLL.0 as u32
+    }
+
     fn is_system_shortcut_vk(vk: u32, modifiers: u8) -> bool {
         let ctrl_down = (modifiers & 0x01) != 0;
         let shift_down = (modifiers & 0x02) != 0;
@@ -597,7 +604,7 @@ mod win32_impl {
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_repeat = pressed && ((lparam.0 >> 30) & 1) != 0;
-                if is_repeat && is_pure_modifier_vk(wparam.0 as u32) {
+                if is_repeat && is_non_repeating_vk(wparam.0 as u32) {
                     return LRESULT(0);
                 }
                 let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;

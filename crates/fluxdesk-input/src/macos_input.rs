@@ -40,6 +40,11 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const MULTI_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(500);
 const MULTI_CLICK_MAX_DIST_SQ: f64 = 36.0; // 6px radius
 
+const HID_USAGE_CAPS_LOCK: u16 = 0x39;
+const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
+const K_IOHID_CAPS_LOCK_STATE: i32 = 1;
+
+const K_CG_EVENT_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
 const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
@@ -71,6 +76,21 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut c_void;
+    fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
+    fn IOServiceOpen(service: u32, owning_task: u32, r#type: u32, connect: *mut u32) -> i32;
+    fn IOServiceClose(connect: u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOHIDGetModifierLockState(handle: u32, selector: i32, state: *mut bool) -> i32;
+    fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGMainDisplayID() -> CGDirectDisplayID;
@@ -81,6 +101,7 @@ unsafe extern "C" {
     ) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateKeyboardEvent(
@@ -117,6 +138,8 @@ pub struct MacOsInputInjector {
     pressed_buttons: HashSet<u8>,
     last_pos: CGPoint,
     active_flags: u64,
+    caps_lock_enabled: bool,
+    last_caps_toggle_at: Option<Instant>,
     active_display_id: Option<CGDirectDisplayID>,
     last_click_at: Option<Instant>,
     last_click_button: Option<u8>,
@@ -143,6 +166,7 @@ impl MacOsInputInjector {
                 }
             }
         };
+        let caps_lock_enabled = read_macos_caps_lock_state().unwrap_or_else(query_cg_caps_lock);
         Self {
             source_os,
             mode,
@@ -150,7 +174,13 @@ impl MacOsInputInjector {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             last_pos: initial_pos,
-            active_flags: 0,
+            active_flags: if caps_lock_enabled {
+                K_CG_EVENT_FLAG_ALPHA_SHIFT
+            } else {
+                0
+            },
+            caps_lock_enabled,
+            last_caps_toggle_at: None,
             active_display_id: None,
             last_click_at: None,
             last_click_button: None,
@@ -178,7 +208,24 @@ impl MacOsInputInjector {
     }
 
     fn recompute_modifier_flags(&mut self) {
-        self.active_flags = modifier_flags_from_pressed_keys(&self.pressed_keys);
+        // Sync live physical Caps Lock state unless we just toggled it moments ago
+        // (IOHIDSystem updates asynchronously within a few milliseconds).
+        let recently_toggled = self
+            .last_caps_toggle_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(80));
+        if !recently_toggled {
+            self.caps_lock_enabled = query_cg_caps_lock();
+        }
+        self.active_flags =
+            modifier_flags_from_pressed_keys(&self.pressed_keys, self.caps_lock_enabled);
+    }
+
+    fn toggle_caps_lock(&mut self) {
+        let next = toggle_macos_caps_lock_state().unwrap_or(!self.caps_lock_enabled);
+        self.caps_lock_enabled = next;
+        self.last_caps_toggle_at = Some(Instant::now());
+        self.active_flags =
+            modifier_flags_from_pressed_keys(&self.pressed_keys, self.caps_lock_enabled);
     }
 
     fn next_click_state(&mut self, button: u8, pressed: bool, now: Instant) -> i64 {
@@ -296,6 +343,16 @@ impl InputInjector for MacOsInputInjector {
                 hid_usage, pressed, ..
             } => {
                 let mapped = translate_hid_usage(hid_usage, self.source_os, OsKind::MacOs, self.mode);
+                if mapped == HID_USAGE_CAPS_LOCK {
+                    if pressed {
+                        if self.pressed_keys.insert(mapped) {
+                            self.toggle_caps_lock();
+                        }
+                    } else {
+                        self.pressed_keys.remove(&mapped);
+                    }
+                    return Ok(());
+                }
                 if pressed {
                     self.pressed_keys.insert(mapped);
                 } else {
@@ -379,7 +436,9 @@ impl InputInjector for MacOsInputInjector {
     fn release_all(&mut self) -> Result<()> {
         let keys: Vec<u16> = self.pressed_keys.drain().collect();
         for k in keys {
-            self.post_key(k, false);
+            if k != HID_USAGE_CAPS_LOCK {
+                self.post_key(k, false);
+            }
         }
         let btns: Vec<u8> = self.pressed_buttons.drain().collect();
         for b in btns {
@@ -388,7 +447,7 @@ impl InputInjector for MacOsInputInjector {
                 pressed: false,
             });
         }
-        self.active_flags = 0;
+        self.recompute_modifier_flags();
         self.click_count = 0;
         self.last_click_at = None;
         self.last_click_button = None;
@@ -404,8 +463,68 @@ impl InputInjector for MacOsInputInjector {
     }
 }
 
-fn modifier_flags_from_pressed_keys(pressed_keys: &HashSet<u16>) -> u64 {
+fn query_cg_caps_lock() -> bool {
+    unsafe {
+        (CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE)
+            & K_CG_EVENT_FLAG_ALPHA_SHIFT)
+            != 0
+    }
+}
+
+fn with_iokit_hid_connect<T>(f: impl FnOnce(u32) -> Option<T>) -> Option<T> {
+    unsafe {
+        let matching = IOServiceMatching(b"IOHIDSystem\0".as_ptr().cast());
+        if matching.is_null() {
+            return None;
+        }
+        let service = IOServiceGetMatchingService(0, matching);
+        if service == 0 {
+            return None;
+        }
+        let mut connect: u32 = 0;
+        let kr = IOServiceOpen(
+            service,
+            mach_task_self_,
+            K_IOHID_PARAM_CONNECT_TYPE,
+            &mut connect,
+        );
+        let _ = IOObjectRelease(service);
+        if kr != 0 || connect == 0 {
+            return None;
+        }
+        let result = f(connect);
+        let _ = IOServiceClose(connect);
+        result
+    }
+}
+
+fn read_macos_caps_lock_state() -> Option<bool> {
+    with_iokit_hid_connect(|connect| {
+        let mut state = false;
+        let kr = unsafe { IOHIDGetModifierLockState(connect, K_IOHID_CAPS_LOCK_STATE, &mut state) };
+        (kr == 0).then_some(state)
+    })
+}
+
+fn toggle_macos_caps_lock_state() -> Option<bool> {
+    with_iokit_hid_connect(|connect| {
+        let mut current = false;
+        let kr =
+            unsafe { IOHIDGetModifierLockState(connect, K_IOHID_CAPS_LOCK_STATE, &mut current) };
+        if kr != 0 {
+            return None;
+        }
+        let next = !current;
+        let set_kr = unsafe { IOHIDSetModifierLockState(connect, K_IOHID_CAPS_LOCK_STATE, next) };
+        (set_kr == 0).then_some(next)
+    })
+}
+
+fn modifier_flags_from_pressed_keys(pressed_keys: &HashSet<u16>, caps_lock_enabled: bool) -> u64 {
     let mut flags = 0u64;
+    if caps_lock_enabled {
+        flags |= K_CG_EVENT_FLAG_ALPHA_SHIFT;
+    }
     if pressed_keys.contains(&0xE0) || pressed_keys.contains(&0xE4) {
         flags |= K_CG_EVENT_FLAG_CONTROL;
     }
@@ -430,13 +549,28 @@ mod tests {
         let mut keys = HashSet::new();
         keys.insert(0xE1); // LShift
         keys.insert(0xE5); // RShift
-        assert_eq!(modifier_flags_from_pressed_keys(&keys), K_CG_EVENT_FLAG_SHIFT);
+        assert_eq!(
+            modifier_flags_from_pressed_keys(&keys, false),
+            K_CG_EVENT_FLAG_SHIFT
+        );
 
         keys.remove(&0xE1); // Release LShift while RShift still down
-        assert_eq!(modifier_flags_from_pressed_keys(&keys), K_CG_EVENT_FLAG_SHIFT);
+        assert_eq!(
+            modifier_flags_from_pressed_keys(&keys, false),
+            K_CG_EVENT_FLAG_SHIFT
+        );
 
         keys.remove(&0xE5);
-        assert_eq!(modifier_flags_from_pressed_keys(&keys), 0);
+        assert_eq!(modifier_flags_from_pressed_keys(&keys, false), 0);
+        assert_eq!(
+            modifier_flags_from_pressed_keys(&keys, true),
+            K_CG_EVENT_FLAG_ALPHA_SHIFT
+        );
+    }
+
+    #[test]
+    fn reads_iokit_caps_lock_state_without_mutating_host() {
+        assert!(read_macos_caps_lock_state().is_some());
     }
 
     #[test]
