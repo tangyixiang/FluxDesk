@@ -263,10 +263,12 @@ pub fn backend_to_ff(backend: MediaBackend) -> Result<i32, MediaError> {
         MediaBackend::FfmpegVpx => Ok(FF_BACKEND_VPX),
         MediaBackend::FfmpegD3d11va => Ok(FF_BACKEND_D3D11VA),
         MediaBackend::FfmpegSw => Ok(FF_BACKEND_SW),
-        MediaBackend::MacosVt => Err(MediaError::InitFailed {
-            backend,
-            detail: "MacosVt backend is unavailable on Windows".to_string(),
-        }),
+        MediaBackend::MacosVt | MediaBackend::AndroidMediacodec | MediaBackend::IosVt => {
+            Err(MediaError::InitFailed {
+                backend,
+                detail: format!("{backend:?} backend is unavailable on Windows"),
+            })
+        }
     }
 }
 
