@@ -167,6 +167,8 @@ fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
             MediaBackend::FfmpegSw => 6,
             MediaBackend::MacosVt => 7,
             MediaBackend::FfmpegMf => 8,
+            MediaBackend::AndroidMediacodec => 9,
+            MediaBackend::IosVt => 10,
         }
     };
     let (rx_fps, render_fps) = if overlay_visible {

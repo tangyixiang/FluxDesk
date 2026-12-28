@@ -14,8 +14,8 @@ pub const MDNS_SERVICE_TYPE: &str = "_fluxdesk._udp.local.";
 pub struct LanPeerRecord {
     pub device_id: String,
     pub hostname: String,
-    pub os: OsKind,
-    pub device_os: DeviceOs,
+    pub os: Option<OsKind>,
+    pub device_os: Option<DeviceOs>,
     pub device_kind: DeviceKind,
     pub ipv4: String,
     pub quic_port: u16,
@@ -66,13 +66,13 @@ impl LanDiscovery {
                                 .to_string();
                             let device_os = info
                                 .get_property_val_str("os")
-                                .and_then(DeviceOs::from_wire)
-                                .unwrap_or(DeviceOs::Linux);
-                            let os = device_os.to_protocol_os();
+                                .and_then(DeviceOs::from_wire);
+                            let os = device_os.map(DeviceOs::to_protocol_os);
                             let device_kind = info
                                 .get_property_val_str("device_type")
                                 .and_then(DeviceKind::from_wire)
-                                .unwrap_or_else(|| device_os.device_kind());
+                                .or_else(|| device_os.map(DeviceOs::device_kind))
+                                .unwrap_or(DeviceKind::Desktop);
                             let quic_port = info
                                 .get_property_val_str("quic_port")
                                 .and_then(|v| v.parse::<u16>().ok())

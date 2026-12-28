@@ -53,8 +53,8 @@ pub fn merge_discovered_devices(
             DeviceSnapshot {
                 device_id: lp.device_id,
                 hostname: lp.hostname,
-                os: Some(lp.os),
-                device_os: Some(lp.device_os),
+                os: lp.os,
+                device_os: lp.device_os,
                 device_kind: lp.device_kind,
                 route: RouteKind::LanDirect,
                 lan_ipv4: Some(lp.ipv4),
@@ -222,8 +222,8 @@ mod tests {
         let lan = vec![LanPeerRecord {
             device_id: "30290648f2ec9e5c".to_string(),
             hostname: "Win11".to_string(),
-            os: OsKind::Windows,
-            device_os: DeviceOs::Windows,
+            os: Some(OsKind::Windows),
+            device_os: Some(DeviceOs::Windows),
             device_kind: DeviceKind::Desktop,
             ipv4: "192.168.1.42".to_string(),
             quic_port: 17900,

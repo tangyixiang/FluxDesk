@@ -64,6 +64,8 @@ pub fn parse_backend_name(raw: &str) -> Option<MediaBackend> {
         "d3d11va" | "ffmpeg_d3d11va" => Some(MediaBackend::FfmpegD3d11va),
         "sw" | "ffmpeg_sw" => Some(MediaBackend::FfmpegSw),
         "vt" | "macos_vt" => Some(MediaBackend::MacosVt),
+        "android_mediacodec" | "mediacodec" => Some(MediaBackend::AndroidMediacodec),
+        "ios_vt" => Some(MediaBackend::IosVt),
         _ => None,
     }
 }
@@ -79,6 +81,8 @@ pub fn backend_cli_name(backend: MediaBackend) -> &'static str {
         MediaBackend::FfmpegD3d11va => "ffmpeg_d3d11va",
         MediaBackend::FfmpegSw => "ffmpeg_sw",
         MediaBackend::MacosVt => "macos_vt",
+        MediaBackend::AndroidMediacodec => "android_mediacodec",
+        MediaBackend::IosVt => "ios_vt",
     }
 }
 

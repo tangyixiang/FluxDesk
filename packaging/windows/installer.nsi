@@ -5,7 +5,7 @@
 !define APP_EXE "fluxdesk-gpui.exe"
 !define APP_CLI "fluxdesk-cli.exe"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.4"
+  !define APP_VERSION "0.3.5"
 !endif
 !ifndef DIST_DIR
   !define DIST_DIR "..\..\dist\windows\FluxDesk"

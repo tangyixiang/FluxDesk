@@ -58,6 +58,9 @@ pub enum MediaBackend {
     FfmpegSw,
     // macOS VideoToolbox
     MacosVt,
+    // Mobile hardware decode backends
+    AndroidMediacodec,
+    IosVt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

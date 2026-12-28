@@ -31,6 +31,36 @@ pub fn fit_within_bounds(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     (out_w, out_h)
 }
 
+/// Resolve the effective max dimension when a decoder reports `0` (meaning: no fixed client
+/// resolution cap, follow the remote host's native capture resolution up to encoder bounds).
+fn effective_max_dim(enc_max: u32, dec_max: u32) -> u32 {
+    match (enc_max, dec_max) {
+        (0, 0) => u32::MAX,
+        (e, 0) => e,
+        (0, d) => d,
+        (e, d) => e.min(d),
+    }
+}
+
+fn effective_fps(req_fps: u16, enc_max_fps: u16, dec_max_fps: u16) -> u16 {
+    let mut fps = req_fps;
+    if enc_max_fps > 0 {
+        fps = fps.min(enc_max_fps);
+    }
+    if dec_max_fps > 0 {
+        fps = fps.min(dec_max_fps);
+    }
+    fps.max(15)
+}
+
+fn is_tier34_decoder(dec: &CodecCapability) -> bool {
+    !dec.is_hardware
+        || matches!(
+            dec.backend,
+            MediaBackend::MacosVt | MediaBackend::AndroidMediacodec | MediaBackend::IosVt
+        )
+}
+
 /// Returns true only when host hardware encoder and client decoder share a YUV 4:4:4 capable codec.
 pub fn supports_mutual_yuv444(
     host_caps: &NodeCapabilities,
@@ -141,12 +171,12 @@ pub fn build_profile_ladder(
                         .filter(|d| d.codec == *codec && d.supports_yuv444)
                     {
                         let (bound_w, bound_h) = (
-                            enc.max_width.min(dec.max_width),
-                            enc.max_height.min(dec.max_height),
+                            effective_max_dim(enc.max_width, dec.max_width),
+                            effective_max_dim(enc.max_height, dec.max_height),
                         );
                         let (encode_width, encode_height) =
                             fit_within_bounds(capture_width, capture_height, bound_w, bound_h);
-                        let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
+                        let fps = effective_fps(req_fps, enc.max_fps, dec.max_fps);
                         tiers.push(StreamProfile {
                             tier_index: 0,
                             codec: *codec,
@@ -177,12 +207,12 @@ pub fn build_profile_ladder(
                     .filter(|d| d.codec == codec && d.is_hardware)
                 {
                     let (bound_w, bound_h) = (
-                        enc.max_width.min(dec.max_width),
-                        enc.max_height.min(dec.max_height),
+                        effective_max_dim(enc.max_width, dec.max_width),
+                        effective_max_dim(enc.max_height, dec.max_height),
                     );
                     let (encode_width, encode_height) =
                         fit_within_bounds(capture_width, capture_height, bound_w, bound_h);
-                    let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
+                    let fps = effective_fps(req_fps, enc.max_fps, dec.max_fps);
                     tiers.push(StreamProfile {
                         tier_index: 0,
                         codec,
@@ -205,20 +235,23 @@ pub fn build_profile_ladder(
         }
     }
 
-    // Tier 3: Hardware encode -> Software decode (FfmpegSw), or macOS VT H.264/HEVC scaled step-down.
+    // Tier 3: Hardware encode -> Software decode (FfmpegSw), or mobile/macOS VT H.264/HEVC scaled step-down.
     // Order H.264 before HEVC here for maximum cross-device decode stability & lower CPU usage.
     for codec in [VideoCodec::H264, VideoCodec::Hevc] {
         for enc in hw_encoders.iter().copied().filter(|e| e.codec == codec) {
-            for dec in decs_sorted.iter().copied().filter(|d| {
-                d.codec == codec && (!d.is_hardware || d.backend == MediaBackend::MacosVt)
-            }) {
+            for dec in decs_sorted
+                .iter()
+                .copied()
+                .filter(|d| d.codec == codec && is_tier34_decoder(d))
+            {
                 let (encode_width, encode_height) = fit_within_bounds(
                     capture_width,
                     capture_height,
-                    enc.max_width.min(dec.max_width).min(TIER3_SW_DECODE_MAX_WIDTH),
-                    enc.max_height.min(dec.max_height).min(TIER3_SW_DECODE_MAX_HEIGHT),
+                    effective_max_dim(enc.max_width, dec.max_width).min(TIER3_SW_DECODE_MAX_WIDTH),
+                    effective_max_dim(enc.max_height, dec.max_height)
+                        .min(TIER3_SW_DECODE_MAX_HEIGHT),
                 );
-                let fps = req_fps.min(enc.max_fps).min(dec.max_fps).max(15);
+                let fps = effective_fps(req_fps, enc.max_fps, dec.max_fps);
                 tiers.push(StreamProfile {
                     tier_index: 0,
                     codec,
@@ -240,20 +273,20 @@ pub fn build_profile_ladder(
         }
     }
 
-    // Tier 4: Software encode (OpenH264 first, then VP9) -> Software / macOS VT decode, capped to 1080p@30.
+    // Tier 4: Software encode (OpenH264 first, then VP9) -> Software / mobile / macOS VT decode, capped to 1080p@30.
     for enc in sw_encoders {
-        for dec in decs_sorted.iter().copied().filter(|d| {
-            d.codec == enc.codec && (!d.is_hardware || d.backend == MediaBackend::MacosVt)
-        }) {
+        for dec in decs_sorted
+            .iter()
+            .copied()
+            .filter(|d| d.codec == enc.codec && is_tier34_decoder(d))
+        {
             let (encode_width, encode_height) = fit_within_bounds(
                 capture_width,
                 capture_height,
-                enc.max_width.min(dec.max_width).min(TIER4_MAX_WIDTH),
-                enc.max_height.min(dec.max_height).min(TIER4_MAX_HEIGHT),
+                effective_max_dim(enc.max_width, dec.max_width).min(TIER4_MAX_WIDTH),
+                effective_max_dim(enc.max_height, dec.max_height).min(TIER4_MAX_HEIGHT),
             );
-            let fps = req_fps
-                .min(enc.max_fps)
-                .min(dec.max_fps)
+            let fps = effective_fps(req_fps, enc.max_fps, dec.max_fps)
                 .min(TIER4_MAX_FPS)
                 .max(15);
             tiers.push(StreamProfile {
@@ -540,5 +573,52 @@ mod tests {
         );
         assert_eq!((ladder[0].capture_width, ladder[0].capture_height), (3840, 2160));
         assert_eq!((ladder[0].encode_width, ladder[0].encode_height), (3840, 2160));
+    }
+
+    #[test]
+    fn mobile_backends_and_unbounded_ios_preserve_remote_resolution() {
+        let host = node(
+            vec![
+                cap(VideoCodec::Hevc, MediaBackend::FfmpegNvenc, true, 3840, 2160, 60, 10),
+                cap(VideoCodec::H264, MediaBackend::FfmpegOpenH264, false, 1920, 1080, 30, 80),
+            ],
+            Vec::new(),
+            Some((2560, 1440)),
+        );
+        let ios_client = node(
+            Vec::new(),
+            vec![
+                cap(VideoCodec::Hevc, MediaBackend::IosVt, true, 0, 0, 120, 10),
+                cap(VideoCodec::H264, MediaBackend::IosVt, true, 0, 0, 120, 20),
+            ],
+            None,
+        );
+        let ladder = build_profile_ladder(
+            &host,
+            &ios_client,
+            &ios_client.media.decoders,
+            &default_spec(),
+            RouteKind::LanDirect,
+            false,
+        );
+        assert_eq!(ladder[0].client_backend, MediaBackend::IosVt);
+        assert_eq!((ladder[0].encode_width, ladder[0].encode_height), (2560, 1440));
+        assert!(ladder.iter().any(|p| p.host_backend == MediaBackend::FfmpegOpenH264));
+
+        let android_client = node(
+            Vec::new(),
+            vec![cap(VideoCodec::Hevc, MediaBackend::AndroidMediacodec, true, 4096, 2160, 60, 10)],
+            None,
+        );
+        let android_ladder = build_profile_ladder(
+            &host,
+            &android_client,
+            &android_client.media.decoders,
+            &default_spec(),
+            RouteKind::EasyTierP2p,
+            false,
+        );
+        assert_eq!(android_ladder[0].client_backend, MediaBackend::AndroidMediacodec);
+        assert_eq!((android_ladder[0].encode_width, android_ladder[0].encode_height), (2560, 1440));
     }
 }
