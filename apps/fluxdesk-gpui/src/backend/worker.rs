@@ -360,6 +360,13 @@ async fn dispatch_command(
             refresh_snapshot(engine, snapshot).await;
         }
         BackendCommand::ConnectDevice { device, preset } => {
+            if !device.is_remoteable() {
+                set_error(
+                    snapshot,
+                    format!("{} 当前不支持被远程控制", device.hostname),
+                );
+                return;
+            }
             // Skip duplicate connection attempts for the same device; allow connecting to other devices concurrently.
             let already_active = active_streams
                 .lock()

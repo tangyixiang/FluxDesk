@@ -1,4 +1,5 @@
 pub mod datagram;
+pub mod discovery_meta;
 pub mod framing;
 pub mod identity;
 pub mod messages;
@@ -12,6 +13,11 @@ pub use datagram::{
     encode_fast_nack_datagram, encode_fast_pli_datagram, encode_media_hello,
     encode_media_hello_ack, encode_media_ping, encode_media_pong, encode_mouse_abs_datagram,
     encode_mouse_rel_datagram, encode_twcc_feedback_datagram,
+};
+pub use discovery_meta::{
+    DeviceKind, DeviceOs, EASYTIER_HOSTNAME_MAX_CHARS, ParsedEasyTierHostname,
+    device_id_matches_prefix, encode_easytier_hostname, parse_easytier_hostname,
+    same_normalized_hostname, strip_local_suffix,
 };
 pub use framing::{
     MAX_FRAME_SIZE, compute_auth_proof, decode_frame, encode_frame, read_frame, verify_auth_proof,

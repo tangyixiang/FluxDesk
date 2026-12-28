@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
-use fluxdesk_proto::{DEFAULT_QUIC_PORT, OsKind};
+use fluxdesk_platform::network::is_usable_lan_ipv4;
+use fluxdesk_proto::{DEFAULT_QUIC_PORT, DeviceKind, DeviceOs, OsKind};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -14,6 +15,8 @@ pub struct LanPeerRecord {
     pub device_id: String,
     pub hostname: String,
     pub os: OsKind,
+    pub device_os: DeviceOs,
+    pub device_kind: DeviceKind,
     pub ipv4: String,
     pub quic_port: u16,
     pub host_enabled: bool,
@@ -48,10 +51,12 @@ impl LanDiscovery {
                             if device_id == self_device_id {
                                 continue;
                             }
-                            let Some(ipv4) = info
-                                .get_addresses_v4()
-                                .into_iter()
-                                .find(|ip| !ip.is_loopback())
+                            let addrs: Vec<_> = info.get_addresses_v4().into_iter().collect();
+                            let Some(ipv4) = addrs
+                                .iter()
+                                .copied()
+                                .find(|ip| is_usable_lan_ipv4(*ip))
+                                .or_else(|| addrs.into_iter().find(|ip| !ip.is_loopback()))
                             else {
                                 continue;
                             };
@@ -59,11 +64,15 @@ impl LanDiscovery {
                                 .get_property_val_str("hostname")
                                 .unwrap_or_else(|| info.get_hostname())
                                 .to_string();
-                            let os = match info.get_property_val_str("os") {
-                                Some("windows") => OsKind::Windows,
-                                Some("macos") => OsKind::MacOs,
-                                _ => OsKind::Linux,
-                            };
+                            let device_os = info
+                                .get_property_val_str("os")
+                                .and_then(DeviceOs::from_wire)
+                                .unwrap_or(DeviceOs::Linux);
+                            let os = device_os.to_protocol_os();
+                            let device_kind = info
+                                .get_property_val_str("device_type")
+                                .and_then(DeviceKind::from_wire)
+                                .unwrap_or_else(|| device_os.device_kind());
                             let quic_port = info
                                 .get_property_val_str("quic_port")
                                 .and_then(|v| v.parse::<u16>().ok())
@@ -72,15 +81,18 @@ impl LanDiscovery {
                                     let p = info.get_port();
                                     if p > 0 { p } else { DEFAULT_QUIC_PORT }
                                 });
-                            let host_enabled = info
-                                .get_property_val_str("host_enabled")
-                                .map(|v| v == "1")
-                                .unwrap_or(false);
+                            let host_enabled = device_kind == DeviceKind::Desktop
+                                && info
+                                    .get_property_val_str("host_enabled")
+                                    .map(|v| v == "1")
+                                    .unwrap_or(false);
 
                             let record = LanPeerRecord {
                                 device_id: device_id.to_string(),
                                 hostname,
                                 os,
+                                device_os,
+                                device_kind,
                                 ipv4: ipv4.to_string(),
                                 quic_port,
                                 host_enabled,
@@ -123,15 +135,12 @@ impl LanDiscovery {
 
         let instance_name = format!("fluxdesk-{device_id}");
         let host_label = format!("{instance_name}.local.");
-        let os_str = match os {
-            OsKind::Windows => "windows",
-            OsKind::MacOs => "macos",
-            OsKind::Linux => "linux",
-        };
+        let device_os = DeviceOs::from_os_kind(os);
         let props = [
             ("device_id", device_id.to_string()),
             ("hostname", hostname.to_string()),
-            ("os", os_str.to_string()),
+            ("os", device_os.wire_name().to_string()),
+            ("device_type", device_os.device_kind().wire_name().to_string()),
             ("quic_port", quic_port.to_string()),
             (
                 "host_enabled",

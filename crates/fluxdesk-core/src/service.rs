@@ -12,8 +12,8 @@ use fluxdesk_platform::{
     recover_displays_if_sentinel_present,
 };
 use fluxdesk_proto::{
-    CodecCapability, ControlMessage, DeviceIdentity, MediaCapabilities, NodeCapabilities, OsKind,
-    RuntimeVersions, StreamProfile, StreamRequestSpec,
+    CodecCapability, ControlMessage, DeviceIdentity, DeviceOs, MediaCapabilities, NodeCapabilities,
+    OsKind, RuntimeVersions, StreamProfile, StreamRequestSpec, encode_easytier_hostname,
 };
 use tokio::sync::{broadcast, oneshot};
 use tracing::{info, warn};
@@ -407,7 +407,10 @@ impl FluxDeskEngine {
             .map(LanDiscovery::snapshot)
             .unwrap_or_default();
         let et_peers = self.easytier_peers();
-        let devices = merge_discovered_devices(lan_peers, et_peers.clone());
+        let self_device_id = self.identity.device_id();
+        let self_hostname = self.local_hostname();
+        let devices =
+            merge_discovered_devices(lan_peers, et_peers.clone(), self_device_id, &self_hostname);
         (et_peers, devices)
     }
 
@@ -422,6 +425,8 @@ impl FluxDeskEngine {
             .map(LanDiscovery::snapshot)
             .unwrap_or_default();
         let et = self.current_easytier();
+        let self_device_id = self.identity.device_id().to_string();
+        let self_hostname = self.local_hostname();
         move || {
             let (et_peers, et_running) = match et {
                 Some(ref arc) => match arc.lock() {
@@ -438,7 +443,12 @@ impl FluxDeskEngine {
                 },
                 None => (Vec::new(), false),
             };
-            let devices = merge_discovered_devices(lan_peers, et_peers.clone());
+            let devices = merge_discovered_devices(
+                lan_peers,
+                et_peers.clone(),
+                &self_device_id,
+                &self_hostname,
+            );
             (et_peers, et_running, devices)
         }
     }
@@ -581,7 +591,13 @@ impl FluxDeskEngine {
             );
         };
         let mut sup = EasyTierSupervisor::new(core_bin, cli_bin, cfg.easytier.rpc_portal_port);
-        sup.start(&cfg.easytier, hostname)?;
+        let et_hostname = encode_easytier_hostname(
+            hostname,
+            DeviceOs::from_os_kind(OsKind::current()),
+            cfg.host.enabled,
+            self.identity.device_id(),
+        );
+        sup.start(&cfg.easytier, &et_hostname)?;
         if let Ok(mut g) = self.easytier.lock() {
             *g = Some(Arc::new(Mutex::new(sup)));
         }

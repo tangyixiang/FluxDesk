@@ -1,4 +1,8 @@
 use fluxdesk_core::EasyTierNodeMode;
+use fluxdesk_proto::{
+    DeviceKind, device_id_matches_prefix, parse_easytier_hostname, same_normalized_hostname,
+};
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::app::FluxDeskApp;
@@ -194,8 +198,33 @@ fn render_peer_table(snap: &UiSnapshot) -> impl IntoElement {
             .child(div().w(px(75.0)).child("丢包")),
     );
 
+    let self_id = snap.capabilities.device_id.as_str();
+    let self_host = snap.capabilities.hostname.as_str();
+    let local_ips: Vec<&str> = snap
+        .easytier_peers
+        .iter()
+        .filter(|p| p.cost.eq_ignore_ascii_case("local"))
+        .map(|p| p.ipv4.split('/').next().unwrap_or("").trim())
+        .filter(|ip| !ip.is_empty() && *ip != "-")
+        .collect();
+
     for peer in &snap.easytier_peers {
-        let (path_label, path_bg, path_fg) = if peer.cost.eq_ignore_ascii_case("local") {
+        let is_local = peer.cost.eq_ignore_ascii_case("local");
+        let parsed = parse_easytier_hostname(&peer.hostname);
+        if !is_local {
+            let ip_clean = peer.ipv4.split('/').next().unwrap_or("").trim();
+            if !ip_clean.is_empty() && local_ips.contains(&ip_clean) {
+                continue;
+            }
+            if let Some(ref pfx) = parsed.device_id_prefix {
+                if device_id_matches_prefix(self_id, pfx) {
+                    continue;
+                }
+            } else if same_normalized_hostname(&parsed.display_name, self_host) {
+                continue;
+            }
+        }
+        let (path_label, path_bg, path_fg) = if is_local {
             ("本机", theme::bg_subtle(), theme::text_secondary())
         } else if peer.cost.eq_ignore_ascii_case("p2p") {
             ("直连", theme::green_soft(), theme::green_text())
@@ -206,6 +235,7 @@ fn render_peer_table(snap: &UiSnapshot) -> impl IntoElement {
             .lat_ms
             .map(|ms| format!("{ms:.0} ms"))
             .unwrap_or_else(|| "-".to_string());
+        let is_mobile = parsed.device_kind == DeviceKind::Mobile;
 
         table = table.child(
             div()
@@ -223,11 +253,21 @@ fn render_peer_table(snap: &UiSnapshot) -> impl IntoElement {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .child(peer.hostname.clone()),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(parsed.display_name),
+                        )
+                        .when(is_mobile, |el| {
+                            el.child(badge("移动端", theme::bg_subtle(), theme::text_muted()))
+                        }),
                 )
                 .child(div().w(px(130.0)).child(peer.ipv4.clone()))
                 .child(

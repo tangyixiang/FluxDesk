@@ -1,6 +1,6 @@
 use fluxdesk_core::{DeviceSnapshot, RouteKind};
 use fluxdesk_platform::PermissionState;
-use fluxdesk_proto::OsKind;
+use fluxdesk_proto::{DeviceKind, DeviceOs};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -483,14 +483,22 @@ fn render_device_card(
         .clone()
         .or_else(|| device.virtual_ipv4.clone())
         .unwrap_or_else(|| "-".to_string());
-    let os_label = device.os.map(|o| o.label()).unwrap_or("Remote");
-    let os_icon = match device.os {
-        Some(OsKind::Windows) => "icons/windows.svg",
-        Some(OsKind::MacOs) => "icons/macos.svg",
+    let is_mobile = device.device_kind == DeviceKind::Mobile;
+    let is_remoteable = device.is_remoteable();
+    let os_label = match (device.device_os, device.device_kind) {
+        (Some(os), DeviceKind::Mobile) => format!("{} · {}", os.label(), DeviceKind::Mobile.label()),
+        (Some(os), DeviceKind::Desktop) => os.label().to_string(),
+        (None, DeviceKind::Mobile) => DeviceKind::Mobile.label().to_string(),
+        (None, DeviceKind::Desktop) => DeviceKind::Desktop.label().to_string(),
+    };
+    let os_icon = match (device.device_os, device.device_kind) {
+        (_, DeviceKind::Mobile) => "icons/mobile.svg",
+        (Some(DeviceOs::Windows), _) => "icons/windows.svg",
+        (Some(DeviceOs::MacOs), _) => "icons/macos.svg",
         _ => "icons/devices.svg",
     };
 
-    let port_hint = format!(":{}", device.quic_port);
+    let port_hint = (device.quic_port > 0).then(|| format!(":{}", device.quic_port));
     let loss_hint = device.loss_rate.clone();
 
     let has_custom_preset = snap.config.device_presets.contains_key(&device.device_id);
@@ -593,7 +601,7 @@ fn render_device_card(
                 .text_size(px(12.0))
                 .text_color(theme::text_secondary())
                 .child(os_label)
-                .child(port_hint)
+                .when_some(port_hint, |el, p| el.child(p))
                 .when_some(loss_hint, |el, loss| el.child(format!("丢包 {loss}")))
                 .when(active_sid.is_some(), |el| {
                     el.child(
@@ -645,6 +653,11 @@ fn render_device_card(
                             .bg(theme::bg_subtle())
                             .text_color(theme::text_muted())
                             .child("设备离线");
+                    } else if !is_remoteable {
+                        btn = btn
+                            .bg(theme::bg_subtle())
+                            .text_color(theme::text_muted())
+                            .child(if is_mobile { "仅控制端" } else { "未开启被控" });
                     } else if is_this_connecting {
                         btn = btn
                             .bg(theme::accent_soft())
@@ -692,7 +705,7 @@ fn render_device_card(
                             .child("断开"),
                     )
                 })
-                .when(!offline, |el| {
+                .when(!offline && !is_mobile, |el| {
                     el.child(
                         div()
                             .id(("transfer-btn", global_idx))
@@ -717,43 +730,45 @@ fn render_device_card(
                             .child("传文件"),
                     )
                 })
-                .child(
-                    div()
-                        .id(("preset-btn", global_idx))
-                        .cursor_pointer()
-                        .h(px(34.0))
-                        .px(px(11.0))
-                        .rounded(px(8.0))
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(if has_custom_preset {
-                            theme::accent()
-                        } else {
-                            theme::border()
-                        })
-                        .hover(|s| s.bg(theme::bg_surface_hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(if has_custom_preset {
-                            theme::accent()
-                        } else {
-                            theme::text_primary()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let cfg = this.backend.read_snapshot().config;
-                            let preset = cfg
-                                .device_presets
-                                .get(&dev_preset.device_id)
-                                .unwrap_or(&cfg.stream_defaults);
-                            this.drafts.preset_modal = Some(StreamPresetModalState::from_device(
-                                dev_preset.clone(),
-                                preset,
-                            ));
-                            cx.notify();
-                        }))
-                        .child("预设"),
-                ),
+                .when(!is_mobile, |el| {
+                    el.child(
+                        div()
+                            .id(("preset-btn", global_idx))
+                            .cursor_pointer()
+                            .h(px(34.0))
+                            .px(px(11.0))
+                            .rounded(px(8.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(if has_custom_preset {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            })
+                            .hover(|s| s.bg(theme::bg_surface_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.5))
+                            .text_color(if has_custom_preset {
+                                theme::accent()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let cfg = this.backend.read_snapshot().config;
+                                let preset = cfg
+                                    .device_presets
+                                    .get(&dev_preset.device_id)
+                                    .unwrap_or(&cfg.stream_defaults);
+                                this.drafts.preset_modal = Some(StreamPresetModalState::from_device(
+                                    dev_preset.clone(),
+                                    preset,
+                                ));
+                                cx.notify();
+                            }))
+                            .child("预设"),
+                    )
+                }),
         )
 }
