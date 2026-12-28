@@ -11,8 +11,8 @@ pub mod secrets;
 
 pub use logging::{
     CategorizedLogFormatter, DailyFileLogMakeWriter, LOG_AUDIO, LOG_DISPLAY, LOG_INPUT,
-    LOG_NETWORK, LOG_SESSION, LOG_SYSTEM, LOG_TRANSFER, current_log_dir, init_daily_file_logging,
-    log_category_tag,
+    LOG_NETWORK, LOG_RETENTION_DAYS, LOG_SESSION, LOG_SYSTEM, LOG_TRANSFER, current_log_dir,
+    init_daily_file_logging, log_category_tag, prune_expired_logs,
 };
 
 pub use desktop::{

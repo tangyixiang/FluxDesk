@@ -705,6 +705,19 @@ async fn handle_incoming_control_session(
             total_bytes,
             sha256,
         } => {
+            let is_mobile_log =
+                file_name.starts_with("fluxdesk-mobile-") && file_name.ends_with(".log");
+            let dest_dir = if is_mobile_log {
+                let log_dir = fluxdesk_platform::current_log_dir();
+                let _ = std::fs::create_dir_all(&log_dir);
+                fluxdesk_platform::prune_expired_logs(
+                    &log_dir,
+                    fluxdesk_platform::LOG_RETENTION_DAYS,
+                );
+                log_dir
+            } else {
+                transfers_dir.clone()
+            };
             let ev_tx = events_tx.clone();
             if let Err(err) = receive_file_over_tcp(
                 &mut sess,
@@ -712,7 +725,7 @@ async fn handle_incoming_control_session(
                 file_name,
                 total_bytes,
                 sha256,
-                &transfers_dir,
+                &dest_dir,
                 &peer_name,
                 move |rec| {
                     let _ = ev_tx.send(EngineEvent::TransferUpdated(rec));

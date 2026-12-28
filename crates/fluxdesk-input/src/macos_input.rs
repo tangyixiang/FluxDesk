@@ -81,6 +81,8 @@ unsafe extern "C" {
     ) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateKeyboardEvent(
         source: CGEventSourceRef,
         virtual_key: u16,
@@ -128,16 +130,26 @@ impl MacOsInputInjector {
     pub fn new(source_os: OsKind, mode: KeyMappingMode) -> Self {
         let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
         let main_bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let initial_pos = unsafe {
+            let ev = CGEventCreate(std::ptr::null_mut());
+            if !ev.is_null() {
+                let loc = CGEventGetLocation(ev);
+                CFRelease(ev);
+                loc
+            } else {
+                CGPoint {
+                    x: main_bounds.origin.x + main_bounds.size.width * 0.5,
+                    y: main_bounds.origin.y + main_bounds.size.height * 0.5,
+                }
+            }
+        };
         Self {
             source_os,
             mode,
             source,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
-            last_pos: CGPoint {
-                x: main_bounds.origin.x + main_bounds.size.width * 0.5,
-                y: main_bounds.origin.y + main_bounds.size.height * 0.5,
-            },
+            last_pos: initial_pos,
             active_flags: 0,
             active_display_id: None,
             last_click_at: None,

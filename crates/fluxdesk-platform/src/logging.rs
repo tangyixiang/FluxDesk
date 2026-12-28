@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::Local;
+use chrono::{Duration, Local, NaiveDate};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -19,6 +19,9 @@ pub const LOG_AUDIO: &str = "fluxdesk::audio";
 pub const LOG_SESSION: &str = "fluxdesk::session";
 pub const LOG_TRANSFER: &str = "fluxdesk::transfer";
 pub const LOG_SYSTEM: &str = "fluxdesk::system";
+
+/// Number of days daily log files are retained on disk before automatic cleanup.
+pub const LOG_RETENTION_DAYS: i64 = 7;
 
 static ACTIVE_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -119,11 +122,61 @@ impl DailyFileState {
         let today = Local::now().format("%Y-%m-%d").to_string();
         if self.current_date != today || self.file.is_none() {
             let _ = std::fs::create_dir_all(&self.log_dir);
+            prune_expired_logs(&self.log_dir, LOG_RETENTION_DAYS);
             let path = self.log_dir.join(format!("fluxdesk-{today}.log"));
             self.file = OpenOptions::new().create(true).append(true).open(path).ok();
             self.current_date = today;
         }
         self.file.as_mut()
+    }
+}
+
+/// Extract an embedded `YYYY-MM-DD` date from daily or synced mobile log filenames
+/// (e.g. `fluxdesk-2026-12-28.log` or `fluxdesk-mobile-xiaomi-2026-12-28.log`).
+fn extract_log_filename_date(file_name: &str) -> Option<NaiveDate> {
+    if !file_name.ends_with(".log") {
+        return None;
+    }
+    let stem = file_name.strip_suffix(".log")?;
+    let bytes = stem.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    // Scan from the right so names with timestamps like `...-2026-12-28-170500` match cleanly.
+    for start in (0..=bytes.len() - 10).rev() {
+        let slice = &stem[start..start + 10];
+        if slice.as_bytes()[4] == b'-' && slice.as_bytes()[7] == b'-' {
+            if let Ok(date) = NaiveDate::parse_from_str(slice, "%Y-%m-%d") {
+                return Some(date);
+            }
+        }
+    }
+    None
+}
+
+/// Remove rotated desktop and synced mobile `.log` files older than `retain_days` days.
+pub fn prune_expired_logs(log_dir: &Path, retain_days: i64) {
+    let keep_days = retain_days.max(1);
+    let cutoff = Local::now().date_naive() - Duration::days(keep_days - 1);
+    let Ok(entries) = std::fs::read_dir(log_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("fluxdesk-") && name.ends_with(".log")) {
+            continue;
+        }
+        if let Some(file_date) = extract_log_filename_date(name) {
+            if file_date < cutoff {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -296,5 +349,50 @@ mod tests {
         assert_eq!(log_category_tag("fluxdesk_core::control::clipboard"), "TRANSFER");
         assert_eq!(log_category_tag("fluxdesk_core::negotiation"), "SESSION");
         assert_eq!(log_category_tag("fluxdesk_service::windows_service"), "SYSTEM");
+    }
+
+    #[test]
+    fn prune_expired_logs_retains_seven_days_and_deletes_older_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxdesk-log-prune-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let today = Local::now().date_naive();
+        let d_today = today.format("%Y-%m-%d");
+        let d_day6 = (today - Duration::days(6)).format("%Y-%m-%d");
+        let d_day7 = (today - Duration::days(7)).format("%Y-%m-%d");
+        let d_day10 = (today - Duration::days(10)).format("%Y-%m-%d");
+
+        let keep_today = dir.join(format!("fluxdesk-{d_today}.log"));
+        let keep_day6 = dir.join(format!("fluxdesk-{d_day6}.log"));
+        let keep_mobile = dir.join(format!("fluxdesk-mobile-xiaomi-{d_day6}-120000.log"));
+        let drop_day7 = dir.join(format!("fluxdesk-{d_day7}.log"));
+        let drop_mobile = dir.join(format!("fluxdesk-mobile-xiaomi-{d_day10}-120000.log"));
+        let keep_other = dir.join("notes.txt");
+
+        for p in [
+            &keep_today,
+            &keep_day6,
+            &keep_mobile,
+            &drop_day7,
+            &drop_mobile,
+            &keep_other,
+        ] {
+            std::fs::write(p, "x").unwrap();
+        }
+
+        prune_expired_logs(&dir, LOG_RETENTION_DAYS);
+
+        assert!(keep_today.exists());
+        assert!(keep_day6.exists());
+        assert!(keep_mobile.exists());
+        assert!(!drop_day7.exists());
+        assert!(!drop_mobile.exists());
+        assert!(keep_other.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
