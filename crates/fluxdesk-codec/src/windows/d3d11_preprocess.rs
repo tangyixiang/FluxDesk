@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
-    D3D11_BIND_VIDEO_ENCODER, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
@@ -563,8 +563,7 @@ pub struct D3D11Preprocessor {
     output_format: PreprocessFormat,
     width: u32,
     height: u32,
-    uav_slot: TargetSlot,
-    pool: Vec<ID3D11Texture2D>,
+    uav_slots: Vec<TargetSlot>,
     pool_idx: usize,
     staging_nv12: Option<ID3D11Texture2D>,
     cached_srvs: [Option<(usize, ID3D11ShaderResourceView)>; 3],
@@ -590,8 +589,15 @@ impl D3D11Preprocessor {
         let shader = compile_compute_shader(&device, output_format)?;
         let sampler = create_linear_sampler(&device)?;
         let cbuffer = create_constant_buffer(&device)?;
-        let uav_slot = create_target_slot(&device, aligned_w, aligned_h, output_format)?;
-        let pool = create_output_pool(&device, aligned_w, aligned_h, output_format)?;
+        let mut uav_slots = Vec::with_capacity(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            uav_slots.push(create_target_slot(
+                &device,
+                aligned_w,
+                aligned_h,
+                output_format,
+            )?);
+        }
 
         Ok(Self {
             device,
@@ -603,8 +609,7 @@ impl D3D11Preprocessor {
             output_format,
             width: aligned_w,
             height: aligned_h,
-            uav_slot,
-            pool,
+            uav_slots,
             pool_idx: 0,
             staging_nv12: None,
             cached_srvs: [None, None, None],
@@ -628,7 +633,8 @@ impl D3D11Preprocessor {
         self.output_format
     }
 
-    /// Convert, rotate, and scale `src_tex` into a pooled `NV12` / `P010` GPU texture.
+    /// Convert, rotate, and scale `src_tex` directly into a pooled `NV12` / `P010` / `BGRA8`
+    /// UAV GPU texture without an intermediate `CopyResource` or redundant pipeline `Flush`.
     pub fn process(
         &mut self,
         src_tex: &ID3D11Texture2D,
@@ -636,8 +642,11 @@ impl D3D11Preprocessor {
         rotation: CaptureRotation,
     ) -> Result<(ID3D11Texture2D, u32)> {
         let t0 = Instant::now();
-        let out_tex = self.pool[self.pool_idx].clone();
-        self.pool_idx = (self.pool_idx + 1) % self.pool.len();
+        let slot_idx = self.pool_idx % self.uav_slots.len();
+        self.pool_idx = self.pool_idx.wrapping_add(1);
+        let out_tex = self.uav_slots[slot_idx].tex.clone();
+        let uav_y = self.uav_slots[slot_idx].uav_y.clone();
+        let uav_uv = self.uav_slots[slot_idx].uav_uv.clone();
 
         let src_raw = src_tex.as_raw() as usize;
         let cached = self
@@ -724,11 +733,8 @@ impl D3D11Preprocessor {
                 let srvs = [Some(srv)];
                 self.context.CSSetShaderResources(0, Some(&srvs));
 
-                let uavs = [
-                    Some(self.uav_slot.uav_y.clone()),
-                    self.uav_slot.uav_uv.clone(),
-                ];
-                let uav_count = if self.uav_slot.uav_uv.is_some() { 2 } else { 1 };
+                let uav_count = if uav_uv.is_some() { 2 } else { 1 };
+                let uavs = [Some(uav_y), uav_uv];
                 self.context
                     .CSSetUnorderedAccessViews(0, uav_count, Some(uavs.as_ptr()), None);
 
@@ -749,9 +755,6 @@ impl D3D11Preprocessor {
                     .CSSetUnorderedAccessViews(0, uav_count, Some(null_uavs.as_ptr()), None);
                 let null_srvs = [None];
                 self.context.CSSetShaderResources(0, Some(&null_srvs));
-
-                self.context.CopyResource(&out_tex, &self.uav_slot.tex);
-                self.context.Flush();
                 Ok(())
             })();
             if let Some(mt) = &self.multithread {
@@ -1102,51 +1105,6 @@ fn create_constant_buffer(device: &ID3D11Device) -> Result<ID3D11Buffer> {
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buf)) }
         .context("CreateBuffer for CSC constants failed")?;
     buf.context("CreateBuffer returned None")
-}
-
-fn create_output_pool(
-    device: &ID3D11Device,
-    width: u32,
-    height: u32,
-    output_format: PreprocessFormat,
-) -> Result<Vec<ID3D11Texture2D>> {
-    let tex_fmt = match output_format {
-        PreprocessFormat::Nv12 => DXGI_FORMAT_NV12,
-        PreprocessFormat::P010 => DXGI_FORMAT_P010,
-        PreprocessFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
-    };
-    let mut pool = Vec::with_capacity(POOL_SIZE);
-    let preferred_flags = (D3D11_BIND_VIDEO_ENCODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-    let fallback_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-    let mut active_flags = preferred_flags;
-    for idx in 0..POOL_SIZE {
-        let mut desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: tex_fmt,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: active_flags,
-            ..Default::default()
-        };
-        let mut tex: Option<ID3D11Texture2D> = None;
-        let res = unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) };
-        if res.is_err() && idx == 0 && active_flags != fallback_flags {
-            active_flags = fallback_flags;
-            desc.BindFlags = active_flags;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
-                .with_context(|| format!("CreateTexture2D({output_format:?} pool) failed"))?;
-        } else {
-            res.with_context(|| format!("CreateTexture2D({output_format:?} pool) failed"))?;
-        }
-        pool.push(tex.context("CreateTexture2D returned None")?);
-    }
-    Ok(pool)
 }
 
 fn create_target_slot(

@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::mux::stun::{
-    build_binding_request, is_stun_binding_response, local_udp_candidate, parse_binding_response,
+    build_binding_request, is_stun_binding_response, local_udp_candidates, parse_binding_response,
     random_tx_id, resolve_stun_servers,
 };
 
@@ -342,7 +342,7 @@ impl MediaUdpServer {
             active: None,
             last_direct: None,
         }));
-        let (rx_tx, rx_rx) = mpsc::channel(512);
+        let (rx_tx, rx_rx) = mpsc::channel(1024);
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(
                 token,
@@ -418,6 +418,19 @@ impl HostMediaChannel {
             .is_some_and(|addr| !addr.ip().is_loopback())
     }
 
+    pub fn is_direct_lan_active(&self) -> bool {
+        self.peer_state
+            .lock()
+            .ok()
+            .and_then(|g| g.active)
+            .is_some_and(|addr| match addr.ip() {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_private() && fluxdesk_platform::is_usable_lan_ipv4(v4)
+                }
+                std::net::IpAddr::V6(_) => false,
+            })
+    }
+
     pub async fn recv_datagram(&mut self) -> Option<Vec<u8>> {
         self.rx.recv().await
     }
@@ -451,6 +464,19 @@ impl HostMediaSender {
             .ok()
             .and_then(|g| g.active)
             .is_some_and(|addr| !addr.ip().is_loopback())
+    }
+
+    pub fn is_direct_lan_active(&self) -> bool {
+        self.peer_state
+            .lock()
+            .ok()
+            .and_then(|g| g.active)
+            .is_some_and(|addr| match addr.ip() {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_private() && fluxdesk_platform::is_usable_lan_ipv4(v4)
+                }
+                std::net::IpAddr::V6(_) => false,
+            })
     }
 
     pub async fn discover_candidates(&self, stun_servers: &[String]) -> Vec<SocketAddr> {
@@ -663,7 +689,14 @@ async fn discover_socket_candidates(
     cache: Option<&StunCacheSlot>,
     custom_stun_servers: &[String],
 ) -> Vec<SocketAddr> {
-    let mut candidates: Vec<SocketAddr> = cache
+    // Always lead with real local LAN IPv4 candidates so same-LAN peers upgrade directly
+    // without wasting probes on proxy TUN interfaces or public NAT hairpins.
+    let mut candidates: Vec<SocketAddr> = socket
+        .local_addr()
+        .map(|local| local_udp_candidates(local.port()))
+        .unwrap_or_default();
+
+    let mut stun_addrs: Vec<SocketAddr> = cache
         .and_then(|slot| {
             slot.lock().ok().and_then(|g| {
                 g.as_ref()
@@ -673,7 +706,7 @@ async fn discover_socket_candidates(
         })
         .unwrap_or_default();
 
-    if candidates.is_empty() {
+    if stun_addrs.is_empty() {
         let servers = resolve_stun_servers(custom_stun_servers).await;
         if !servers.is_empty() {
             let mut tx_ids = Vec::with_capacity(servers.len());
@@ -702,8 +735,8 @@ async fn discover_socket_candidates(
                     .await
                 {
                     Ok((Ok(addr), _, remaining_futs)) => {
-                        if !candidates.contains(&addr) {
-                            candidates.push(addr);
+                        if !stun_addrs.contains(&addr) {
+                            stun_addrs.push(addr);
                         }
                         if !got_first {
                             got_first = true;
@@ -721,10 +754,10 @@ async fn discover_socket_candidates(
                 }
             }
 
-            if !candidates.is_empty() {
+            if !stun_addrs.is_empty() {
                 if let Some(slot) = cache {
                     if let Ok(mut g) = slot.lock() {
-                        *g = Some((candidates.clone(), Instant::now()));
+                        *g = Some((stun_addrs.clone(), Instant::now()));
                     }
                 }
             }
@@ -737,11 +770,9 @@ async fn discover_socket_candidates(
         }
     }
 
-    if let Ok(local) = socket.local_addr() {
-        if let Some(lan_addr) = local_udp_candidate(local.port()) {
-            if !candidates.contains(&lan_addr) {
-                candidates.push(lan_addr);
-            }
+    for addr in stun_addrs {
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
         }
     }
     candidates

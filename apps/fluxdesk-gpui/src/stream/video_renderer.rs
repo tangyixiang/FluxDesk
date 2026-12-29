@@ -1394,8 +1394,10 @@ float4 main(VSOut input) : SV_TARGET {
 #[cfg(target_os = "macos")]
 mod metal_impl {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Result, bail};
     use block2::RcBlock;
@@ -1405,13 +1407,22 @@ mod metal_impl {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::msg_send;
     use objc2_foundation::{NSError, NSString};
-    use tracing::info;
+    use tracing::{info, warn};
 
     use super::compute_video_rect;
 
     type CVMetalTextureCacheRef = *mut c_void;
     type CVMetalTextureRef = *mut c_void;
     type CVPixelBufferRef = *mut c_void;
+    type CVDisplayLinkRef = *mut c_void;
+    type CVDisplayLinkOutputCallback = unsafe extern "C" fn(
+        display_link: CVDisplayLinkRef,
+        in_now: *const c_void,
+        in_output_time: *const c_void,
+        flags_in: u64,
+        flags_out: *mut u64,
+        display_link_context: *mut c_void,
+    ) -> i32;
 
     // MTLPixelFormat constants
     const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
@@ -1715,6 +1726,15 @@ fragment float4 yuv444_fs(
         ) -> i32;
         fn CVMetalTextureGetTexture(image: CVMetalTextureRef) -> *mut AnyObject;
         fn CVMetalTextureCacheFlush(texture_cache: CVMetalTextureCacheRef, options: u64);
+        fn CVDisplayLinkCreateWithActiveCGDisplays(display_link_out: *mut CVDisplayLinkRef) -> i32;
+        fn CVDisplayLinkSetOutputCallback(
+            display_link: CVDisplayLinkRef,
+            callback: CVDisplayLinkOutputCallback,
+            user_info: *mut c_void,
+        ) -> i32;
+        fn CVDisplayLinkStart(display_link: CVDisplayLinkRef) -> i32;
+        fn CVDisplayLinkStop(display_link: CVDisplayLinkRef) -> i32;
+        fn CVDisplayLinkRelease(display_link: CVDisplayLinkRef);
     }
 
     pub(crate) fn compile_metal_pipelines(
@@ -1837,15 +1857,82 @@ fragment float4 yuv444_fs(
         }
     }
 
-    /// macOS bottom-layer `CAMetalLayer` dual-layer native video compositor mounted below GPUI's
-    /// transparent Metal `CALayer` inside the shared `NSView`. Decoded `CVPixelBuffer` frames are
-    /// mapped zero-copy via `CVMetalTextureCacheCreateTextureFromImage` and rendered directly to
-    /// the dedicated `CAMetalLayer` with zero GPUI redraws.
-    pub struct MetalDualLayerRenderer {
-        ns_view: usize,
+    enum PendingMetalFrame {
+        Cv {
+            pb: CVPixelBufferRef,
+            width: u32,
+            height: u32,
+        },
+        CpuNv12 {
+            width: u32,
+            height: u32,
+            y_plane: Vec<u8>,
+            y_stride: usize,
+            uv_plane: Vec<u8>,
+            uv_stride: usize,
+            is_full_range: bool,
+        },
+        CpuYuv444 {
+            width: u32,
+            height: u32,
+            y_plane: Vec<u8>,
+            y_stride: usize,
+            u_plane: Vec<u8>,
+            u_stride: usize,
+            v_plane: Vec<u8>,
+            v_stride: usize,
+            is_full_range: bool,
+        },
+    }
+
+    unsafe impl Send for PendingMetalFrame {}
+
+    impl Drop for PendingMetalFrame {
+        fn drop(&mut self) {
+            if let Self::Cv { pb, .. } = self {
+                if !pb.is_null() {
+                    unsafe {
+                        CFRelease(*pb);
+                    }
+                    *pb = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    struct VsyncQueueState {
+        pending: Option<PendingMetalFrame>,
+        re_present: bool,
+        stop: bool,
+    }
+
+    struct VsyncShared {
+        state: Mutex<VsyncQueueState>,
+        cv: Condvar,
+        vsync_seq: AtomicU64,
+        has_display_link: AtomicBool,
+        render_us_ema: AtomicU32,
+    }
+
+    unsafe extern "C" fn vsync_display_link_callback(
+        _display_link: CVDisplayLinkRef,
+        _in_now: *const c_void,
+        _in_output_time: *const c_void,
+        _flags_in: u64,
+        _flags_out: *mut u64,
+        display_link_context: *mut c_void,
+    ) -> i32 {
+        if !display_link_context.is_null() {
+            let shared = unsafe { &*(display_link_context as *const VsyncShared) };
+            shared.vsync_seq.fetch_add(1, Ordering::Release);
+            shared.cv.notify_one();
+        }
+        0
+    }
+
+    struct MetalRenderCore {
         mtl_device: Retained<AnyObject>,
         cmd_queue: Retained<AnyObject>,
-        video_view: Option<Retained<AnyObject>>,
         metal_layer: Retained<AnyObject>,
         nv12_pipeline: Retained<AnyObject>,
         p010_pipeline: Retained<AnyObject>,
@@ -1858,12 +1945,29 @@ fragment float4 yuv444_fs(
         cpu_tex_size: (u32, u32),
         cpu_444_size: (u32, u32),
         last_frame: LastMetalFrame,
-        backing_scale: f64,
         client_size: (u32, u32),
         video_size: (u32, u32),
         scale_mode: VideoScaleMode,
         sharpen: bool,
-        render_us_ema: AtomicU32,
+    }
+
+    unsafe impl Send for MetalRenderCore {}
+
+    /// macOS bottom-layer `CAMetalLayer` dual-layer native video compositor mounted below GPUI's
+    /// transparent Metal `CALayer` inside the shared `NSView`. Decoded `CVPixelBuffer` frames are
+    /// mapped zero-copy via `CVMetalTextureCacheCreateTextureFromImage` and presented on a
+    /// `CVDisplayLink`-paced VSync thread so network/encode jitter does not cause micro-stutter.
+    pub struct MetalDualLayerRenderer {
+        ns_view: usize,
+        video_view: Option<Retained<AnyObject>>,
+        metal_layer: Retained<AnyObject>,
+        backing_scale: f64,
+        client_size: (u32, u32),
+        core: Arc<Mutex<MetalRenderCore>>,
+        vsync: Arc<VsyncShared>,
+        display_link: CVDisplayLinkRef,
+        display_link_ctx: *const VsyncShared,
+        present_thread: Option<JoinHandle<()>>,
     }
 
     unsafe impl Send for MetalDualLayerRenderer {}
@@ -1911,8 +2015,9 @@ fragment float4 yuv444_fs(
                 let layer_cls = AnyClass::get(c"CAMetalLayer")
                     .ok_or_else(|| anyhow::anyhow!("CAMetalLayer class unavailable"))?;
                 let layer_alloc: *mut AnyObject = msg_send![layer_cls, alloc];
-                let metal_layer = Retained::from_raw(msg_send![layer_alloc, init])
-                    .ok_or_else(|| anyhow::anyhow!("CAMetalLayer init failed"))?;
+                let metal_layer: Retained<AnyObject> =
+                    Retained::from_raw(msg_send![layer_alloc, init])
+                        .ok_or_else(|| anyhow::anyhow!("CAMetalLayer init failed"))?;
 
                 let w = client_w.max(1);
                 let h = client_h.max(1);
@@ -1926,7 +2031,7 @@ fragment float4 yuv444_fs(
                     CGColorSpaceRelease(srgb_space);
                 }
                 let _: () = msg_send![&*metal_layer, setFramebufferOnly: Bool::YES];
-                let _: () = msg_send![&*metal_layer, setDisplaySyncEnabled: Bool::NO];
+                let _: () = msg_send![&*metal_layer, setDisplaySyncEnabled: Bool::YES];
                 let _: () = msg_send![&*metal_layer, setMaximumDrawableCount: 3usize];
                 let _: () = msg_send![&*metal_layer, setOpaque: Bool::YES];
                 let _: () = msg_send![&*metal_layer, setContentsScale: backing_scale];
@@ -1968,19 +2073,10 @@ fragment float4 yuv444_fs(
                 };
                 commit_transaction();
 
-                info!(
-                    "macOS CAMetalLayer dual-layer compositor attached ({}x{}, scale={:.1}x, sibling_view={})",
-                    w,
-                    h,
-                    backing_scale,
-                    video_view.is_some()
-                );
-                Ok(Self {
-                    ns_view: ns_view_isize as usize,
+                let core = Arc::new(Mutex::new(MetalRenderCore {
                     mtl_device,
                     cmd_queue,
-                    video_view,
-                    metal_layer,
+                    metal_layer: metal_layer.clone(),
                     nv12_pipeline,
                     p010_pipeline,
                     yuv444_pipeline,
@@ -1992,12 +2088,153 @@ fragment float4 yuv444_fs(
                     cpu_tex_size: (0, 0),
                     cpu_444_size: (0, 0),
                     last_frame: LastMetalFrame::None,
-                    backing_scale,
                     client_size: (w, h),
                     video_size: (0, 0),
                     scale_mode: VideoScaleMode::Contain,
                     sharpen: true,
+                }));
+
+                let vsync = Arc::new(VsyncShared {
+                    state: Mutex::new(VsyncQueueState {
+                        pending: None,
+                        re_present: false,
+                        stop: false,
+                    }),
+                    cv: Condvar::new(),
+                    vsync_seq: AtomicU64::new(0),
+                    has_display_link: AtomicBool::new(false),
                     render_us_ema: AtomicU32::new(0),
+                });
+
+                let mut display_link: CVDisplayLinkRef = std::ptr::null_mut();
+                let mut display_link_ctx: *const VsyncShared = std::ptr::null();
+                if CVDisplayLinkCreateWithActiveCGDisplays(&mut display_link) == 0
+                    && !display_link.is_null()
+                {
+                    let ctx_ptr = Arc::into_raw(Arc::clone(&vsync));
+                    if CVDisplayLinkSetOutputCallback(
+                        display_link,
+                        vsync_display_link_callback,
+                        ctx_ptr as *mut c_void,
+                    ) == 0
+                        && CVDisplayLinkStart(display_link) == 0
+                    {
+                        vsync.has_display_link.store(true, Ordering::Release);
+                        display_link_ctx = ctx_ptr;
+                    } else {
+                        CVDisplayLinkRelease(display_link);
+                        display_link = std::ptr::null_mut();
+                        drop(Arc::from_raw(ctx_ptr));
+                    }
+                }
+
+                let core_bg = Arc::clone(&core);
+                let vsync_bg = Arc::clone(&vsync);
+                let present_thread = std::thread::Builder::new()
+                    .name("fluxdesk-metal-vsync".to_string())
+                    .spawn(move || {
+                        let mut last_presented_vsync =
+                            vsync_bg.vsync_seq.load(Ordering::Acquire);
+                        loop {
+                            let (frame_to_draw, do_re_present) = {
+                                let Ok(mut st) = vsync_bg.state.lock() else {
+                                    break;
+                                };
+                                loop {
+                                    if st.stop {
+                                        return;
+                                    }
+                                    if st.re_present {
+                                        st.re_present = false;
+                                        break (st.pending.take(), true);
+                                    }
+                                    if st.pending.is_some() {
+                                        if vsync_bg.has_display_link.load(Ordering::Acquire) {
+                                            let cur = vsync_bg.vsync_seq.load(Ordering::Acquire);
+                                            if cur == last_presented_vsync {
+                                                let Ok((g, timeout)) = vsync_bg
+                                                    .cv
+                                                    .wait_timeout(st, Duration::from_millis(18))
+                                                else {
+                                                    return;
+                                                };
+                                                st = g;
+                                                if st.stop {
+                                                    return;
+                                                }
+                                                let after =
+                                                    vsync_bg.vsync_seq.load(Ordering::Acquire);
+                                                if after != last_presented_vsync
+                                                    || timeout.timed_out()
+                                                    || st.re_present
+                                                {
+                                                    last_presented_vsync = after;
+                                                    let re = std::mem::replace(
+                                                        &mut st.re_present,
+                                                        false,
+                                                    );
+                                                    break (st.pending.take(), re);
+                                                }
+                                                continue;
+                                            }
+                                            last_presented_vsync = cur;
+                                        }
+                                        break (st.pending.take(), false);
+                                    }
+                                    let Ok(g) = vsync_bg.cv.wait(st) else {
+                                        return;
+                                    };
+                                    st = g;
+                                }
+                            };
+
+                            let t0 = Instant::now();
+                            let draw_res = if let Ok(mut c) = core_bg.lock() {
+                                if let Some(pending) = frame_to_draw {
+                                    c.present_pending(pending)
+                                } else if do_re_present {
+                                    c.re_present_last_frame()
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                break;
+                            };
+                            if let Err(err) = draw_res {
+                                warn!("macOS VSync Metal present error: {err:#}");
+                            } else {
+                                let elapsed = t0.elapsed().as_micros() as u32;
+                                let prev = vsync_bg.render_us_ema.load(Ordering::Relaxed);
+                                let next = if prev == 0 {
+                                    elapsed
+                                } else {
+                                    (prev * 3 + elapsed) / 4
+                                };
+                                vsync_bg.render_us_ema.store(next, Ordering::Relaxed);
+                            }
+                        }
+                    })
+                    .ok();
+
+                info!(
+                    "macOS CAMetalLayer dual-layer compositor attached ({}x{}, scale={:.1}x, sibling_view={}, vsync_display_link={})",
+                    w,
+                    h,
+                    backing_scale,
+                    video_view.is_some(),
+                    vsync.has_display_link.load(Ordering::Acquire)
+                );
+                Ok(Self {
+                    ns_view: ns_view_isize as usize,
+                    video_view,
+                    metal_layer,
+                    backing_scale,
+                    client_size: (w, h),
+                    core,
+                    vsync,
+                    display_link,
+                    display_link_ctx,
+                    present_thread,
                 })
             })
         }
@@ -2025,6 +2262,9 @@ fragment float4 yuv444_fs(
             }
             self.client_size = (w, h);
             self.backing_scale = live_scale;
+            if let Ok(mut c) = self.core.lock() {
+                c.client_size = (w, h);
+            }
             autoreleasepool(|_| unsafe {
                 let scale = self.backing_scale.max(1.0);
                 let frame = CgRect {
@@ -2052,23 +2292,180 @@ fragment float4 yuv444_fs(
                 ];
                 commit_transaction();
             });
-            let _ = self.re_present_last_frame();
+            if let Ok(mut st) = self.vsync.state.lock() {
+                st.re_present = true;
+                self.vsync.cv.notify_one();
+            }
         }
 
         pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
-            if self.scale_mode == mode {
-                return;
+            let changed = if let Ok(mut c) = self.core.lock() {
+                if c.scale_mode == mode {
+                    false
+                } else {
+                    c.scale_mode = mode;
+                    true
+                }
+            } else {
+                false
+            };
+            if changed {
+                if let Ok(mut st) = self.vsync.state.lock() {
+                    st.re_present = true;
+                    self.vsync.cv.notify_one();
+                }
             }
-            self.scale_mode = mode;
-            let _ = self.re_present_last_frame();
         }
 
         pub fn set_sharpen(&mut self, enabled: bool) {
-            if self.sharpen == enabled {
-                return;
+            let changed = if let Ok(mut c) = self.core.lock() {
+                if c.sharpen == enabled {
+                    false
+                } else {
+                    c.sharpen = enabled;
+                    true
+                }
+            } else {
+                false
+            };
+            if changed {
+                if let Ok(mut st) = self.vsync.state.lock() {
+                    st.re_present = true;
+                    self.vsync.cv.notify_one();
+                }
             }
-            self.sharpen = enabled;
-            let _ = self.re_present_last_frame();
+        }
+
+        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
+            let pending = match frame {
+                DecodedVideoFrame::CvPixelBuffer {
+                    raw_ptr,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let pb = *raw_ptr as CVPixelBufferRef;
+                    if pb.is_null() {
+                        bail!("null CVPixelBuffer pointer");
+                    }
+                    unsafe {
+                        CFRetain(pb);
+                    }
+                    PendingMetalFrame::Cv {
+                        pb,
+                        width: (*width).max(1),
+                        height: (*height).max(1),
+                    }
+                }
+                DecodedVideoFrame::CpuNv12 {
+                    y_plane,
+                    uv_plane,
+                    y_stride,
+                    uv_stride,
+                    width,
+                    height,
+                    is_full_range,
+                    ..
+                } => PendingMetalFrame::CpuNv12 {
+                    width: (*width).max(1),
+                    height: (*height).max(1),
+                    y_plane: y_plane.clone(),
+                    y_stride: *y_stride,
+                    uv_plane: uv_plane.clone(),
+                    uv_stride: *uv_stride,
+                    is_full_range: *is_full_range,
+                },
+                DecodedVideoFrame::CpuYuv444 {
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    y_stride,
+                    u_stride,
+                    v_stride,
+                    width,
+                    height,
+                    is_full_range,
+                    ..
+                } => PendingMetalFrame::CpuYuv444 {
+                    width: (*width & !1).max(2),
+                    height: (*height & !1).max(2),
+                    y_plane: y_plane.clone(),
+                    y_stride: *y_stride,
+                    u_plane: u_plane.clone(),
+                    u_stride: *u_stride,
+                    v_plane: v_plane.clone(),
+                    v_stride: *v_stride,
+                    is_full_range: *is_full_range,
+                },
+            };
+
+            if let Ok(mut st) = self.vsync.state.lock() {
+                // Overwrite any unpresented older frame (dropping it releases its CVPixelBuffer)
+                // so the VSync thread always displays the freshest decoded frame with zero backlog.
+                st.pending = Some(pending);
+                self.vsync.cv.notify_one();
+            }
+            Ok(())
+        }
+
+        pub fn render_p50_us(&self) -> u32 {
+            self.vsync.render_us_ema.load(Ordering::Relaxed)
+        }
+    }
+
+    impl MetalRenderCore {
+        fn present_pending(&mut self, pending: PendingMetalFrame) -> Result<()> {
+            match &pending {
+                PendingMetalFrame::Cv { pb, width, height } => {
+                    self.video_size = (*width, *height);
+                    // `pending` drops right after returning, releasing our retained CVPixelBuffer.
+                    self.render_cv_pixel_buffer(*pb, *width, *height)
+                }
+                PendingMetalFrame::CpuNv12 {
+                    width,
+                    height,
+                    y_plane,
+                    y_stride,
+                    uv_plane,
+                    uv_stride,
+                    is_full_range,
+                } => {
+                    self.video_size = (*width, *height);
+                    self.render_cpu_nv12(
+                        *width,
+                        *height,
+                        y_plane,
+                        *y_stride,
+                        uv_plane,
+                        *uv_stride,
+                        *is_full_range,
+                    )
+                }
+                PendingMetalFrame::CpuYuv444 {
+                    width,
+                    height,
+                    y_plane,
+                    y_stride,
+                    u_plane,
+                    u_stride,
+                    v_plane,
+                    v_stride,
+                    is_full_range,
+                } => {
+                    self.video_size = (*width, *height);
+                    self.render_cpu_yuv444(
+                        *width,
+                        *height,
+                        y_plane,
+                        *y_stride,
+                        u_plane,
+                        *u_stride,
+                        v_plane,
+                        *v_stride,
+                        *is_full_range,
+                    )
+                }
+            }
         }
 
         fn re_present_last_frame(&mut self) -> Result<()> {
@@ -2154,84 +2551,6 @@ fragment float4 yuv444_fs(
                     })
                 }
             }
-        }
-
-        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
-            let t0 = Instant::now();
-            match frame {
-                DecodedVideoFrame::CvPixelBuffer {
-                    raw_ptr,
-                    width,
-                    height,
-                    ..
-                } => {
-                    let w = (*width).max(1);
-                    let h = (*height).max(1);
-                    self.video_size = (w, h);
-                    let pb = *raw_ptr as CVPixelBufferRef;
-                    if pb.is_null() {
-                        bail!("null CVPixelBuffer pointer");
-                    }
-                    self.render_cv_pixel_buffer(pb, w, h)?;
-                }
-                DecodedVideoFrame::CpuNv12 {
-                    y_plane,
-                    uv_plane,
-                    y_stride,
-                    uv_stride,
-                    width,
-                    height,
-                    is_full_range,
-                    ..
-                } => {
-                    self.video_size = ((*width).max(1), (*height).max(1));
-                    self.render_cpu_nv12(
-                        *width,
-                        *height,
-                        y_plane,
-                        *y_stride,
-                        uv_plane,
-                        *uv_stride,
-                        *is_full_range,
-                    )?;
-                }
-                DecodedVideoFrame::CpuYuv444 {
-                    y_plane,
-                    u_plane,
-                    v_plane,
-                    y_stride,
-                    u_stride,
-                    v_stride,
-                    width,
-                    height,
-                    is_full_range,
-                    ..
-                } => {
-                    let w = (*width & !1).max(2);
-                    let h = (*height & !1).max(2);
-                    self.video_size = (w, h);
-                    self.render_cpu_yuv444(
-                        w,
-                        h,
-                        y_plane,
-                        *y_stride,
-                        u_plane,
-                        *u_stride,
-                        v_plane,
-                        *v_stride,
-                        *is_full_range,
-                    )?;
-                }
-            }
-            let elapsed = t0.elapsed().as_micros() as u32;
-            let prev = self.render_us_ema.load(Ordering::Relaxed);
-            let next = if prev == 0 {
-                elapsed
-            } else {
-                (prev * 3 + elapsed) / 4
-            };
-            self.render_us_ema.store(next, Ordering::Relaxed);
-            Ok(())
         }
 
         fn ensure_cpu_nv12_textures(&mut self, width: u32, height: u32) -> Result<()> {
@@ -2619,15 +2938,45 @@ fragment float4 yuv444_fs(
             }
             Ok(())
         }
+    }
 
-        pub fn render_p50_us(&self) -> u32 {
-            self.render_us_ema.load(Ordering::Relaxed)
+    impl Drop for MetalRenderCore {
+        fn drop(&mut self) {
+            self.last_frame.clear();
+            autoreleasepool(|_| unsafe {
+                if !self.tex_cache.is_null() {
+                    CVMetalTextureCacheFlush(self.tex_cache, 0);
+                    CFRelease(self.tex_cache);
+                    self.tex_cache = std::ptr::null_mut();
+                }
+                let _ = &self.mtl_device;
+            });
         }
     }
 
     impl Drop for MetalDualLayerRenderer {
         fn drop(&mut self) {
-            self.last_frame.clear();
+            if let Ok(mut st) = self.vsync.state.lock() {
+                st.stop = true;
+                st.pending = None;
+                self.vsync.cv.notify_all();
+            }
+            if !self.display_link.is_null() {
+                unsafe {
+                    CVDisplayLinkStop(self.display_link);
+                    CVDisplayLinkRelease(self.display_link);
+                }
+                self.display_link = std::ptr::null_mut();
+            }
+            if !self.display_link_ctx.is_null() {
+                unsafe {
+                    drop(Arc::from_raw(self.display_link_ctx));
+                }
+                self.display_link_ctx = std::ptr::null();
+            }
+            if let Some(handle) = self.present_thread.take() {
+                let _ = handle.join();
+            }
             autoreleasepool(|_| unsafe {
                 begin_no_anim_transaction();
                 if let Some(vv) = self.video_view.take() {
@@ -2636,12 +2985,6 @@ fragment float4 yuv444_fs(
                     let _: () = msg_send![&*self.metal_layer, removeFromSuperlayer];
                 }
                 commit_transaction();
-                if !self.tex_cache.is_null() {
-                    CVMetalTextureCacheFlush(self.tex_cache, 0);
-                    CFRelease(self.tex_cache);
-                    self.tex_cache = std::ptr::null_mut();
-                }
-                let _ = &self.mtl_device;
             });
         }
     }

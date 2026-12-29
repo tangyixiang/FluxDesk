@@ -20,6 +20,7 @@ pub struct MediaPacer {
     burst_budget_bytes: f64,
     max_burst_bytes: f64,
     bypass_pacing: bool,
+    lan_smoothing: bool,
     wan_mode: bool,
     last_refill: Instant,
     urgent: VecDeque<Vec<u8>>,
@@ -37,6 +38,7 @@ impl MediaPacer {
             burst_budget_bytes: 0.0,
             max_burst_bytes: 16_000.0,
             bypass_pacing: false,
+            lan_smoothing: false,
             wan_mode: false,
             last_refill: now,
             urgent: VecDeque::with_capacity(64),
@@ -54,12 +56,36 @@ impl MediaPacer {
     /// priority ordering (Urgent > Retransmit > Video) and frame-aware drop semantics.
     pub fn set_bypass_pacing(&mut self, bypass: bool) {
         self.bypass_pacing = bypass;
+        if bypass {
+            self.lan_smoothing = false;
+        }
+    }
+
+    /// Enable high-throughput LAN anti-microburst smoothing: normal P-frames (<= 64 KB) emit
+    /// immediately with 0 ms delay while huge 4K IDR keyframes (300-600 KB) drain smoothly at
+    /// >= 200 Mbps instead of flooding switch/Wi-Fi/receiver queues in a <1 ms burst.
+    pub fn set_lan_smoothing(&mut self, enabled: bool) {
+        self.lan_smoothing = enabled;
+        if enabled {
+            self.bypass_pacing = false;
+            self.wan_mode = false;
+        }
+        let kbps = self.target_bitrate_kbps;
+        self.set_target_bitrate_kbps(kbps);
+        if enabled {
+            self.burst_budget_bytes = self.max_burst_bytes;
+        } else {
+            self.burst_budget_bytes = self.burst_budget_bytes.min(self.max_burst_bytes);
+        }
     }
 
     /// Tighten pacing headroom and burst window on WAN / EasyTier tunnel paths so large
     /// high-bitrate IDR keyframes do not overflow intermediate UDP queues.
     pub fn set_wan_mode(&mut self, is_wan: bool) {
         self.wan_mode = is_wan;
+        if is_wan {
+            self.lan_smoothing = false;
+        }
         let kbps = self.target_bitrate_kbps;
         self.set_target_bitrate_kbps(kbps);
         self.burst_budget_bytes = self.burst_budget_bytes.min(self.max_burst_bytes);
@@ -71,13 +97,19 @@ impl MediaPacer {
         let clamped_kbps = bitrate_kbps.max(2_000);
         self.target_bitrate_kbps = clamped_kbps;
         let kbps = f64::from(clamped_kbps);
-        let headroom = if self.wan_mode { 1.25 } else { 1.8 };
-        self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * headroom;
-        self.max_burst_bytes = if self.wan_mode {
-            (self.target_bytes_per_sec * 0.0025).clamp(8_000.0, 16_000.0)
+        if self.lan_smoothing {
+            let lan_kbps = (kbps * 4.0).max(200_000.0);
+            self.target_bytes_per_sec = lan_kbps * 1000.0 / 8.0;
+            self.max_burst_bytes = 64_000.0;
         } else {
-            (self.target_bytes_per_sec * 0.005).clamp(16_000.0, 64_000.0)
-        };
+            let headroom = if self.wan_mode { 1.25 } else { 1.8 };
+            self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * headroom;
+            self.max_burst_bytes = if self.wan_mode {
+                (self.target_bytes_per_sec * 0.0025).clamp(8_000.0, 16_000.0)
+            } else {
+                (self.target_bytes_per_sec * 0.005).clamp(16_000.0, 64_000.0)
+            };
+        }
     }
 
     pub fn push_urgent(&mut self, packet: Vec<u8>) {
@@ -145,6 +177,35 @@ impl MediaPacer {
             self.last_refill = now;
             self.burst_budget_bytes =
                 (self.burst_budget_bytes + dt * self.target_bytes_per_sec).min(self.max_burst_bytes);
+        }
+    }
+
+    /// Pop up to `max_packets` packets eligible for transmission at `now` under a single lock.
+    pub fn pop_due_batch(&mut self, now: Instant, max_packets: usize, out: &mut Vec<Vec<u8>>) {
+        out.clear();
+        self.refill(now);
+        while out.len() < max_packets {
+            if let Some(pkt) = self.urgent.pop_front() {
+                out.push(pkt);
+                continue;
+            }
+            if let Some(pkt) = self.retransmit.pop_front() {
+                self.burst_budget_bytes =
+                    (self.burst_budget_bytes - pkt.len() as f64).max(-self.max_burst_bytes);
+                out.push(pkt);
+                continue;
+            }
+            if self.bypass_pacing || self.burst_budget_bytes >= 0.0 {
+                if let Some(bytes) = self.video.pop_front() {
+                    self.queued_video_bytes = self.queued_video_bytes.saturating_sub(bytes.len());
+                    if !self.bypass_pacing {
+                        self.burst_budget_bytes -= bytes.len() as f64;
+                    }
+                    out.push(bytes);
+                    continue;
+                }
+            }
+            break;
         }
     }
 
@@ -235,5 +296,35 @@ mod tests {
         assert_eq!(pacer.video_queue_len(), 120);
         let first = pacer.pop_due(t0).unwrap();
         assert_eq!(first[0], 2);
+    }
+
+    #[test]
+    fn lan_smoothing_emits_normal_p_frame_immediately_and_paces_huge_idr_in_batches() {
+        let t0 = Instant::now();
+        let mut pacer = MediaPacer::new(25_000, t0);
+        pacer.set_lan_smoothing(true);
+
+        // Normal 30 KB P-frame should burst out immediately in one batch (0 ms delay).
+        pacer.push_video_frame(1, false, vec![vec![1u8; 1000]; 30]);
+        let mut batch = Vec::new();
+        pacer.pop_due_batch(t0, 32, &mut batch);
+        assert_eq!(batch.len(), 30);
+        assert_eq!(pacer.video_queue_len(), 0);
+
+        // Huge 450 KB 4K IDR should pace smoothly instead of dumping all 450 packets at t0,
+        // while staying well under the 40 ms pre-encode backpressure ceiling.
+        let t1 = t0 + Duration::from_millis(16);
+        pacer.push_video_frame(2, true, vec![vec![2u8; 1000]; 450]);
+        assert!(pacer.estimated_video_drain_ms() < 40);
+        let mut emitted_at_t1 = 0usize;
+        loop {
+            pacer.pop_due_batch(t1, 32, &mut batch);
+            if batch.is_empty() {
+                break;
+            }
+            emitted_at_t1 += batch.len();
+        }
+        assert!(emitted_at_t1 >= 60 && emitted_at_t1 < 100);
+        assert!(pacer.video_queue_len() > 350);
     }
 }

@@ -178,6 +178,29 @@ pub async fn resolve_stun_servers(custom_servers: &[String]) -> Vec<SocketAddr> 
     out
 }
 
+/// Discover all usable local LAN IPv4 candidates for the given UDP port, filtering out
+/// loopback, link-local, and proxy TUN (198.18.0.0/15) addresses.
+pub fn local_udp_candidates(local_port: u16) -> Vec<SocketAddr> {
+    if local_port == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ip_str in fluxdesk_platform::local_ipv4_addresses() {
+        if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+            let sa = SocketAddr::new(IpAddr::V4(v4), local_port);
+            if !out.contains(&sa) {
+                out.push(sa);
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(primary) = local_udp_candidate(local_port) {
+            out.push(primary);
+        }
+    }
+    out
+}
+
 /// Best-effort discovery of the primary non-loopback local IPv4 candidate for the given UDP port.
 pub fn local_udp_candidate(local_port: u16) -> Option<SocketAddr> {
     if local_port == 0 {
@@ -185,11 +208,13 @@ pub fn local_udp_candidate(local_port: u16) -> Option<SocketAddr> {
     }
     let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     probe.connect("223.5.5.5:80").ok()?;
-    let ip = probe.local_addr().ok()?.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
+    let IpAddr::V4(v4) = probe.local_addr().ok()?.ip() else {
+        return None;
+    };
+    if !fluxdesk_platform::is_usable_lan_ipv4(v4) {
         return None;
     }
-    Some(SocketAddr::new(ip, local_port))
+    Some(SocketAddr::new(IpAddr::V4(v4), local_port))
 }
 
 #[cfg(test)]

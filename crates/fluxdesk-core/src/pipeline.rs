@@ -416,8 +416,11 @@ pub fn spawn_host_media_pipeline(
         Arc::new(Mutex::new(VecDeque::with_capacity(NACK_RING_CAPACITY)));
     let mut initial_pacer = MediaPacer::new(initial_profile.bitrate_kbps, Instant::now());
     let is_wan_route = !matches!(params.route, RouteKind::LanDirect);
-    initial_pacer.set_bypass_pacing(!is_wan_route);
-    initial_pacer.set_wan_mode(is_wan_route);
+    if is_wan_route {
+        initial_pacer.set_wan_mode(true);
+    } else {
+        initial_pacer.set_lan_smoothing(true);
+    }
     let pacer = Arc::new(Mutex::new(initial_pacer));
     let pacer_notify = Arc::new(Notify::new());
 
@@ -928,29 +931,34 @@ pub fn spawn_host_media_pipeline(
     let pacer_notify_drain = Arc::clone(&pacer_notify);
     let media_tx_pacer = media_tx.clone();
     let pacer_task = tokio::spawn(async move {
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(32);
         while !shutdown_pacer.load(Ordering::Relaxed) {
-            let next_action = {
+            let next_wait = {
                 let Ok(mut p) = pacer_drain.lock() else {
                     break;
                 };
                 let now = Instant::now();
-                if let Some(pkt) = p.pop_due(now) {
-                    Ok(pkt)
+                p.pop_due_batch(now, 32, &mut batch);
+                if batch.is_empty() {
+                    Some(p.next_wakeup(now).map(|t| t.saturating_duration_since(now)))
                 } else {
-                    Err(p.next_wakeup(now).map(|t| t.saturating_duration_since(now)))
+                    None
                 }
             };
-            match next_action {
-                Ok(pkt) => {
+            if !batch.is_empty() {
+                for pkt in batch.drain(..) {
                     let _ = media_tx_pacer.send_datagram(&pkt).await;
                 }
-                Err(Some(delay)) => {
+                continue;
+            }
+            match next_wait.flatten() {
+                Some(delay) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(delay.max(Duration::from_millis(1)).min(Duration::from_millis(4))) => {}
+                        _ = tokio::time::sleep(delay.max(Duration::from_micros(300)).min(Duration::from_millis(2))) => {}
                         _ = pacer_notify_drain.notified() => {}
                     }
                 }
-                Err(None) => {
+                None => {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                         _ = pacer_notify_drain.notified() => {}
@@ -2734,6 +2742,10 @@ fn run_host_capture_encode_loop(
             base_period
         };
 
+        // Allow a 2.5ms DWM VSync phase tolerance so newly captured desktop frames are encoded
+        // immediately instead of sleeping past the next VSync edge and introducing judder.
+        let pacing_slack = Duration::from_micros(2_500).min(frame_period / 4);
+        let effective_period = frame_period.saturating_sub(pacing_slack);
         let now = Instant::now();
         let wait_until_slot = if need_idr {
             Duration::ZERO
@@ -2758,7 +2770,7 @@ fn run_host_capture_encode_loop(
                 }
             } else if !wait_until_slot.is_zero() {
                 drop(guard);
-                std::thread::sleep(wait_until_slot.min(Duration::from_millis(8)));
+                std::thread::sleep(wait_until_slot.min(Duration::from_millis(4)));
                 guard = match lock.lock() {
                     Ok(g) => g,
                     Err(_) => break,
@@ -2805,10 +2817,7 @@ fn run_host_capture_encode_loop(
         };
         let frame_to_encode = if has_unencoded_fresh && pacing_ready && !pacer_busy_for_p_frame {
             has_unencoded_fresh = false;
-            next_encode_deadline = match next_encode_deadline {
-                Some(prev) if prev + frame_period > now_enc => Some(prev + frame_period),
-                _ => Some(now_enc + frame_period),
-            };
+            next_encode_deadline = Some(now_enc + effective_period);
             last_frame.as_ref()
         } else if !has_unencoded_fresh && !pacer_busy_for_p_frame {
             let should_refine = !need_idr
@@ -2984,13 +2993,24 @@ fn run_host_capture_encode_loop(
                 if direct_now != direct_udp_promoted {
                     direct_udp_promoted = direct_now;
                     if direct_now {
-                        packetizer.set_max_payload_bytes(DIRECT_P2P_SAFE_PAYLOAD_BYTES);
+                        let direct_lan = media_tx.is_direct_lan_active();
+                        let payload = if direct_lan {
+                            LAN_SAFE_PAYLOAD_BYTES
+                        } else {
+                            DIRECT_P2P_SAFE_PAYLOAD_BYTES
+                        };
+                        packetizer.set_max_payload_bytes(payload);
                         if let Ok(mut p) = pacer.lock() {
-                            p.set_wan_mode(false);
+                            if direct_lan {
+                                p.set_lan_smoothing(true);
+                            } else {
+                                p.set_wan_mode(false);
+                            }
                         }
                         info!(
-                            "host media path hot-upgraded to direct UDP P2P (payload={}B)",
-                            DIRECT_P2P_SAFE_PAYLOAD_BYTES
+                            "host media path hot-upgraded to direct UDP {} (payload={}B)",
+                            if direct_lan { "LAN" } else { "P2P" },
+                            payload
                         );
                     } else {
                         packetizer.set_max_payload_bytes(EASYTIER_SAFE_PAYLOAD_BYTES);
@@ -3007,12 +3027,13 @@ fn run_host_capture_encode_loop(
 
             let t_pack0 = Instant::now();
             let raw_loss = (live_loss_bps.load(Ordering::Relaxed) as f32) / 10_000.0;
+            let effective_wan = is_wan && !(direct_udp_promoted && media_tx.is_direct_lan_active());
             let (fid, shards) = packetizer.packetize_video_frame(
                 &pkt.data,
                 pkt.is_keyframe,
                 (pkt.pts_us & 0xffff_ffff) as u32,
                 raw_loss,
-                is_wan,
+                effective_wan,
             )?;
             diag_max_shards = diag_max_shards.max(shards.len());
             let pack_us = t_pack0.elapsed().as_micros() as u32;
@@ -3756,7 +3777,7 @@ pub fn spawn_client_media_pipeline(
             "client mTLS-TCP ctrl",
         ));
 
-        let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(512);
+        let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(4096);
         let media_rx = media.clone();
         let udp_recv_task = tokio::spawn(async move {
             let mut raw_buf = vec![0u8; 65536];

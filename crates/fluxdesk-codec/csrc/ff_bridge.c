@@ -263,11 +263,13 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         ? ((int64_t)cfg->bitrate_bps * 115) / 100
         : ((int64_t)cfg->bitrate_bps * 125) / 100;
     {
-        /* Keep VBV tight (166ms) on hardware encoders (NVENC/AMF) to prevent massive
-           single-frame scrolling spikes and UDP burst congestion; 250ms for others. */
-        int64_t vbv_bits = (cfg->backend == FF_BACKEND_AMF || cfg->backend == FF_BACKEND_NVENC)
-            ? (int64_t)cfg->bitrate_bps / 6
-            : (int64_t)cfg->bitrate_bps / 4;
+        /* Keep VBV tight (100ms on NVENC, 166ms on AMF, 250ms elsewhere) so 4K keyframes
+           stay bounded and do not spike into 600KB+ UDP bursts. */
+        int64_t vbv_bits = (cfg->backend == FF_BACKEND_NVENC)
+            ? (int64_t)cfg->bitrate_bps / 10
+            : (cfg->backend == FF_BACKEND_AMF)
+                ? (int64_t)cfg->bitrate_bps / 6
+                : (int64_t)cfg->bitrate_bps / 4;
         if (vbv_bits < 262144) {
             vbv_bits = 262144;
         }

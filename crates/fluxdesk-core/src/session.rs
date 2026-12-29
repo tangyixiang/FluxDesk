@@ -26,7 +26,7 @@ use crate::pipeline::{
 };
 use crate::transport::{ForwardSessionGuard, PortForwardBackend, RouteKind, StreamEndpoint};
 
-const LAN_PROBE_RACE_WINDOW: Duration = Duration::from_millis(80);
+const LAN_PROBE_RACE_WINDOW: Duration = Duration::from_millis(600);
 
 /// Holds live resources for an active v5 (mTLS-TCP control + AEAD UDP media) remote desktop session.
 pub struct ActiveStreamSession {
