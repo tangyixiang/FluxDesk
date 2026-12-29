@@ -1,4 +1,5 @@
-; FluxDesk Windows NSIS Installer (System-wide with unattended FluxDeskService)
+﻿; FluxDesk Windows NSIS Installer (System-wide with unattended FluxDeskService)
+Unicode True
 !include "MUI2.nsh"
 
 !define APP_NAME "FluxDesk"
@@ -35,6 +36,11 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+LangString MSG_UNINSTALL_OLD ${LANG_SIMPCHINESE} "检测到已安装 ${APP_NAME}，是否先卸载旧版本再继续安装？"
+LangString MSG_UNINSTALL_OLD ${LANG_ENGLISH} "${APP_NAME} is already installed. Uninstall the previous version before continuing?"
+LangString MSG_UNINSTALL_OLD_VER ${LANG_SIMPCHINESE} "检测到已安装 ${APP_NAME} $R1，是否先卸载旧版本再继续安装？"
+LangString MSG_UNINSTALL_OLD_VER ${LANG_ENGLISH} "${APP_NAME} $R1 is already installed. Uninstall the previous version before continuing?"
+
 Function .onInit
   SetRegView 64
   ReadRegStr $R0 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString"
@@ -52,10 +58,10 @@ Function .onInit
 
   found_existing:
   StrCmp $R1 "" 0 has_ver
-    MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON1 "检测到已安装 ${APP_NAME}，是否先卸载旧版本再继续安装？" IDYES do_uninstall
+    MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON1 "$(MSG_UNINSTALL_OLD)" IDYES do_uninstall
     Abort
   has_ver:
-    MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON1 "检测到已安装 ${APP_NAME} $R1，是否先卸载旧版本再继续安装？" IDYES do_uninstall
+    MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON1 "$(MSG_UNINSTALL_OLD_VER)" IDYES do_uninstall
     Abort
 
   do_uninstall:

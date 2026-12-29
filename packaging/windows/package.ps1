@@ -110,7 +110,7 @@ $MakensisPath = if ($Makensis) {
 }
 if ($MakensisPath) {
     if (Test-Path $InstallerPath) { Remove-Item -Force $InstallerPath }
-    & $MakensisPath "/DDIST_DIR=$DistDir" "/DOUT_FILE=$InstallerPath" $NsiScript
+    & $MakensisPath "/INPUTCHARSET" "UTF8" "/DDIST_DIR=$DistDir" "/DOUT_FILE=$InstallerPath" $NsiScript
     Write-Host "Created NSIS installer $InstallerPath"
 } else {
     Write-Host "makensis not found; skipped NSIS installer generation"
