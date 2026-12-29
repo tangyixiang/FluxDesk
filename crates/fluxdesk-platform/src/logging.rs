@@ -120,11 +120,14 @@ struct DailyFileState {
 impl DailyFileState {
     fn ensure_file(&mut self) -> Option<&mut File> {
         let today = Local::now().format("%Y-%m-%d").to_string();
-        if self.current_date != today || self.file.is_none() {
+        let path = self.log_dir.join(format!("fluxdesk-{today}.log"));
+        let needs_reopen = self.current_date != today || self.file.is_none() || !path.exists();
+        if needs_reopen {
+            // Drop any stale handle first so deleted/unlinked files can be recreated cleanly.
+            self.file = None;
             let _ = std::fs::create_dir_all(&self.log_dir);
             prune_expired_logs(&self.log_dir, LOG_RETENTION_DAYS);
-            let path = self.log_dir.join(format!("fluxdesk-{today}.log"));
-            self.file = OpenOptions::new().create(true).append(true).open(path).ok();
+            self.file = OpenOptions::new().create(true).append(true).open(&path).ok();
             self.current_date = today;
         }
         self.file.as_mut()
@@ -194,9 +197,10 @@ pub struct DailyFileLogWriter {
 }
 
 impl DailyFileLogMakeWriter {
-    /// Resolve the executable directory's `logs/` subfolder cleanly. Falls back to
-    /// `FluxDeskPaths::discover()?.logs_dir` only if `<exe_dir>/logs` cannot be created
-    /// (for instance inside read-only `Program Files`).
+    /// Resolve the single canonical log directory:
+    /// - Windows installed mode: `%ProgramData%\FluxDesk\data\logs`
+    /// - Windows portable (green) mode: `<exe_dir>\logs`
+    /// - Other platforms: `<exe_dir>/logs` if writable, otherwise `FluxDeskPaths::discover()?.logs_dir`
     pub fn beside_executable(also_stderr: bool) -> (Self, PathBuf) {
         let log_dir = resolve_app_log_dir();
         let make = Self::in_dir(log_dir.clone(), also_stderr);
@@ -255,25 +259,39 @@ impl Write for DailyFileLogWriter {
 }
 
 fn resolve_app_log_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let candidate = exe_dir.join("logs");
-            if is_writable_dir(&candidate) {
-                return candidate;
+    #[cfg(target_os = "windows")]
+    {
+        if crate::FluxDeskPaths::is_installed_windows_app() {
+            return crate::FluxDeskPaths::shared_service_root()
+                .join("data")
+                .join("logs");
+        }
+        // Portable (green) build: always write logs next to the executable.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                return exe_dir.join("logs");
             }
         }
+        return PathBuf::from("logs");
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join("logs");
-        if is_writable_dir(&candidate) {
-            return candidate;
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let candidate = exe_dir.join("logs");
+                if is_writable_dir(&candidate) {
+                    return candidate;
+                }
+            }
         }
+        crate::FluxDeskPaths::discover()
+            .map(|p| p.logs_dir)
+            .unwrap_or_else(|_| PathBuf::from("logs"))
     }
-    crate::FluxDeskPaths::discover()
-        .map(|p| p.logs_dir)
-        .unwrap_or_else(|_| std::env::temp_dir().join("fluxdesk-logs"))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn is_writable_dir(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
@@ -327,6 +345,39 @@ mod tests {
         let expected = dir.join(format!("fluxdesk-{today}.log"));
         let contents = std::fs::read_to_string(&expected).expect("daily log exists");
         assert!(contents.contains("test line"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_log_writer_recreates_file_after_external_deletion() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxdesk-log-recreate-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mk = DailyFileLogMakeWriter::in_dir(dir.clone(), false);
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let expected = dir.join(format!("fluxdesk-{today}.log"));
+
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut w = mk.make_writer();
+            w.write_all(b"first line\n").unwrap();
+            w.flush().unwrap();
+        }
+        assert!(expected.exists());
+
+        std::fs::remove_file(&expected).expect("remove daily log");
+        assert!(!expected.exists());
+
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut w = mk.make_writer();
+            w.write_all(b"recreated line\n").unwrap();
+            w.flush().unwrap();
+        }
+        let contents = std::fs::read_to_string(&expected).expect("recreated daily log exists");
+        assert!(contents.contains("recreated line"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

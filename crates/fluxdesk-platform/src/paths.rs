@@ -13,8 +13,8 @@ pub struct FluxDeskPaths {
 }
 
 impl FluxDeskPaths {
-    /// Shared machine-wide directory used on Windows when `FluxDeskService` (LocalSystem) is
-    /// installed so Session 0 service and interactive GUI share the same identity and config.
+    /// Shared machine-wide directory used on Windows for installed mode (`FluxDeskService` and
+    /// installed GUI share the same identity, config, and logs under `%ProgramData%\FluxDesk`).
     #[cfg(target_os = "windows")]
     pub fn shared_service_root() -> PathBuf {
         let base = std::env::var_os("ProgramData")
@@ -24,12 +24,45 @@ impl FluxDeskPaths {
         base.join("FluxDesk")
     }
 
+    /// Return `true` on Windows when running as the installed application (system service,
+    /// executable located beside `Uninstall.exe`, or under `ProgramFiles` / `ProgramFiles(x86)`).
+    /// Portable / green builds extracted to an arbitrary folder return `false`.
+    #[cfg(target_os = "windows")]
+    pub fn is_installed_windows_app() -> bool {
+        if crate::is_running_as_system() {
+            return true;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(exe_dir) = exe.parent() else {
+            return false;
+        };
+        if exe_dir.join("Uninstall.exe").is_file() {
+            return true;
+        }
+        let dir_lower = exe_dir.to_string_lossy().to_ascii_lowercase();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let root_lower = PathBuf::from(root).to_string_lossy().to_ascii_lowercase();
+                let root_trimmed = root_lower.trim_end_matches(['\\', '/']);
+                if dir_lower == root_trimmed
+                    || dir_lower
+                        .strip_prefix(root_trimmed)
+                        .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn discover() -> Result<Self> {
         #[cfg(target_os = "windows")]
         {
-            let shared_root = Self::shared_service_root();
-            if crate::is_running_as_system() || shared_root.join("config").exists() {
-                return Ok(Self::from_root(shared_root));
+            if Self::is_installed_windows_app() {
+                return Ok(Self::from_root(Self::shared_service_root()));
             }
         }
 

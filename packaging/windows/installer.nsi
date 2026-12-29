@@ -5,7 +5,7 @@
 !define APP_EXE "fluxdesk-gpui.exe"
 !define APP_CLI "fluxdesk-cli.exe"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.4.2"
+  !define APP_VERSION "0.4.3"
 !endif
 !ifndef DIST_DIR
   !define DIST_DIR "..\..\dist\windows\FluxDesk"
@@ -35,10 +35,63 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+  SetRegView 64
+  ReadRegStr $R0 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString"
+  ReadRegStr $R1 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayVersion"
+  ReadRegStr $R2 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation"
+  StrCmp $R0 "" 0 found_existing
+
+  ; Fallback check for legacy 32-bit registry view written by older installers.
+  SetRegView 32
+  ReadRegStr $R0 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString"
+  ReadRegStr $R1 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayVersion"
+  ReadRegStr $R2 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation"
+  SetRegView 64
+  StrCmp $R0 "" done
+
+  found_existing:
+  StrCmp $R1 "" 0 has_ver
+    MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON1 "检测到已安装 ${APP_NAME}，是否先卸载旧版本再继续安装？" IDYES do_uninstall
+    Abort
+  has_ver:
+    MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON1 "检测到已安装 ${APP_NAME} $R1，是否先卸载旧版本再继续安装？" IDYES do_uninstall
+    Abort
+
+  do_uninstall:
+    nsExec::ExecToLog 'sc stop FluxDeskService'
+    nsExec::ExecToLog 'taskkill /F /T /IM ${APP_EXE}'
+    nsExec::ExecToLog 'taskkill /F /IM ${APP_CLI}'
+    nsExec::ExecToLog 'taskkill /F /IM easytier-core.exe'
+    StrCmp $R2 "" uninstall_no_dir
+      ExecWait '$R0 /S _?=$R2'
+      Delete "$R2\Uninstall.exe"
+      RMDir /r "$R2\logs"
+      RMDir "$R2"
+      Goto done
+    uninstall_no_dir:
+      ExecWait '$R0 /S'
+  done:
+FunctionEnd
+
 Section "FluxDesk Core" SecCore
-  ; Stop any running background FluxDeskService and wait for worker/EasyTier file locks to release.
+  SetRegView 64
+  SetShellVarContext all
+
+  ; Stop any running GUI instance, sidecars, and background FluxDeskService to release file locks.
   nsExec::ExecToLog 'sc stop FluxDeskService'
+  nsExec::ExecToLog 'taskkill /F /T /IM ${APP_EXE}'
+  nsExec::ExecToLog 'taskkill /F /IM ${APP_CLI}'
+  nsExec::ExecToLog 'taskkill /F /IM easytier-core.exe'
   Sleep 1500
+
+  ; Prepare shared ProgramData directories writable by both LocalSystem service and standard users.
+  CreateDirectory "$APPDATA\${APP_NAME}\config"
+  CreateDirectory "$APPDATA\${APP_NAME}\data"
+  CreateDirectory "$APPDATA\${APP_NAME}\data\logs"
+  CreateDirectory "$APPDATA\${APP_NAME}\data\runtime"
+  CreateDirectory "$APPDATA\${APP_NAME}\data\transfers"
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}" /grant *S-1-5-32-545:(OI)(CI)M /T /C'
 
   SetOutPath "$INSTDIR"
   File "${DIST_DIR}\${APP_EXE}"
@@ -55,6 +108,10 @@ Section "FluxDesk Core" SecCore
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
+  ; Remove legacy 32-bit uninstall entry if present, then write 64-bit uninstall entry.
+  SetRegView 32
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+  SetRegView 64
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -64,6 +121,7 @@ Section "FluxDesk Core" SecCore
 
   ; Windows Firewall allow rules for FluxDesk media/control and EasyTier
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="FluxDesk"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="FluxDesk EasyTier"'
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="FluxDesk" dir=in action=allow program="$INSTDIR\${APP_EXE}" enable=yes profile=any'
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="FluxDesk EasyTier" dir=in action=allow program="$INSTDIR\runtime\easytier\easytier-core.exe" enable=yes profile=any'
 
@@ -73,8 +131,24 @@ SectionEnd
 
 Section "Uninstall"
   nsExec::ExecToLog '"$INSTDIR\${APP_EXE}" --service-uninstall'
-  Sleep 1000
+  nsExec::ExecToLog 'sc stop FluxDeskService'
+  nsExec::ExecToLog 'sc delete FluxDeskService'
+  nsExec::ExecToLog 'taskkill /F /T /IM ${APP_EXE}'
+  nsExec::ExecToLog 'taskkill /F /IM ${APP_CLI}'
+  nsExec::ExecToLog 'taskkill /F /IM easytier-core.exe'
+  Sleep 1500
 
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="FluxDesk"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="FluxDesk EasyTier"'
+
+  ; Clean both all-users and legacy per-user shortcuts.
+  SetShellVarContext all
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+
+  SetShellVarContext current
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
@@ -85,7 +159,12 @@ Section "Uninstall"
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\runtime"
+  RMDir /r "$INSTDIR\logs"
   RMDir "$INSTDIR"
 
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  SetRegView 32
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+  SetRegView 64
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 SectionEnd

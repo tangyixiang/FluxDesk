@@ -12,7 +12,9 @@ use fluxdesk_platform::{
     send_sas_native,
 };
 use tracing::{error, info, warn};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, GetLastError, HANDLE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, TOKEN_ALL_ACCESS, TokenPrimary, TokenSessionId,
     SetTokenInformation,
@@ -24,15 +26,16 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
-    SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
-    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    RegisterServiceCtrlHandlerExW, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
+    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
@@ -111,7 +114,7 @@ pub fn install_windows_service(binary_path: &Path) -> Result<()> {
     let display = to_wide(WINDOWS_SERVICE_DISPLAY);
     let cmdline = to_wide(&service_run_cmdline(binary_path));
 
-    let svc = unsafe {
+    let mut svc = unsafe {
         CreateServiceW(
             scm,
             svc_name.as_ptr(),
@@ -128,11 +131,39 @@ pub fn install_windows_service(binary_path: &Path) -> Result<()> {
             std::ptr::null(),
         )
     };
+    let mut updated_existing = false;
     if svc.is_null() {
-        unsafe {
-            let _ = CloseServiceHandle(scm);
+        svc = unsafe { OpenServiceW(scm, svc_name.as_ptr(), 0x000F_01FF) };
+        if svc.is_null() {
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            bail!("CreateServiceW/OpenServiceW failed for {WINDOWS_SERVICE_NAME}");
         }
-        bail!("CreateServiceW failed (service may already exist or access denied)");
+        let cfg_ok = unsafe {
+            ChangeServiceConfigW(
+                svc,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                cmdline.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                display.as_ptr(),
+            )
+        };
+        if cfg_ok == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+            }
+            bail!("ChangeServiceConfigW failed for {WINDOWS_SERVICE_NAME} (win32 error {err})");
+        }
+        updated_existing = true;
     }
 
     let mut desc_w = to_wide(WINDOWS_SERVICE_DESC);
@@ -145,11 +176,20 @@ pub fn install_windows_service(binary_path: &Path) -> Result<()> {
             SERVICE_CONFIG_DESCRIPTION,
             &mut desc as *mut _ as *const c_void,
         );
-        let _ = StartServiceW(svc, 0, std::ptr::null());
+        if StartServiceW(svc, 0, std::ptr::null()) == 0 {
+            let err = GetLastError();
+            if err != ERROR_SERVICE_ALREADY_RUNNING {
+                warn!("StartServiceW returned win32 error {err} for {WINDOWS_SERVICE_NAME}");
+            }
+        }
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
     }
-    info!("installed and started Windows service {WINDOWS_SERVICE_NAME}");
+    if updated_existing {
+        info!("updated and started existing Windows service {WINDOWS_SERVICE_NAME}");
+    } else {
+        info!("installed and started Windows service {WINDOWS_SERVICE_NAME}");
+    }
     Ok(())
 }
 
