@@ -354,6 +354,27 @@ fn resend_nack_shards(
     }
 }
 
+fn flush_pending_wheel(
+    pending_wheel: &mut Option<(i32, i32)>,
+    wheel_flush_deadline: &mut Option<tokio::time::Instant>,
+    last_wheel_sent: &mut Instant,
+    ctrl_out_tx: &mpsc::UnboundedSender<ControlMessage>,
+) -> bool {
+    let Some((acc_dx, acc_dy)) = pending_wheel.take() else {
+        return true;
+    };
+    *wheel_flush_deadline = None;
+    *last_wheel_sent = Instant::now();
+    let dx = acc_dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let dy = acc_dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    if dx == 0 && dy == 0 {
+        return true;
+    }
+    ctrl_out_tx
+        .send(ControlMessage::Input(InputEvent::MouseWheel { dx, dy }))
+        .is_ok()
+}
+
 fn is_discrete_input_event(ev: &InputEvent) -> bool {
     matches!(
         ev,
@@ -1339,6 +1360,23 @@ impl HostAbrState {
         // Keep epoch warmup guard intact before making rate/resolution adjustments.
         if now.duration_since(self.epoch_started_at) < ABR_EPOCH_WARMUP {
             return None;
+        }
+
+        // If a session started on a conservative relay ceiling (e.g. 8 Mbps) and later
+        // hot-upgraded to low-RTT direct P2P (<= 12 ms), lift the ABR ceiling so rapid 2K
+        // scrolling has sufficient bitrate headroom instead of stalling hardware encoders.
+        if !self.is_lan_direct
+            && !manual_override
+            && rtt_ms > 0.0
+            && base_rtt <= 12.0
+            && !rtt_inflated
+            && loss_ratio < 0.01
+        {
+            let pixels = u64::from(self.base_width) * u64::from(self.base_height);
+            let direct_ceiling = if pixels >= 2560 * 1440 { 20_000 } else { 12_000 };
+            if self.abr.max_bitrate_kbps() < direct_ceiling {
+                self.abr.set_max_bitrate_kbps(direct_ceiling);
+            }
         }
 
         // On clean LAN, ignore minor jitter unless packet loss or RTT spike indicates real stress.
@@ -3673,11 +3711,21 @@ pub fn spawn_client_media_pipeline(
         let mut pending_abs_mouse: Option<(u32, u16, u16)> = None;
         let mut abs_mouse_flush_deadline: Option<tokio::time::Instant> = None;
         const ABS_MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(3);
+        let mut last_wheel_sent = Instant::now() - Duration::from_millis(10);
+        let mut pending_wheel: Option<(i32, i32)> = None;
+        let mut wheel_flush_deadline: Option<tokio::time::Instant> = None;
+        const WHEEL_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
         let mut fps_window_start = Instant::now();
         let mut rx_window_frames: u16 = 0;
         let mut render_window_frames: u16 = 0;
         let mut current_rx_fps: u16 = 0;
         let mut current_render_fps: u16 = 0;
+        let mut last_client_diag_log = Instant::now();
+        let mut diag_rx_frames: u32 = 0;
+        let mut diag_ren_frames: u32 = 0;
+        let mut diag_nack_sent: u32 = 0;
+        let mut diag_pli_sent: u32 = 0;
+        let mut diag_max_gap_ms: u64 = 0;
         let mut epoch_rx_dg: u64 = 0;
         let mut epoch_rx_frames: u64 = 0;
         let mut epoch_rx_idr_dg: u64 = 0;
@@ -3806,6 +3854,13 @@ pub fn spawn_client_media_pipeline(
                     std::future::pending::<()>().await;
                 }
             };
+            let wheel_flush_sleep = async {
+                if let Some(deadline) = wheel_flush_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
 
             tokio::select! {
                 _ = abs_flush_sleep, if pending_abs_mouse.is_some() => {
@@ -3815,6 +3870,17 @@ pub fn spawn_client_media_pipeline(
                         let ts = started_at.elapsed().as_micros() as u32;
                         let dg = encode_mouse_abs_datagram(active_epoch, display_id, x, y, ts);
                         let _ = media.try_send_datagram(&dg);
+                    }
+                }
+                _ = wheel_flush_sleep, if pending_wheel.is_some() => {
+                    if !flush_pending_wheel(
+                        &mut pending_wheel,
+                        &mut wheel_flush_deadline,
+                        &mut last_wheel_sent,
+                        &ctrl_out_tx,
+                    ) {
+                        warn!("client mTLS-TCP input queue closed");
+                        break;
                     }
                 }
                 _ = ff_sleep, if phase == StreamPhase::ProbingFirstFrame && first_frame_deadline.is_some() => {
@@ -3973,9 +4039,17 @@ pub fn spawn_client_media_pipeline(
                             if epoch != active_epoch {
                                 continue;
                             }
-                            last_frame_at = Instant::now();
+                            let now_ren = Instant::now();
+                            if has_rendered_in_epoch {
+                                let gap_ms = now_ren.saturating_duration_since(last_frame_at).as_millis() as u64;
+                                if gap_ms <= 500 {
+                                    diag_max_gap_ms = diag_max_gap_ms.max(gap_ms);
+                                }
+                            }
+                            last_frame_at = now_ren;
                             has_rendered_in_epoch = true;
                             render_window_frames = render_window_frames.saturating_add(1);
+                            diag_ren_frames = diag_ren_frames.saturating_add(1);
                             if phase == StreamPhase::ProbingFirstFrame {
                                 phase = StreamPhase::Streaming;
                                 first_frame_deadline = None;
@@ -4005,6 +4079,7 @@ pub fn spawn_client_media_pipeline(
                                 && can_send_pli(last_pli_sent_at, rtt, Instant::now())
                             {
                                 last_pli_sent_at = Some(Instant::now());
+                                diag_pli_sent = diag_pli_sent.saturating_add(1);
                                 let last_good = reassembler.last_emitted_frame_id();
                                 let _ = media.try_send_datagram(&encode_fast_pli_datagram(
                                     FastPliDatagram {
@@ -4118,6 +4193,7 @@ pub fn spawn_client_media_pipeline(
                                 epoch_rx_idr_dg = epoch_rx_idr_dg.saturating_add(1);
                             }
                             rx_window_frames = rx_window_frames.saturating_add(1);
+                            diag_rx_frames = diag_rx_frames.saturating_add(1);
                             last_video_rx_at = Instant::now();
                             audio_jitter.update_video_pts(assembled.capture_ts_us);
                             let _ = decode_tx.try_send(ClientDecodeCmd::Frame {
@@ -4188,9 +4264,58 @@ pub fn spawn_client_media_pipeline(
                                 }
                             }
                         }
+                        InputEvent::MouseWheel { dx, dy } => {
+                            if let Some((display_id, x, y)) = pending_abs_mouse.take() {
+                                abs_mouse_flush_deadline = None;
+                                last_abs_mouse_sent = Instant::now();
+                                let ts = started_at.elapsed().as_micros() as u32;
+                                let dg = encode_mouse_abs_datagram(active_epoch, display_id, x, y, ts);
+                                let _ = media.try_send_datagram(&dg);
+                            }
+                            let now = Instant::now();
+                            let (acc_dx, acc_dy) = match pending_wheel {
+                                Some((px, py)) => (
+                                    px.saturating_add(i32::from(dx)),
+                                    py.saturating_add(i32::from(dy)),
+                                ),
+                                None => (i32::from(dx), i32::from(dy)),
+                            };
+                            if now.duration_since(last_wheel_sent) >= WHEEL_COALESCE_INTERVAL
+                                || acc_dx.abs() >= 120
+                                || acc_dy.abs() >= 120
+                            {
+                                pending_wheel = Some((acc_dx, acc_dy));
+                                if !flush_pending_wheel(
+                                    &mut pending_wheel,
+                                    &mut wheel_flush_deadline,
+                                    &mut last_wheel_sent,
+                                    &ctrl_out_tx,
+                                ) {
+                                    warn!("client mTLS-TCP input queue closed");
+                                    break;
+                                }
+                            } else {
+                                pending_wheel = Some((acc_dx, acc_dy));
+                                if wheel_flush_deadline.is_none() {
+                                    let remain = WHEEL_COALESCE_INTERVAL
+                                        .saturating_sub(now.duration_since(last_wheel_sent));
+                                    wheel_flush_deadline =
+                                        Some(tokio::time::Instant::now() + remain);
+                                }
+                            }
+                        }
                         ev @ InputEvent::MouseButtonAbs { .. } => {
                             pending_abs_mouse = None;
                             abs_mouse_flush_deadline = None;
+                            if !flush_pending_wheel(
+                                &mut pending_wheel,
+                                &mut wheel_flush_deadline,
+                                &mut last_wheel_sent,
+                                &ctrl_out_tx,
+                            ) {
+                                warn!("client mTLS-TCP input queue closed");
+                                break;
+                            }
                             if ctrl_out_tx.send(ControlMessage::Input(ev)).is_err() {
                                 warn!("client mTLS-TCP input queue closed");
                                 break;
@@ -4203,6 +4328,15 @@ pub fn spawn_client_media_pipeline(
                                 let ts = started_at.elapsed().as_micros() as u32;
                                 let dg = encode_mouse_abs_datagram(active_epoch, display_id, x, y, ts);
                                 let _ = media.try_send_datagram(&dg);
+                            }
+                            if !flush_pending_wheel(
+                                &mut pending_wheel,
+                                &mut wheel_flush_deadline,
+                                &mut last_wheel_sent,
+                                &ctrl_out_tx,
+                            ) {
+                                warn!("client mTLS-TCP input queue closed");
+                                break;
                             }
                             if ctrl_out_tx.send(ControlMessage::Input(other)).is_err() {
                                 warn!("client mTLS-TCP input queue closed");
@@ -4536,6 +4670,7 @@ pub fn spawn_client_media_pipeline(
                                             base_shard_idx,
                                             missing_bitmap,
                                         } => {
+                                            diag_nack_sent = diag_nack_sent.saturating_add(1);
                                             let fast = encode_fast_nack_datagram(FastNackDatagram {
                                                 session_epoch,
                                                 frame_id,
@@ -4551,6 +4686,7 @@ pub fn spawn_client_media_pipeline(
                                         } => {
                                             if can_send_pli(last_pli_sent_at, rtt, now) {
                                                 last_pli_sent_at = Some(now);
+                                                diag_pli_sent = diag_pli_sent.saturating_add(1);
                                                 let _ = media.try_send_datagram(
                                                     &encode_fast_pli_datagram(FastPliDatagram {
                                                         session_epoch,
@@ -4653,6 +4789,47 @@ pub fn spawn_client_media_pipeline(
                         status_notice.clone(),
                         last_error.clone(),
                     );
+
+                    if last_client_diag_log.elapsed() >= Duration::from_secs(2)
+                        && matches!(phase, StreamPhase::Streaming | StreamPhase::ProbingFirstFrame)
+                    {
+                        last_client_diag_log = now;
+                        let (dec_ms, ren_ms, rtt_ms, loss_pct, fec_pct) = params
+                            .hud_stats
+                            .lock()
+                            .map(|h| {
+                                (
+                                    h.local_decode_us as f32 / 1000.0,
+                                    h.local_render_us as f32 / 1000.0,
+                                    h.stats.rtt_ms,
+                                    h.stats.loss_rate_pct,
+                                    h.stats.fec_recovery_pct,
+                                )
+                            })
+                            .unwrap_or((0.0, 0.0, (rtt_us as f32) / 1000.0, 0.0, 0.0));
+                        info!(
+                            target: LOG_DISPLAY,
+                            "client pipeline stats (2s): epoch={} rx={} ren={} nack={} pli={} max_gap={}ms | dec={:.1}ms ren={:.1}ms rtt={:.1}ms loss={:.2}% fec={:.1}% rx_fps={} ren_fps={}",
+                            active_epoch,
+                            diag_rx_frames,
+                            diag_ren_frames,
+                            diag_nack_sent,
+                            diag_pli_sent,
+                            diag_max_gap_ms,
+                            dec_ms,
+                            ren_ms,
+                            rtt_ms,
+                            loss_pct,
+                            fec_pct,
+                            current_rx_fps,
+                            current_render_fps
+                        );
+                        diag_rx_frames = 0;
+                        diag_ren_frames = 0;
+                        diag_nack_sent = 0;
+                        diag_pli_sent = 0;
+                        diag_max_gap_ms = 0;
+                    }
 
                     if now.duration_since(last_feedback_at) >= Duration::from_millis(200) {
                         last_feedback_at = now;

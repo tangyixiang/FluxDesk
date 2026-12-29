@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,11 +10,11 @@ use fluxdesk_proto::{ClipboardFileEntry, ClipboardPayload};
 use image::{ColorType, ImageEncoder, ImageFormat, codecs::png::PngEncoder};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{info, warn};
 
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CLIPBOARD_FILES_TOTAL_BYTES: usize = 50 * 1024 * 1024;
-const MAX_CLIPBOARD_FILE_COUNT: usize = 20;
+const MAX_CLIPBOARD_FILE_COUNT: usize = 100;
 const MAX_STAGED_CLIPBOARD_BATCHES: usize = 8;
 
 /// Stateful loop-suppressed clipboard applicator for incoming peer clipboard updates.
@@ -98,24 +99,59 @@ impl ClipboardSink {
                 }
             }
             ClipboardPayload::Files { files, sha256, .. } => {
-                if !self.should_apply(&sha256) || files.is_empty() || files.len() > MAX_CLIPBOARD_FILE_COUNT {
+                if !self.should_apply(&sha256) || files.is_empty() {
+                    return;
+                }
+                if files.len() > MAX_CLIPBOARD_FILE_COUNT {
+                    warn!(
+                        "dropping incoming clipboard batch: {} files exceeds max {}",
+                        files.len(),
+                        MAX_CLIPBOARD_FILE_COUNT
+                    );
                     return;
                 }
                 let total_bytes: usize = files.iter().map(|f| f.bytes.len()).sum();
                 if total_bytes > MAX_CLIPBOARD_FILES_TOTAL_BYTES {
+                    warn!(
+                        "dropping incoming clipboard batch: {} bytes exceeds max {}",
+                        total_bytes, MAX_CLIPBOARD_FILES_TOTAL_BYTES
+                    );
                     return;
                 }
-                let Ok(staged_paths) = stage_clipboard_files(&files, &sha256) else {
-                    warn!("failed to stage incoming clipboard files");
-                    return;
+                let staged_paths = match stage_clipboard_files(&files, &sha256) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        warn!("failed to stage incoming clipboard files: {err}");
+                        return;
+                    }
                 };
                 if staged_paths.is_empty() {
                     return;
                 }
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if cb.set().file_list(&staged_paths).is_ok() {
-                        self.remember_hash(sha256);
+                match arboard::Clipboard::new() {
+                    Ok(mut cb) => {
+                        // Explicitly empty the clipboard before writing CF_HDROP: arboard's
+                        // Windows `Set::file_list` omits EmptyClipboard(), which leaves stale
+                        // formats or rejects multi-file writes.
+                        let _ = cb.clear();
+                        match cb.set().file_list(&staged_paths) {
+                            Ok(()) => {
+                                info!(
+                                    "applied {} incoming clipboard file(s) ({} bytes)",
+                                    staged_paths.len(),
+                                    total_bytes
+                                );
+                                self.remember_hash(sha256);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "failed to set {} clipboard file(s): {err}",
+                                    staged_paths.len()
+                                );
+                            }
+                        }
                     }
+                    Err(err) => warn!("failed to open clipboard for incoming files: {err}"),
                 }
             }
         }
@@ -292,18 +328,66 @@ fn compute_files_batch_hash(entries: &[ClipboardFileEntry]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn unique_staged_name(used: &mut HashSet<String>, base_name: &str) -> String {
+    let lower = base_name.to_ascii_lowercase();
+    if used.insert(lower) {
+        return base_name.to_string();
+    }
+    let path = Path::new(base_name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clipboard_file".to_string());
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_string());
+    let mut index = 1usize;
+    loop {
+        let candidate = match &ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({index}).{e}"),
+            _ => format!("{stem} ({index})"),
+        };
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 fn load_clipboard_files(paths: &[PathBuf]) -> Option<(Vec<ClipboardFileEntry>, String)> {
     let mut total_bytes: usize = 0;
     let mut entries = Vec::with_capacity(paths.len());
+    let mut used_names = HashSet::with_capacity(paths.len());
     for path in paths {
-        let meta = std::fs::metadata(path).ok()?;
-        let len = usize::try_from(meta.len()).ok()?;
-        if total_bytes.checked_add(len)? > MAX_CLIPBOARD_FILES_TOTAL_BYTES {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(err) => {
+                warn!("skipping unreadable clipboard file {}: {err}", path.display());
+                continue;
+            }
+        };
+        let Ok(len) = usize::try_from(meta.len()) else {
+            continue;
+        };
+        if total_bytes.checked_add(len).is_none_or(|n| n > MAX_CLIPBOARD_FILES_TOTAL_BYTES) {
+            warn!(
+                "clipboard file batch exceeded {} bytes limit at {}; aborting batch",
+                MAX_CLIPBOARD_FILES_TOTAL_BYTES,
+                path.display()
+            );
             return None;
         }
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!("failed to read clipboard file {}: {err}", path.display());
+                continue;
+            }
+        };
         total_bytes += bytes.len();
-        let file_name = sanitize_file_name(&path.to_string_lossy());
+        let safe_name = sanitize_file_name(&path.to_string_lossy());
+        let file_name = unique_staged_name(&mut used_names, &safe_name);
         let sha256 = hex::encode(Sha256::digest(&bytes));
         entries.push(ClipboardFileEntry {
             file_name,
@@ -314,6 +398,11 @@ fn load_clipboard_files(paths: &[PathBuf]) -> Option<(Vec<ClipboardFileEntry>, S
     if entries.is_empty() {
         return None;
     }
+    info!(
+        "captured {} local clipboard file(s) ({} bytes) for sync",
+        entries.len(),
+        total_bytes
+    );
     let batch_hash = compute_files_batch_hash(&entries);
     Some((entries, batch_hash))
 }
@@ -338,6 +427,7 @@ fn stage_clipboard_files(files: &[ClipboardFileEntry], batch_hash: &str) -> std:
     std::fs::create_dir_all(&batch_dir)?;
 
     let mut staged = Vec::with_capacity(files.len());
+    let mut used_names = HashSet::with_capacity(files.len());
     for entry in files {
         let actual_sha = hex::encode(Sha256::digest(&entry.bytes));
         if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
@@ -345,7 +435,8 @@ fn stage_clipboard_files(files: &[ClipboardFileEntry], batch_hash: &str) -> std:
             continue;
         }
         let safe_name = sanitize_file_name(&entry.file_name);
-        let dest = batch_dir.join(&safe_name);
+        let unique_name = unique_staged_name(&mut used_names, &safe_name);
+        let dest = batch_dir.join(&unique_name);
         std::fs::write(&dest, &entry.bytes)?;
         staged.push(dest);
     }
@@ -443,6 +534,44 @@ mod tests {
         );
 
         let (_, roundtrip_hash) = load_clipboard_files(&staged).expect("reload staged");
+        assert_eq!(roundtrip_hash, batch_hash);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        if let Some(parent) = staged[0].parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn multi_file_clipboard_batch_deduplicates_colliding_names_and_preserves_all_files() {
+        let tmp = std::env::temp_dir().join(format!("fluxdesk_clip_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir_a = tmp.join("a");
+        let dir_b = tmp.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let f1 = dir_a.join("report.txt");
+        let f2 = dir_b.join("report.txt");
+        let f3 = dir_a.join("notes.md");
+        std::fs::write(&f1, b"first report").unwrap();
+        std::fs::write(&f2, b"second report").unwrap();
+        std::fs::write(&f3, b"third notes").unwrap();
+
+        let (entries, batch_hash) =
+            load_clipboard_files(&[f1, f2, f3]).expect("load multi-file batch");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].file_name, "report.txt");
+        assert_eq!(entries[1].file_name, "report (1).txt");
+        assert_eq!(entries[2].file_name, "notes.md");
+
+        let staged = stage_clipboard_files(&entries, &batch_hash).expect("stage multi-file batch");
+        assert_eq!(staged.len(), 3);
+        assert_eq!(std::fs::read(&staged[0]).unwrap(), b"first report");
+        assert_eq!(std::fs::read(&staged[1]).unwrap(), b"second report");
+        assert_eq!(std::fs::read(&staged[2]).unwrap(), b"third notes");
+
+        let (_, roundtrip_hash) = load_clipboard_files(&staged).expect("reload staged multi-file");
         assert_eq!(roundtrip_hash, batch_hash);
 
         let _ = std::fs::remove_dir_all(&tmp);

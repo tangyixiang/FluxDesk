@@ -96,7 +96,7 @@ pub struct StreamViewport {
     suppressed_hotkey_hid: Option<u16>,
     last_modifiers: Modifiers,
     remote_buttons_down: u8,
-    last_hud_fingerprint: (u32, u32, u32, u32, u32, u32, u16, u32),
+    last_hud_fingerprint: (u32, u32, u16, u8),
     hud: LiveStreamHudStats,
     last_ui_fingerprint: UiFingerprint,
     ui_state: StreamUiState,
@@ -229,16 +229,19 @@ fn format_diagnostic_report(meta: &ActiveStreamMeta, st: &StreamUiState) -> Stri
     )
 }
 
-fn hud_fingerprint(hud: &LiveStreamHudStats) -> (u32, u32, u32, u32, u32, u32, u16, u32) {
+fn hud_fingerprint(hud: &LiveStreamHudStats) -> (u32, u32, u16, u8) {
+    let route_code = match hud.route {
+        Some(RouteKind::LanDirect) => 1,
+        Some(RouteKind::DirectUdpP2p) => 2,
+        Some(RouteKind::EasyTierP2p) => 3,
+        Some(RouteKind::EasyTierRelay) => 4,
+        Some(RouteKind::Offline) | None => 0,
+    };
     (
-        hud.stats.capture_p50_us / 100,
-        hud.stats.encode_p50_us / 100,
-        hud.local_decode_us / 100,
-        hud.local_render_us / 100,
-        (hud.stats.rtt_ms * 10.0) as u32,
+        hud.stats.rtt_ms.round().max(0.0) as u32,
         hud.stats.bitrate_kbps / 100,
         hud.stats.fps,
-        (hud.stats.loss_rate_pct * 10.0) as u32,
+        route_code,
     )
 }
 
@@ -280,6 +283,10 @@ impl StreamViewport {
             None
         };
 
+        bridge
+            .window_active
+            .store(window.is_window_active(), Ordering::Relaxed);
+
         #[cfg(target_os = "macos")]
         let macos_attachment = if hwnd_isize != 0 {
             match MacOsInputAttachment::attach(hwnd_isize, Arc::clone(&bridge)) {
@@ -304,7 +311,9 @@ impl StreamViewport {
         .detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            let active = window.is_window_active();
+            this.bridge.window_active.store(active, Ordering::Relaxed);
+            if !active {
                 this.remote_buttons_down = 0;
                 #[cfg(target_os = "macos")]
                 if let Some(att) = &this.macos_attachment {
@@ -416,12 +425,14 @@ impl StreamViewport {
                             should_notify = true;
                         }
                     }
-                    if let Some(hud) = view.bridge.snapshot_hud() {
-                        let fp = hud_fingerprint(&hud);
-                        if fp != view.last_hud_fingerprint {
-                            view.last_hud_fingerprint = fp;
-                            view.hud = hud;
-                            should_notify = true;
+                    if view.show_hud || view.panel_open {
+                        if let Some(hud) = view.bridge.snapshot_hud() {
+                            let fp = hud_fingerprint(&hud);
+                            if fp != view.last_hud_fingerprint {
+                                view.last_hud_fingerprint = fp;
+                                view.hud = hud;
+                                should_notify = true;
+                            }
                         }
                     }
                     let should_tuck = !view.panel_open
@@ -537,7 +548,7 @@ impl StreamViewport {
             suppressed_hotkey_hid: None,
             last_modifiers: Modifiers::default(),
             remote_buttons_down: 0,
-            last_hud_fingerprint: (0, 0, 0, 0, 0, 0, 0, 0),
+            last_hud_fingerprint: (0, 0, 0, 0),
             hud: LiveStreamHudStats::default(),
             last_ui_fingerprint: initial_ui_fp,
             ui_state: initial_ui_state,
@@ -1103,7 +1114,11 @@ impl StreamViewport {
             y,
         });
         #[cfg(target_os = "macos")]
-        super::input_macos::apply_remote_cursor_now();
+        super::input_macos::apply_remote_cursor_at(
+            &self.bridge,
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+        );
     }
 
     fn handle_mouse_button(
@@ -1145,25 +1160,11 @@ impl StreamViewport {
     fn handle_wheel(&self, event: &ScrollWheelEvent) {
         self.bridge.flush_mouse_before_action();
         let (dx, dy) = match event.delta {
-            ScrollDelta::Lines(pt) => (
-                (pt.x * 120.0)
-                    .round()
-                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                (pt.y * 120.0)
-                    .round()
-                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-            ),
-            ScrollDelta::Pixels(pt) => (
-                (f32::from(pt.x) * 4.0)
-                    .round()
-                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                (f32::from(pt.y) * 4.0)
-                    .round()
-                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-            ),
+            ScrollDelta::Lines(pt) => (pt.x * 120.0, pt.y * 120.0),
+            ScrollDelta::Pixels(pt) => (f32::from(pt.x) * 4.0, f32::from(pt.y) * 4.0),
         };
-        if dx != 0 || dy != 0 {
-            self.bridge.send_input(InputEvent::MouseWheel { dx, dy });
+        if dx != 0.0 || dy != 0.0 {
+            self.bridge.push_wheel_delta(dx, dy);
         }
     }
 
@@ -1182,6 +1183,12 @@ impl StreamViewport {
             }
             0x10 => {
                 self.panel_open = !self.panel_open;
+                if self.panel_open {
+                    if let Some(hud) = self.bridge.snapshot_hud() {
+                        self.last_hud_fingerprint = hud_fingerprint(&hud);
+                        self.hud = hud;
+                    }
+                }
                 self.orb_tucked = false;
                 self.orb_last_active = Instant::now();
                 cx.notify();
@@ -1194,6 +1201,12 @@ impl StreamViewport {
             }
             0x0B => {
                 self.show_hud = !self.show_hud;
+                if self.show_hud {
+                    if let Some(hud) = self.bridge.snapshot_hud() {
+                        self.last_hud_fingerprint = hud_fingerprint(&hud);
+                        self.hud = hud;
+                    }
+                }
                 cx.notify();
                 true
             }

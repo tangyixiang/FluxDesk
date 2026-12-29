@@ -97,6 +97,77 @@ impl MouseCoalescer {
     }
 }
 
+/// Accumulates fractional scroll deltas (e.g. macOS trackpad pixel scrolls) without
+/// losing sub-unit increments to per-event rounding, resetting stale residue on idle
+/// pauses or direction reversals.
+#[derive(Debug)]
+pub struct ScrollCoalescer {
+    idle_reset: Duration,
+    accum_x: f32,
+    accum_y: f32,
+    last_event_at: Option<Instant>,
+}
+
+impl ScrollCoalescer {
+    pub fn new(idle_reset: Duration) -> Self {
+        Self {
+            idle_reset,
+            accum_x: 0.0,
+            accum_y: 0.0,
+            last_event_at: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.last_event_at = None;
+    }
+
+    /// Push a floating-point wheel delta in Windows `WHEEL_DELTA` units (120 per line).
+    /// Returns an `InputEvent::MouseWheel` as soon as at least 1 whole unit has accumulated,
+    /// preserving the fractional remainder for subsequent events.
+    pub fn push_delta(&mut self, dx: f32, dy: f32, now: Instant) -> Option<InputEvent> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        if self
+            .last_event_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= self.idle_reset)
+        {
+            self.accum_x = 0.0;
+            self.accum_y = 0.0;
+        }
+        if dx != 0.0 && self.accum_x != 0.0 && dx.signum() != self.accum_x.signum() {
+            self.accum_x = 0.0;
+        }
+        if dy != 0.0 && self.accum_y != 0.0 && dy.signum() != self.accum_y.signum() {
+            self.accum_y = 0.0;
+        }
+        self.accum_x += dx;
+        self.accum_y += dy;
+        self.last_event_at = Some(now);
+
+        let out_x = self
+            .accum_x
+            .trunc()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        let out_y = self
+            .accum_y
+            .trunc()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        if out_x == 0 && out_y == 0 {
+            return None;
+        }
+        self.accum_x -= f32::from(out_x);
+        self.accum_y -= f32::from(out_y);
+        Some(InputEvent::MouseWheel {
+            dx: out_x,
+            dy: out_y,
+        })
+    }
+}
+
 /// Platform input injection interface (`SendInput` on Windows, `CGEventPost` on macOS).
 pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputEvent) -> Result<()>;
@@ -158,5 +229,31 @@ mod tests {
             }
         );
         assert!(c.flush_absolute(t0 + Duration::from_millis(4)).is_none());
+    }
+
+    #[test]
+    fn scroll_coalescer_preserves_fractional_deltas_and_resets_on_reversal_or_idle() {
+        let t0 = Instant::now();
+        let mut s = ScrollCoalescer::new(Duration::from_millis(150));
+        assert!(s.push_delta(0.0, 0.4, t0).is_none());
+        assert!(s.push_delta(0.0, 0.4, t0 + Duration::from_millis(8)).is_none());
+        let ev = s
+            .push_delta(0.0, 0.4, t0 + Duration::from_millis(16))
+            .expect("accumulated 1.2 should emit 1");
+        assert_eq!(ev, InputEvent::MouseWheel { dx: 0, dy: 1 });
+        // Remaining 0.2 plus 0.8 emits another 1.
+        let ev2 = s
+            .push_delta(0.0, 0.85, t0 + Duration::from_millis(24))
+            .expect("remaining 0.2 + 0.85 should emit 1");
+        assert_eq!(ev2, InputEvent::MouseWheel { dx: 0, dy: 1 });
+        // Direction reversal clears stale positive remainder.
+        assert!(s.push_delta(0.0, -0.5, t0 + Duration::from_millis(32)).is_none());
+        let ev3 = s
+            .push_delta(0.0, -0.6, t0 + Duration::from_millis(40))
+            .expect("negative deltas should accumulate");
+        assert_eq!(ev3, InputEvent::MouseWheel { dx: 0, dy: -1 });
+        // Idle timeout clears stale remainder.
+        assert!(s.push_delta(0.0, -0.6, t0 + Duration::from_millis(50)).is_none());
+        assert!(s.push_delta(0.0, -0.6, t0 + Duration::from_millis(250)).is_none());
     }
 }

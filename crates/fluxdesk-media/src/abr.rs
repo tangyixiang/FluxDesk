@@ -24,11 +24,11 @@ pub fn min_bitrate_for_route(width: u32, height: u32, is_lan_direct: bool) -> u3
     }
     let pixels = u64::from(width) * u64::from(height);
     if pixels >= 3840 * 2160 {
-        3_000
+        6_000
     } else if pixels >= 2560 * 1440 {
-        2_000
+        4_000
     } else {
-        1_500
+        2_000
     }
 }
 
@@ -176,6 +176,17 @@ impl AbrController {
 
     pub fn current(&self) -> AbrDecision {
         self.current
+    }
+
+    pub fn max_bitrate_kbps(&self) -> u32 {
+        self.max_bitrate_kbps
+    }
+
+    pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
+        self.max_bitrate_kbps = max_kbps.max(self.min_bitrate_kbps);
+        if self.current.bitrate_kbps > self.max_bitrate_kbps {
+            self.current.bitrate_kbps = self.max_bitrate_kbps;
+        }
     }
 
     pub fn estimated_delay_gradient_us(&self) -> f64 {

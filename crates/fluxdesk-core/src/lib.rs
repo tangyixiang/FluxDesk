@@ -30,7 +30,7 @@ pub use fluxdesk_input::hid_map::{
 };
 #[cfg(target_os = "windows")]
 pub use fluxdesk_input::windows_input::{CursorLookup, WindowsCursorCache};
-pub use fluxdesk_input::{KeyMappingMode, MouseCoalescer};
+pub use fluxdesk_input::{KeyMappingMode, MouseCoalescer, ScrollCoalescer};
 pub use negotiation::build_profile_ladder;
 pub use pipeline::{
     ClientPipelineParams, CursorShapeSink, DecodedFrameSink, DecoderFactory, EncoderFactory,

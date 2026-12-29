@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fluxdesk_core::{
-    DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, StreamUiState,
-    VideoScaleMode, save_decoded_frame_png,
+    DecodedVideoFrame, DeviceSnapshot, LiveStreamHudStats, MouseCoalescer, ScrollCoalescer,
+    StreamUiState, VideoScaleMode, save_decoded_frame_png,
 };
 use fluxdesk_proto::{
     ControlMessage, CursorShapeUpdate, DisplayInfo, InputEvent, OsKind, StreamProfile,
@@ -45,10 +45,12 @@ pub struct StreamBridge {
     renderer_init_error: Mutex<Option<String>>,
     cursor_shape: Mutex<Option<CursorShapeUpdate>>,
     coalescer: Mutex<MouseCoalescer>,
+    scroll_coalescer: Mutex<ScrollCoalescer>,
     meta: Mutex<Option<ActiveStreamMeta>>,
     /// Stateless client-coordinate overlay bounding rects `[x, y, w, h]` for native hit-testing.
     overlay_rects: Mutex<Vec<[f32; 4]>>,
     pub cursor_seq: AtomicU64,
+    pub window_active: AtomicBool,
     pub game_mode: AtomicBool,
     pub remote_cursor_hidden: AtomicBool,
     pub pointer_lock_manual: AtomicBool,
@@ -86,9 +88,13 @@ impl StreamBridge {
             renderer_init_error: Mutex::new(None),
             cursor_shape: Mutex::new(None),
             coalescer: Mutex::new(MouseCoalescer::new(std::time::Duration::from_millis(3))),
+            scroll_coalescer: Mutex::new(ScrollCoalescer::new(std::time::Duration::from_millis(
+                150,
+            ))),
             meta: Mutex::new(None),
             overlay_rects: Mutex::new(Vec::new()),
             cursor_seq: AtomicU64::new(0),
+            window_active: AtomicBool::new(true),
             game_mode: AtomicBool::new(false),
             remote_cursor_hidden: AtomicBool::new(false),
             pointer_lock_manual: AtomicBool::new(false),
@@ -117,6 +123,9 @@ impl StreamBridge {
     pub fn set_active_meta(&self, meta: Option<ActiveStreamMeta>) {
         if let Ok(mut g) = self.overlay_rects.lock() {
             g.clear();
+        }
+        if let Ok(mut sc) = self.scroll_coalescer.lock() {
+            sc.reset();
         }
         if let Some(ref m) = meta {
             self.game_mode.store(m.game_mode, Ordering::Relaxed);
@@ -367,13 +376,36 @@ impl StreamBridge {
         }
     }
 
-    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn latest_cursor(&self) -> Option<CursorShapeUpdate> {
         self.cursor_shape.lock().ok().and_then(|g| g.clone())
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn cursor_seq(&self) -> u64 {
+        self.cursor_seq.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn with_latest_cursor<R>(&self, f: impl FnOnce(&CursorShapeUpdate) -> R) -> Option<R> {
+        let g = self.cursor_shape.lock().ok()?;
+        g.as_ref().map(f)
+    }
+
     pub fn is_pointer_locked(&self) -> bool {
         self.pointer_lock_manual.load(Ordering::Relaxed)
+    }
+
+    /// Accumulate fractional scroll deltas and dispatch whole `WHEEL_DELTA` units.
+    pub fn push_wheel_delta(&self, dx: f32, dy: f32) {
+        let ev = self
+            .scroll_coalescer
+            .lock()
+            .ok()
+            .and_then(|mut s| s.push_delta(dx, dy, Instant::now()));
+        if let Some(ev) = ev {
+            self.send_input(ev);
+        }
     }
 
     /// Coalesce a relative raw mouse delta and emit when its window elapses.

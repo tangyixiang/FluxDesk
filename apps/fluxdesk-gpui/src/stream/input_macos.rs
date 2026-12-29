@@ -110,13 +110,34 @@ unsafe extern "C" {
 
 struct MacCursorCache {
     cached: HashMap<(u64, u16), usize>,
+    last_bridge_ptr: usize,
+    last_seq: u64,
+    last_ptr: usize,
 }
 
 impl MacCursorCache {
     fn new() -> Self {
         Self {
             cached: HashMap::new(),
+            last_bridge_ptr: 0,
+            last_seq: 0,
+            last_ptr: 0,
         }
+    }
+
+    fn resolve_for_bridge(&mut self, bridge: &StreamBridge) -> *mut AnyObject {
+        let bridge_ptr = bridge as *const StreamBridge as usize;
+        let seq = bridge.cursor_seq();
+        if seq != 0 && self.last_bridge_ptr == bridge_ptr && self.last_seq == seq {
+            return self.last_ptr as *mut AnyObject;
+        }
+        let resolved = bridge
+            .with_latest_cursor(|shape| self.resolve_or_create(shape))
+            .unwrap_or(std::ptr::null_mut());
+        self.last_bridge_ptr = bridge_ptr;
+        self.last_seq = seq;
+        self.last_ptr = resolved as usize;
+        resolved
     }
 
     fn resolve_or_create(&mut self, shape: &CursorShapeUpdate) -> *mut AnyObject {
@@ -150,6 +171,9 @@ impl MacCursorCache {
     }
 
     fn clear(&mut self) {
+        self.last_bridge_ptr = 0;
+        self.last_seq = 0;
+        self.last_ptr = 0;
         for (_, ptr) in self.cached.drain() {
             unsafe {
                 let _: () = msg_send![ptr as *mut AnyObject, release];
@@ -342,23 +366,14 @@ extern "C" fn resolve_remote_cursor_for_gpui() -> *mut c_void {
     let Some((_, bridge)) = matched else {
         return std::ptr::null_mut();
     };
-    let Some(shape) = bridge.latest_cursor() else {
-        return std::ptr::null_mut();
-    };
-    if !shape.visible {
-        return std::ptr::null_mut();
-    }
     cursor_cache()
         .lock()
         .ok()
-        .map(|mut c| c.resolve_or_create(&shape) as *mut c_void)
+        .map(|mut c| c.resolve_for_bridge(&bridge) as *mut c_void)
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// Apply the latest remote OS cursor bitmap on the macOS main thread if the pointer is over
-/// the remote video canvas (outside floating overlays and outside the window).
-pub fn apply_remote_cursor_now() {
-    let cursor_ptr = resolve_remote_cursor_for_gpui() as *mut AnyObject;
+fn set_nscursor_if_changed(cursor_ptr: *mut AnyObject) {
     if !cursor_ptr.is_null() {
         unsafe {
             let cur_cls = AnyClass::get(c"NSCursor");
@@ -370,6 +385,27 @@ pub fn apply_remote_cursor_now() {
             }
         }
     }
+}
+
+/// Fast-path remote cursor sync invoked on mouse motion with already-known logical window
+/// coordinates, avoiding AppKit view/window queries and cursor bitmap cloning.
+pub fn apply_remote_cursor_at(bridge: &StreamBridge, logical_x: f32, logical_y: f32) {
+    if bridge.is_pointer_locked() || bridge.point_in_overlay(logical_x, logical_y) {
+        return;
+    }
+    let cursor_ptr = cursor_cache()
+        .lock()
+        .ok()
+        .map(|mut c| c.resolve_for_bridge(bridge))
+        .unwrap_or(std::ptr::null_mut());
+    set_nscursor_if_changed(cursor_ptr);
+}
+
+/// Apply the latest remote OS cursor bitmap on the macOS main thread if the pointer is over
+/// the remote video canvas (outside floating overlays and outside the window).
+pub fn apply_remote_cursor_now() {
+    let cursor_ptr = resolve_remote_cursor_for_gpui() as *mut AnyObject;
+    set_nscursor_if_changed(cursor_ptr);
 }
 
 extern "C" fn main_thread_cursor_sync(_ctx: *mut c_void) {
@@ -643,6 +679,9 @@ fn dispatch_flags_changed(
 unsafe extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopRun();
+    fn CFRunLoopStop(rl: CFRunLoopRef);
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: *const c_void);
     fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: *const c_void);
     fn CFMachPortCreateRunLoopSource(
@@ -651,6 +690,7 @@ unsafe extern "C" {
         order: isize,
     ) -> CFMachPortSourceRefAlias;
     fn CFMachPortInvalidate(port: CFMachPortRef);
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -732,7 +772,7 @@ extern "C" fn macos_event_tap_cb(
 
     if (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP)
         && ctx.bridge.intercept_shortcuts.load(Ordering::Relaxed)
-        && is_stream_key_window(ctx.bridge.stream_hwnd.load(Ordering::Relaxed))
+        && ctx.bridge.window_active.load(Ordering::Relaxed)
     {
         let flags = unsafe { CGEventGetFlags(event) };
         let raw_kc = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
@@ -850,11 +890,38 @@ fn install_local_key_monitor(
     Some((monitor, block))
 }
 
+struct EventTapThread {
+    run_loop: usize,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for EventTapThread {
+    fn drop(&mut self) {
+        if self.run_loop != 0 {
+            unsafe {
+                let rl = self.run_loop as CFRunLoopRef;
+                CFRunLoopStop(rl);
+                CFRunLoopWakeUp(rl);
+            }
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+        if self.run_loop != 0 {
+            unsafe {
+                CFRelease(self.run_loop as *const c_void);
+            }
+            self.run_loop = 0;
+        }
+    }
+}
+
 /// macOS controller input attachment handling:
 /// - In-process `NSEvent` local monitor capturing physical `keyCode`s, exact L/R modifiers, and
 ///   CapsLock without requiring Accessibility permission and bypassing local IME / menu shortcuts;
-/// - Optional `CGEventTapCreate` for OS-reserved shortcuts (`Cmd+Tab`, `Cmd+Space`, Mission Control)
-///   and `CGAssociateMouseAndMouseCursorPosition(false)` relative pointer lock;
+/// - Optional `CGEventTapCreate` on a dedicated background `CFRunLoop` thread for OS-reserved
+///   shortcuts (`Cmd+Tab`, `Cmd+Space`, Mission Control) and
+///   `CGAssociateMouseAndMouseCursorPosition(false)` relative pointer lock;
 /// - Hardware cursor visibility sync.
 pub struct MacOsInputAttachment {
     ns_view_isize: isize,
@@ -862,9 +929,7 @@ pub struct MacOsInputAttachment {
     kb: Arc<MacKeyboardState>,
     local_monitor: *mut AnyObject,
     _local_monitor_block: Option<RcBlock<dyn Fn(*mut AnyObject) -> *mut AnyObject>>,
-    tap_port: CFMachPortRef,
-    run_loop_source: CFRunLoopSourceRef,
-    ctx_ptr: *mut TapContext,
+    tap_thread: Option<EventTapThread>,
     pointer_disassociated: bool,
 }
 
@@ -890,22 +955,13 @@ impl MacOsInputAttachment {
                 }
             };
 
-        let ctx = Box::new(TapContext {
-            bridge: Arc::clone(&bridge),
-            kb: Arc::clone(&kb),
-            tap_port: AtomicPtr::new(std::ptr::null_mut()),
-        });
-        let ctx_ptr = Box::into_raw(ctx);
-
         let mut att = Self {
             ns_view_isize,
             bridge,
             kb,
             local_monitor,
             _local_monitor_block: local_monitor_block,
-            tap_port: std::ptr::null_mut(),
-            run_loop_source: std::ptr::null_mut(),
-            ctx_ptr,
+            tap_thread: None,
             pointer_disassociated: false,
         };
         if !att.try_attach_event_tap() {
@@ -919,62 +975,102 @@ impl MacOsInputAttachment {
         Ok(att)
     }
 
-    /// Attempt to attach the system-level `CGEventTap` if not already active (e.g. after the user
-    /// grants Accessibility permission in System Settings without reconnecting the stream).
+    /// Attempt to attach the system-level `CGEventTap` on a dedicated background `CFRunLoop`
+    /// thread so WindowServer event delivery never stalls behind GPUI/Metal main-thread work.
     pub fn try_attach_event_tap(&mut self) -> bool {
-        if !self.tap_port.is_null() && !self.run_loop_source.is_null() {
+        if self.tap_thread.is_some() {
             return true;
         }
-        let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
-            | (1u64 << K_CG_EVENT_KEY_UP)
-            | (1u64 << K_CG_EVENT_MOUSE_MOVED)
-            | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
-            | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
-            | (1u64 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
-        let tap_port = unsafe {
-            CGEventTapCreate(
-                K_CG_SESSION_EVENT_TAP,
-                K_CG_HEAD_INSERT_EVENT_TAP,
-                K_CG_EVENT_TAP_OPTION_DEFAULT,
-                mask,
-                macos_event_tap_cb,
-                self.ctx_ptr as *mut c_void,
-            )
-        };
-        if tap_port.is_null() {
-            self.bridge
-                .accessibility_tap_active
-                .store(false, Ordering::Relaxed);
-            return false;
-        }
-        let run_loop_source =
-            unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap_port, 0) };
-        if run_loop_source.is_null() {
-            unsafe {
-                CFMachPortInvalidate(tap_port);
-                CFRelease(tap_port);
+        let ctx = Arc::new(TapContext {
+            bridge: Arc::clone(&self.bridge),
+            kb: Arc::clone(&self.kb),
+            tap_port: AtomicPtr::new(std::ptr::null_mut()),
+        });
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
+        let join_handle = match std::thread::Builder::new()
+            .name("fluxdesk-macos-event-tap".to_string())
+            .spawn(move || {
+                let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
+                    | (1u64 << K_CG_EVENT_KEY_UP)
+                    | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+                    | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+                    | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+                    | (1u64 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
+                let ctx_raw = Arc::into_raw(ctx);
+                let tap_port = unsafe {
+                    CGEventTapCreate(
+                        K_CG_SESSION_EVENT_TAP,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        K_CG_EVENT_TAP_OPTION_DEFAULT,
+                        mask,
+                        macos_event_tap_cb,
+                        ctx_raw as *mut c_void,
+                    )
+                };
+                if tap_port.is_null() {
+                    unsafe {
+                        drop(Arc::from_raw(ctx_raw));
+                    }
+                    let _ = ready_tx.send(None);
+                    return;
+                }
+                let run_loop_source =
+                    unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap_port, 0) };
+                if run_loop_source.is_null() {
+                    unsafe {
+                        CFMachPortInvalidate(tap_port);
+                        CFRelease(tap_port);
+                        drop(Arc::from_raw(ctx_raw));
+                    }
+                    let _ = ready_tx.send(None);
+                    return;
+                }
+                unsafe {
+                    (*ctx_raw).tap_port.store(tap_port, Ordering::Release);
+                    let rl = CFRunLoopGetCurrent();
+                    CFRetain(rl as *const c_void);
+                    CFRunLoopAddSource(rl, run_loop_source, kCFRunLoopCommonModes);
+                    CGEventTapEnable(tap_port, true);
+                    let _ = ready_tx.send(Some(rl as usize));
+                    CFRunLoopRun();
+                    CGEventTapEnable(tap_port, false);
+                    CFRunLoopRemoveSource(rl, run_loop_source, kCFRunLoopCommonModes);
+                    CFRelease(run_loop_source);
+                    CFMachPortInvalidate(tap_port);
+                    CFRelease(tap_port);
+                    drop(Arc::from_raw(ctx_raw));
+                }
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                warn!("failed to spawn macOS CGEventTap thread: {err}");
+                self.bridge
+                    .accessibility_tap_active
+                    .store(false, Ordering::Relaxed);
+                return false;
             }
-            self.bridge
-                .accessibility_tap_active
-                .store(false, Ordering::Relaxed);
-            return false;
+        };
+
+        match ready_rx.recv() {
+            Ok(Some(run_loop)) => {
+                self.tap_thread = Some(EventTapThread {
+                    run_loop,
+                    join_handle: Some(join_handle),
+                });
+                self.bridge
+                    .accessibility_tap_active
+                    .store(true, Ordering::Relaxed);
+                info!("macOS CGEventTap attached on dedicated thread for Cmd+Tab/Cmd+Space and relative mouse");
+                true
+            }
+            _ => {
+                let _ = join_handle.join();
+                self.bridge
+                    .accessibility_tap_active
+                    .store(false, Ordering::Relaxed);
+                false
+            }
         }
-        unsafe {
-            (*self.ctx_ptr).tap_port.store(tap_port, Ordering::Release);
-            CFRunLoopAddSource(
-                CFRunLoopGetCurrent(),
-                run_loop_source,
-                kCFRunLoopCommonModes,
-            );
-            CGEventTapEnable(tap_port, true);
-        }
-        self.tap_port = tap_port;
-        self.run_loop_source = run_loop_source;
-        self.bridge
-            .accessibility_tap_active
-            .store(true, Ordering::Relaxed);
-        info!("macOS CGEventTap attached for Cmd+Tab/Cmd+Space and relative mouse");
-        true
     }
 
     pub fn clear_pressed_keys(&self) {
@@ -988,7 +1084,7 @@ impl MacOsInputAttachment {
         }
         // Never disassociate or hide cursor when CGEventTap is unavailable (no Accessibility
         // permission), otherwise relative deltas cannot be read and the user's cursor freezes.
-        let tap_ready = !self.tap_port.is_null() && !self.run_loop_source.is_null();
+        let tap_ready = self.tap_thread.is_some();
         let should_lock = tap_ready && self.bridge.is_pointer_locked();
         if should_lock != self.pointer_disassociated {
             unsafe {
@@ -1044,24 +1140,7 @@ impl Drop for MacOsInputAttachment {
             }
             self.pointer_disassociated = false;
         }
-        unsafe {
-            if !self.tap_port.is_null() {
-                CGEventTapEnable(self.tap_port, false);
-                if !self.run_loop_source.is_null() {
-                    CFRunLoopRemoveSource(
-                        CFRunLoopGetCurrent(),
-                        self.run_loop_source,
-                        kCFRunLoopCommonModes,
-                    );
-                    CFRelease(self.run_loop_source);
-                }
-                CFMachPortInvalidate(self.tap_port);
-                CFRelease(self.tap_port);
-            }
-            if !self.ctx_ptr.is_null() {
-                drop(Box::from_raw(self.ctx_ptr));
-            }
-        }
+        self.tap_thread = None;
     }
 }
 

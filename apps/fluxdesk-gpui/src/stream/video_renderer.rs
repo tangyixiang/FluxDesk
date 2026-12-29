@@ -1927,7 +1927,7 @@ fragment float4 yuv444_fs(
                 }
                 let _: () = msg_send![&*metal_layer, setFramebufferOnly: Bool::YES];
                 let _: () = msg_send![&*metal_layer, setDisplaySyncEnabled: Bool::NO];
-                let _: () = msg_send![&*metal_layer, setMaximumDrawableCount: 2usize];
+                let _: () = msg_send![&*metal_layer, setMaximumDrawableCount: 3usize];
                 let _: () = msg_send![&*metal_layer, setOpaque: Bool::YES];
                 let _: () = msg_send![&*metal_layer, setContentsScale: backing_scale];
                 let _: () = msg_send![&*metal_layer, setFrame: view_bounds];

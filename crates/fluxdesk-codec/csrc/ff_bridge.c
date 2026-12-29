@@ -263,8 +263,9 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         ? ((int64_t)cfg->bitrate_bps * 115) / 100
         : ((int64_t)cfg->bitrate_bps * 125) / 100;
     {
-        /* Keep AMF VBV tighter (166ms) to prevent 32Mbps keyframe spikes; 250ms for others. */
-        int64_t vbv_bits = (cfg->backend == FF_BACKEND_AMF)
+        /* Keep VBV tight (166ms) on hardware encoders (NVENC/AMF) to prevent massive
+           single-frame scrolling spikes and UDP burst congestion; 250ms for others. */
+        int64_t vbv_bits = (cfg->backend == FF_BACKEND_AMF || cfg->backend == FF_BACKEND_NVENC)
             ? (int64_t)cfg->bitrate_bps / 6
             : (int64_t)cfg->bitrate_bps / 4;
         if (vbv_bits < 262144) {
@@ -297,13 +298,20 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     switch (cfg->backend) {
     case FF_BACKEND_NVENC:
         if (backend_variant == 0) {
+            int high_throughput = (pixels_per_sec >= 240000000.0);
             int init_qp = (bpp >= 0.22) ? 15 : (bpp >= 0.14) ? 18 : (bpp >= 0.08) ? 22 : 25;
             int max_qp  = (bpp >= 0.22) ? 24 : (bpp >= 0.14) ? 28 : (bpp >= 0.08) ? 32 : 36;
-            av_opt_set(ctx->priv_data, "preset", (bpp >= 0.14) ? "p4" : "p3", 0);
-            av_opt_set(ctx->priv_data, "tune", "ll", 0);
+            /* Use single-pass ultra-low-latency tuning to stay strictly within the 16.67ms
+               frame budget at 4K@60 / high-refresh streams without spatial-AQ overhead. */
+            av_opt_set(ctx->priv_data, "preset",
+                high_throughput ? "p1" : ((bpp >= 0.14) ? "p3" : "p2"), 0);
+            av_opt_set(ctx->priv_data, "tune", "ull", 0);
             av_opt_set(ctx->priv_data, "rc", "vbr", 0);
-            av_opt_set_int(ctx->priv_data, "spatial-aq", 1, 0);
-            av_opt_set_int(ctx->priv_data, "aq-strength", (bpp >= 0.14) ? 8 : 6, 0);
+            av_opt_set(ctx->priv_data, "multipass", "disabled", 0);
+            av_opt_set_int(ctx->priv_data, "spatial-aq", high_throughput ? 0 : 1, 0);
+            if (!high_throughput) {
+                av_opt_set_int(ctx->priv_data, "aq-strength", 6, 0);
+            }
             av_opt_set_int(ctx->priv_data, "init_qpI", init_qp, 0);
             av_opt_set_int(ctx->priv_data, "init_qpP", init_qp, 0);
             ctx->qmin = 8;
@@ -312,6 +320,7 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
             av_opt_set(ctx->priv_data, "preset", "p1", 0);
             av_opt_set(ctx->priv_data, "tune", "ull", 0);
             av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+            av_opt_set(ctx->priv_data, "multipass", "disabled", 0);
         }
         av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
         av_opt_set_int(ctx->priv_data, "delay", 0, 0);
