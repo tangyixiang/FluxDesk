@@ -137,10 +137,6 @@ impl DisplayManager {
         }
     }
 
-    pub fn supports_display_mode_match() -> bool {
-        cfg!(target_os = "windows")
-    }
-
     pub fn supports_virtual_display() -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -270,10 +266,6 @@ mod macos {
             });
         }
         Ok(out)
-    }
-
-    pub fn supports_display_mode_match() -> bool {
-        cfg!(target_os = "windows")
     }
 
     pub fn supports_virtual_display() -> bool {

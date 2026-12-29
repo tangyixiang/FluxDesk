@@ -40,31 +40,6 @@ pub fn badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
         .child(label.into())
 }
 
-pub fn info_row(label: &str, value: &str) -> Div {
-    div()
-        .py(px(6.0))
-        .border_t_1()
-        .border_color(theme::border())
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme::text_secondary())
-                .flex_shrink_0()
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme::text_primary())
-                .overflow_hidden()
-                .child(value.to_string()),
-        )
-}
-
 pub fn toggle_pill(
     id: &'static str,
     enabled: bool,

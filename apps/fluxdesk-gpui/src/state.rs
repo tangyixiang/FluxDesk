@@ -1,6 +1,7 @@
 use fluxdesk_core::{
     AppConfig, DeviceSnapshot, EasyTierConfig, EasyTierNodeMode, StreamPreset, TransportMode,
 };
+use fluxdesk_proto::PowerActionKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
@@ -26,7 +27,7 @@ pub enum EditField {
     NetworkSecret,
     Peers,
     DeviceName,
-    QuicPort,
+    ServicePort,
     Fps,
     Bitrate,
     PresetWidth,
@@ -114,13 +115,15 @@ pub struct FormDrafts {
     pub alert_dismissed: bool,
     pub transfer_history_open: bool,
     pub transfer_modal_device: Option<DeviceSnapshot>,
+    pub power_modal_device: Option<DeviceSnapshot>,
+    pub power_confirm_action: Option<PowerActionKind>,
     pub host_id_copied: bool,
     pub node_mode: EasyTierNodeMode,
     pub network_name: String,
     pub network_secret: String,
     pub peers: String,
     pub device_name: String,
-    pub quic_port: String,
+    pub service_port: String,
     pub transport_mode: TransportMode,
     pub video_codec: String,
     pub fps: String,
@@ -139,13 +142,15 @@ impl FormDrafts {
             alert_dismissed: false,
             transfer_history_open: false,
             transfer_modal_device: None,
+            power_modal_device: None,
+            power_confirm_action: None,
             host_id_copied: false,
             node_mode: cfg.easytier.node_mode,
             network_name: cfg.easytier.network_name.clone(),
             network_secret: cfg.easytier.network_secret.clone(),
             peers: cfg.easytier.effective_peers().join(", "),
             device_name: cfg.device_name.clone().unwrap_or_default(),
-            quic_port: cfg.host.quic_port.to_string(),
+            service_port: cfg.host.service_port.to_string(),
             transport_mode: cfg.host.transport_mode,
             video_codec: cfg.stream_defaults.video_codec.clone(),
             fps: cfg.stream_defaults.fps.to_string(),
@@ -200,8 +205,8 @@ impl FormDrafts {
     }
 
     pub fn apply_host_to_config(&self, cfg: &mut AppConfig) -> Result<(), String> {
-        let quic_port = self
-            .quic_port
+        let service_port = self
+            .service_port
             .trim()
             .parse::<u16>()
             .ok()
@@ -214,7 +219,7 @@ impl FormDrafts {
         } else {
             Some(trimmed_name)
         };
-        cfg.host.quic_port = quic_port;
+        cfg.host.service_port = service_port;
         cfg.host.transport_mode = self.transport_mode;
         Ok(())
     }
@@ -236,7 +241,7 @@ impl FormDrafts {
             EditField::NetworkSecret => Some(&self.network_secret),
             EditField::Peers => Some(&self.peers),
             EditField::DeviceName => Some(&self.device_name),
-            EditField::QuicPort => Some(&self.quic_port),
+            EditField::ServicePort => Some(&self.service_port),
             EditField::Fps => Some(&self.fps),
             EditField::Bitrate => Some(&self.bitrate),
             EditField::PresetWidth => self.preset_modal.as_ref().map(|m| m.width.as_str()),
@@ -257,7 +262,7 @@ impl FormDrafts {
             EditField::NetworkSecret => Some(&mut self.network_secret),
             EditField::Peers => Some(&mut self.peers),
             EditField::DeviceName => Some(&mut self.device_name),
-            EditField::QuicPort => Some(&mut self.quic_port),
+            EditField::ServicePort => Some(&mut self.service_port),
             EditField::Fps => Some(&mut self.fps),
             EditField::Bitrate => Some(&mut self.bitrate),
             EditField::PresetWidth => self.preset_modal.as_mut().map(|m| &mut m.width),

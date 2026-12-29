@@ -1,47 +1,22 @@
 use std::time::{Duration, Instant};
 
-use fluxdesk_proto::MediaCapabilities;
-
 use crate::transport::RouteKind;
 
 pub const DEFAULT_RECONNECT_GRACE: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteCandidate {
-    pub route: RouteKind,
-    pub addr: String,
-    pub priority: u8,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseReason {
     UserRequested,
     PeerClosed,
-    AuthFailed(String),
     RejectedPreemptionDisabled,
     ReconnectGraceExpired,
-    TransportError(String),
 }
 
-/// Unified session state machine covering route probing, Ed25519 mTLS auth,
-/// capability negotiation, active streaming with epoch tracking, 8s reconnect grace,
-/// and single-active-controller preemption.
+/// Host session state machine covering active streaming with epoch tracking,
+/// 8s reconnect grace, and single-active-controller preemption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionState {
     Idle,
-    ProbingRoutes {
-        candidates: Vec<RouteCandidate>,
-    },
-    Connecting {
-        active_route: RouteKind,
-        attempt: u8,
-    },
-    Authenticating {
-        peer_ed25519: [u8; 32],
-    },
-    Negotiating {
-        offer: MediaCapabilities,
-    },
     Streaming {
         session_id: u64,
         active_route: RouteKind,
@@ -53,9 +28,6 @@ pub enum SessionState {
         last_frame_id: u32,
         last_stream_epoch: u32,
         grace_deadline: Instant,
-    },
-    Preempted {
-        by_device_name: String,
     },
     Closed {
         reason: CloseReason,

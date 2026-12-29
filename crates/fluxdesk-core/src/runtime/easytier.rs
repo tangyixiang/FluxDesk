@@ -59,6 +59,7 @@ pub struct EasyTierSupervisor {
     cli_bin: PathBuf,
     rpc_portal: String,
     child: Option<ManagedChild>,
+    attached_external: bool,
     active_forwards: HashMap<(PortProtocol, String), String>,
 }
 
@@ -69,6 +70,20 @@ impl EasyTierSupervisor {
             cli_bin,
             rpc_portal: format!("127.0.0.1:{rpc_portal_port}"),
             child: None,
+            attached_external: false,
+            active_forwards: HashMap::new(),
+        }
+    }
+
+    /// Attach to an already-running `easytier-core` RPC portal owned by `FluxDeskService`
+    /// without spawning or terminating the background daemon process.
+    pub fn attach_existing(core_bin: PathBuf, cli_bin: PathBuf, rpc_portal_port: u16) -> Self {
+        Self {
+            core_bin,
+            cli_bin,
+            rpc_portal: format!("127.0.0.1:{rpc_portal_port}"),
+            child: None,
+            attached_external: true,
             active_forwards: HashMap::new(),
         }
     }
@@ -78,6 +93,9 @@ impl EasyTierSupervisor {
     }
 
     pub fn is_running(&mut self) -> bool {
+        if self.attached_external {
+            return self.query_node().is_ok();
+        }
         match &mut self.child {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
@@ -148,6 +166,10 @@ impl EasyTierSupervisor {
 
     pub fn stop(&mut self) {
         self.active_forwards.clear();
+        if self.attached_external {
+            self.attached_external = false;
+            return;
+        }
         if let Some(mut child) = self.child.take() {
             child.stop();
         }

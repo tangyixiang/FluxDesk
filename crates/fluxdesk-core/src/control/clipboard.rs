@@ -122,30 +122,6 @@ impl ClipboardSink {
     }
 }
 
-/// Spawn a lightweight local clipboard watcher that emits hashed text, PNG image, and file changes
-/// during an active session.
-pub fn spawn_clipboard_watcher(
-    origin_device_id: String,
-    tx: mpsc::UnboundedSender<ClipboardPayload>,
-) -> tokio::task::JoinHandle<()> {
-    spawn_clipboard_watcher_with_hash(origin_device_id, tx, Arc::new(Mutex::new(None)))
-}
-
-/// Spawn a local clipboard watcher sharing a `last_hash` cell with `ClipboardSink` so incoming
-/// remote clipboard writes are not echoed back to the peer.
-pub fn spawn_clipboard_watcher_with_hash(
-    origin_device_id: String,
-    tx: mpsc::UnboundedSender<ClipboardPayload>,
-    shared_hash: Arc<Mutex<Option<String>>>,
-) -> tokio::task::JoinHandle<()> {
-    spawn_clipboard_watcher_controlled(
-        origin_device_id,
-        tx,
-        shared_hash,
-        Arc::new(AtomicBool::new(true)),
-    )
-}
-
 /// Spawn a dynamically toggleable local clipboard watcher sharing `last_hash` with `ClipboardSink`.
 pub fn spawn_clipboard_watcher_controlled(
     origin_device_id: String,

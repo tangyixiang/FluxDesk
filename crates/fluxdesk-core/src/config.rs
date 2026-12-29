@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use fluxdesk_proto::DEFAULT_QUIC_PORT;
+use fluxdesk_proto::DEFAULT_SERVICE_PORT;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[
@@ -28,8 +28,8 @@ pub enum TransportMode {
     EasyTierUdp,
 }
 
-fn default_quic_port() -> u16 {
-    DEFAULT_QUIC_PORT
+fn default_service_port() -> u16 {
+    DEFAULT_SERVICE_PORT
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,19 +89,16 @@ impl EasyTierConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     pub enabled: bool,
-    #[serde(default = "default_quic_port")]
-    pub quic_port: u16,
+    #[serde(default = "default_service_port")]
+    pub service_port: u16,
     #[serde(default)]
     pub transport_mode: TransportMode,
     pub auto_virtual_display: bool,
     #[serde(default = "default_true")]
     pub take_over_if_busy: bool,
-    /// Phase 3: default host privacy screen toggle for incoming sessions.
+    /// Default host privacy screen toggle for incoming sessions.
     #[serde(default)]
     pub enable_privacy_screen: bool,
-    /// Phase 3: prefer Session 0 LocalSystem service / launchd daemon supervision.
-    #[serde(default)]
-    pub use_system_service: bool,
     /// Default compatibility/software mode toggle (skips Tier 1/2 hardware links when enabled).
     #[serde(default)]
     pub compat_mode: bool,
@@ -119,12 +116,11 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            quic_port: DEFAULT_QUIC_PORT,
+            service_port: DEFAULT_SERVICE_PORT,
             transport_mode: TransportMode::Auto,
             auto_virtual_display: true,
             take_over_if_busy: true,
             enable_privacy_screen: false,
-            use_system_service: false,
             compat_mode: false,
             stun_servers: Vec::new(),
         }
@@ -182,12 +178,9 @@ pub struct StreamPreset {
     pub display_id: Option<String>,
     pub fps: u32,
     pub bitrate_kbps: u32,
-    pub packet_size_wan: u32,
     pub video_codec: String,
     pub hdr: bool,
     pub yuv444: bool,
-    #[serde(default)]
-    pub game_mode: bool,
     /// When true, swap macOS Command and Windows Control across platforms. Defaults to false (preserve each OS's native shortcuts).
     #[serde(default)]
     pub swap_cmd_ctrl: bool,
@@ -213,11 +206,9 @@ impl Default for StreamPreset {
             display_id: None,
             fps: 60,
             bitrate_kbps: 25000,
-            packet_size_wan: 1200,
             video_codec: "auto".to_string(),
             hdr: false,
             yuv444: false,
-            game_mode: false,
             swap_cmd_ctrl: false,
             clipboard_sync: true,
             enable_audio: true,

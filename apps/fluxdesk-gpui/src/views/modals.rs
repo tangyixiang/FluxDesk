@@ -1,4 +1,5 @@
-use fluxdesk_core::{PendingPairRequest, RouteKind, TransferDirection, TransferStatus};
+use fluxdesk_core::{DeviceSnapshot, RouteKind, TransferDirection, TransferStatus};
+use fluxdesk_proto::PowerActionKind;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -8,12 +9,152 @@ use crate::components::{badge, editable_field, toggle_pill};
 use crate::state::{EditField, StreamPresetModalState};
 use crate::theme;
 
-pub fn render_pair_modal(
-    req: &PendingPairRequest,
+pub fn render_power_modal(
+    app: &FluxDeskApp,
+    device: &DeviceSnapshot,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
-    let req_id_approve = req.request_id.clone();
-    let req_id_deny = req.request_id.clone();
+    let confirm_action = app.drafts.power_confirm_action;
+    let dev_for_exec = device.clone();
+    let hostname = device.hostname.clone();
+
+    let mut card = div()
+        .w(px(380.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_strong())
+        .rounded(px(14.0))
+        .p(px(20.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(15.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(format!("电源控制 · {hostname}")),
+                )
+                .child(
+                    div()
+                        .id("power-modal-close")
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(theme::text_secondary())
+                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.drafts.power_modal_device = None;
+                            this.drafts.power_confirm_action = None;
+                            cx.notify();
+                        }))
+                        .child("关闭"),
+                ),
+        );
+
+    if let Some(action) = confirm_action {
+        let is_danger = matches!(action, PowerActionKind::Reboot | PowerActionKind::Shutdown);
+        card = card
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(theme::text_secondary())
+                    .child(format!(
+                        "确认要对「{hostname}」执行{}吗？未保存的工作可能丢失。",
+                        action.label()
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("power-confirm-back")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(theme::bg_subtle())
+                            .text_size(px(12.5))
+                            .text_color(theme::text_primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.drafts.power_confirm_action = None;
+                                cx.notify();
+                            }))
+                            .child("返回"),
+                    )
+                    .child(
+                        div()
+                            .id("power-confirm-exec")
+                            .cursor_pointer()
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(if is_danger {
+                                theme::red_text()
+                            } else {
+                                theme::accent()
+                            })
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_on_accent())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.backend.send(BackendCommand::SendPowerAction {
+                                    device: dev_for_exec.clone(),
+                                    action,
+                                });
+                                this.drafts.power_modal_device = None;
+                                this.drafts.power_confirm_action = None;
+                                cx.notify();
+                            }))
+                            .child(format!("确认{}", action.label())),
+                    ),
+            );
+    } else {
+        card = card
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme::text_muted())
+                    .child("选择要对该设备执行的电源操作："),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(power_option_btn(
+                        "power-opt-lock",
+                        "锁屏",
+                        PowerActionKind::LockScreen,
+                        false,
+                        cx,
+                    ))
+                    .child(power_option_btn(
+                        "power-opt-reboot",
+                        "重启",
+                        PowerActionKind::Reboot,
+                        true,
+                        cx,
+                    ))
+                    .child(power_option_btn(
+                        "power-opt-shutdown",
+                        "关机",
+                        PowerActionKind::Shutdown,
+                        true,
+                        cx,
+                    )),
+            );
+    }
 
     div()
         .absolute()
@@ -22,92 +163,49 @@ pub fn render_pair_modal(
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .w(px(390.0))
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border_strong())
-                .rounded(px(14.0))
-                .p(px(20.0))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .text_size(px(15.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child("设备配对请求"),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme::text_secondary())
-                        .child(format!(
-                            "{} 请求连接本机，请核对配对码：",
-                            req.controller_name
-                        )),
-                )
-                .child(
-                    div()
-                        .py(px(14.0))
-                        .rounded(px(10.0))
-                        .bg(theme::bg_subtle())
-                        .flex()
-                        .justify_center()
-                        .text_size(px(28.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::text_primary())
-                        .child(req.pin.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("deny-pair")
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(theme::red_soft())
-                                .text_size(px(13.0))
-                                .text_color(theme::red_text())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.backend.send(BackendCommand::RespondPair {
-                                        request_id: req_id_deny.clone(),
-                                        approved: false,
-                                    });
-                                    cx.notify();
-                                }))
-                                .child("拒绝"),
-                        )
-                        .child(
-                            div()
-                                .id("approve-pair")
-                                .cursor_pointer()
-                                .px(px(14.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(theme::accent())
-                                .hover(|s| s.bg(theme::accent_hover()))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text_on_accent())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.backend.send(BackendCommand::RespondPair {
-                                        request_id: req_id_approve.clone(),
-                                        approved: true,
-                                    });
-                                    cx.notify();
-                                }))
-                                .child("信任并允许"),
-                        ),
-                ),
-        )
+        .child(card)
+}
+
+fn power_option_btn(
+    id: &'static str,
+    label: &'static str,
+    action: PowerActionKind,
+    danger: bool,
+    cx: &mut Context<FluxDeskApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(36.0))
+        .cursor_pointer()
+        .rounded(px(8.0))
+        .bg(if danger {
+            theme::red_soft()
+        } else {
+            theme::bg_subtle()
+        })
+        .border_1()
+        .border_color(if danger {
+            theme::red_text()
+        } else {
+            theme::border()
+        })
+        .hover(|s| s.opacity(0.88))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if danger {
+            theme::red_text()
+        } else {
+            theme::text_primary()
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.drafts.power_confirm_action = Some(action);
+            cx.notify();
+        }))
+        .child(label)
 }
 
 pub fn render_transfer_modal(

@@ -16,6 +16,7 @@ pub fn render_settings(
 ) -> impl IntoElement {
     let theme_mode = snap.config.theme_mode;
     let host_enabled = snap.config.host.enabled;
+    let autostart_enabled = snap.autostart_enabled;
     let auto_vdisp = snap.config.host.auto_virtual_display;
     let enable_privacy = snap.config.host.enable_privacy_screen;
     let compat_mode = snap.config.host.compat_mode;
@@ -98,12 +99,12 @@ pub fn render_settings(
                             cx,
                         ))
                         .child(editable_field(
-                            "field-quic-port",
+                            "field-service-port",
                             "连接端口",
                             "17900",
-                            &app.drafts.quic_port,
+                            &app.drafts.service_port,
                             false,
-                            EditField::QuicPort,
+                            EditField::ServicePort,
                             app,
                             cx,
                         )),
@@ -114,6 +115,17 @@ pub fn render_settings(
                     host_enabled,
                     move |this, _, _, cx| {
                         this.backend.send(BackendCommand::ToggleHost(!host_enabled));
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(host_toggle_row(
+                    "toggle-autostart",
+                    "开机自启动",
+                    autostart_enabled,
+                    move |this, _, _, cx| {
+                        this.backend
+                            .send(BackendCommand::ToggleAutostart(!autostart_enabled));
                         cx.notify();
                     },
                     cx,
@@ -383,10 +395,33 @@ fn render_system_checks(snap: &UiSnapshot, cx: &mut Context<FluxDeskApp>) -> imp
     } else {
         "accessibility"
     };
+    let (svc_label, svc_bg, svc_fg) = match snap.system_service_status.as_str() {
+        "running" => ("系统服务运行中", theme::green_soft(), theme::green_text()),
+        "user_mode" => ("用户态运行", theme::bg_subtle(), theme::text_secondary()),
+        _ => ("连接中", theme::amber_soft(), theme::amber_text()),
+    };
 
     panel()
         .gap(px(8.0))
         .child(panel_title("系统连接检查"))
+        .when(cfg!(target_os = "windows"), |el| {
+            el.child(
+                div()
+                    .py(px(6.0))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::text_secondary())
+                            .child("后台运行模式"),
+                    )
+                    .child(badge(svc_label, svc_bg, svc_fg)),
+            )
+        })
         .child(
             div()
                 .py(px(6.0))

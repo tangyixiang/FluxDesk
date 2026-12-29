@@ -1,10 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Default port for FluxDesk v4 dual-plane transport (TCP mTLS control + UDP AEAD media).
+/// Default port for FluxDesk v5 dual-plane transport (TCP mTLS control + UDP AEAD media).
 pub const DEFAULT_SERVICE_PORT: u16 = 17900;
-
-/// Legacy alias retained for config compatibility.
-pub const DEFAULT_QUIC_PORT: u16 = DEFAULT_SERVICE_PORT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

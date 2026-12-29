@@ -317,7 +317,7 @@ mod windows_fw {
             ])
             .output()
         else {
-            return true;
+            return false;
         };
         out.status.success()
     }

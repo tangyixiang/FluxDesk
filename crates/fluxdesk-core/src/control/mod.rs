@@ -2,7 +2,6 @@ pub mod clipboard;
 pub mod tls;
 pub mod transfer;
 
-pub use clipboard::spawn_clipboard_watcher;
 pub use transfer::{TransferDirection, TransferRecord, TransferStatus};
 
 #[cfg(test)]
@@ -22,13 +21,13 @@ mod tests {
         send_file_over_tcp,
     };
 
-    fn test_caps(device_id: &str, quic_port: u16) -> NodeCapabilities {
+    fn test_caps(device_id: &str, service_port: u16) -> NodeCapabilities {
         NodeCapabilities {
             device_id: device_id.to_string(),
             hostname: "test-node".to_string(),
             os: OsKind::current(),
             arch: std::env::consts::ARCH.to_string(),
-            quic_port,
+            service_port,
             host_enabled: true,
             virtual_display_supported: false,
             displays: vec![],

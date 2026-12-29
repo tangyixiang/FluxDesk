@@ -15,9 +15,9 @@ pub use datagram::{
     encode_mouse_rel_datagram, encode_twcc_feedback_datagram,
 };
 pub use discovery_meta::{
-    DeviceKind, DeviceOs, EASYTIER_HOSTNAME_MAX_CHARS, ParsedEasyTierHostname,
-    device_id_matches_prefix, encode_easytier_hostname, parse_easytier_hostname,
-    same_normalized_hostname, strip_local_suffix,
+    DeviceKind, EASYTIER_HOSTNAME_MAX_CHARS, ParsedEasyTierHostname, device_id_matches_prefix,
+    encode_easytier_hostname, parse_easytier_hostname, same_normalized_hostname,
+    strip_local_suffix,
 };
 pub use framing::{
     MAX_FRAME_SIZE, compute_auth_proof, decode_frame, encode_frame, read_frame, verify_auth_proof,
@@ -28,9 +28,8 @@ pub use identity::{
 };
 pub use messages::{
     ClipboardFileEntry, ClipboardPayload, CodecCapability, ControlMessage, CursorShapeUpdate,
-    DisplayInfo,
-    FallbackReason, InputEvent, MediaBackend, MediaCapabilities, NodeCapabilities, OsKind,
-    PROTOCOL_VERSION, RuntimeVersions, StreamProfile, StreamRequestSpec, SystemCursorKind,
-    TelemetryStats, VideoCodec,
+    DisplayInfo, FallbackReason, InputEvent, MediaBackend, MediaCapabilities, NodeCapabilities,
+    OsKind, PROTOCOL_VERSION, PowerActionKind, RuntimeVersions, StreamProfile, StreamRequestSpec,
+    SystemCursorKind, TelemetryStats, VideoCodec,
 };
-pub use ports::{DEFAULT_QUIC_PORT, DEFAULT_SERVICE_PORT, PortProtocol, PortRule};
+pub use ports::{DEFAULT_SERVICE_PORT, PortProtocol, PortRule};

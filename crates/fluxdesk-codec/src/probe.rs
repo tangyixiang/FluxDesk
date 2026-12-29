@@ -404,12 +404,7 @@ fn gather_env_fingerprint() -> EnvFingerprint {
     let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = {
         let gpus = crate::windows::enumerate_hardware_gpus();
         if gpus.is_empty() {
-            (
-                "Unknown Windows GPU".to_string(),
-                "0x0000".to_string(),
-                "0x0000".to_string(),
-                "0.0.0.0".to_string(),
-            )
+            (String::new(), String::new(), String::new(), String::new())
         } else {
             let desc = gpus
                 .iter()
@@ -433,12 +428,14 @@ fn gather_env_fingerprint() -> EnvFingerprint {
 
     #[cfg(target_os = "macos")]
     let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = {
-        let model = run_short_cmd("sysctl", &["-n", "hw.model"])
-            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
-        let os_ver = run_short_cmd("sw_vers", &["-productVersion"])
-            .unwrap_or_else(|| "macos".to_string());
+        let model = run_short_cmd("sysctl", &["-n", "hw.model"]).unwrap_or_default();
+        let os_ver = run_short_cmd("sw_vers", &["-productVersion"]).unwrap_or_default();
         (
-            format!("Apple {model}"),
+            if model.is_empty() {
+                String::new()
+            } else {
+                format!("Apple {model}")
+            },
             "0x106B".to_string(),
             model,
             os_ver,
@@ -446,12 +443,8 @@ fn gather_env_fingerprint() -> EnvFingerprint {
     };
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = (
-        "Unknown GPU".to_string(),
-        "0x0000".to_string(),
-        "0x0000".to_string(),
-        "0".to_string(),
-    );
+    let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) =
+        (String::new(), String::new(), String::new(), String::new());
 
     let raw_fp = format!(
         "{}|{}|{}|{}|{}x{}",

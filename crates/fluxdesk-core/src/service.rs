@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,9 +11,10 @@ use fluxdesk_platform::{
     recover_displays_if_sentinel_present,
 };
 use fluxdesk_proto::{
-    CodecCapability, ControlMessage, DeviceIdentity, DeviceOs, MediaCapabilities, NodeCapabilities,
-    OsKind, RuntimeVersions, StreamProfile, StreamRequestSpec, encode_easytier_hostname,
+    CodecCapability, ControlMessage, DeviceIdentity, MediaCapabilities, NodeCapabilities, OsKind,
+    PowerActionKind, RuntimeVersions, StreamProfile, StreamRequestSpec, encode_easytier_hostname,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 use tracing::{info, warn};
 
@@ -32,12 +32,12 @@ use crate::pipeline::{
 };
 use crate::runtime::easytier::{EasyTierPeer, EasyTierSupervisor, locate_easytier_binaries};
 use crate::session::{
-    ActiveStreamSession, PendingPairRequest, pair_with_peer, promote_stream_to_lan,
-    send_file_to_peer, start_stream_session,
+    ActiveStreamSession, promote_stream_to_lan, send_file_to_peer, send_power_action_to_peer,
+    start_stream_session,
 };
 use crate::transport::{PortForwardBackend, RouteKind};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncomingHostSessionInfo {
     pub session_id: String,
     pub peer_name: String,
@@ -47,7 +47,6 @@ pub struct IncomingHostSessionInfo {
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     DevicesUpdated(Vec<DeviceSnapshot>),
-    PairApprovalNeeded(PendingPairRequest),
     TransferUpdated(TransferRecord),
     StatusMessage(String),
     HostSessionChanged(Option<IncomingHostSessionInfo>),
@@ -83,7 +82,6 @@ pub struct FluxDeskEngine {
     control_server: Option<ControlServer>,
     media_server: Option<Arc<MediaUdpServer>>,
     events_tx: broadcast::Sender<EngineEvent>,
-    pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
     active_sessions: Arc<Mutex<usize>>,
     host_coordinator: Arc<Mutex<HostSessionCoordinator>>,
     host_pipeline_lock: Arc<tokio::sync::Mutex<()>>,
@@ -98,7 +96,7 @@ impl FluxDeskEngine {
         paths.ensure_dirs()?;
         let config = AppConfig::load_or_default(&paths.config_file())?;
         let secrets = SecretStore::for_paths(&paths);
-        let identity = load_or_create_identity(&secrets, &paths)?;
+        let identity = load_or_create_identity(&secrets)?;
         let (events_tx, _) = broadcast::channel(128);
 
         Ok(Self {
@@ -110,7 +108,6 @@ impl FluxDeskEngine {
             control_server: None,
             media_server: None,
             events_tx,
-            pending_pairs: Arc::new(Mutex::new(HashMap::new())),
             active_sessions: Arc::new(Mutex::new(0)),
             host_coordinator: Arc::new(Mutex::new(HostSessionCoordinator::new())),
             host_pipeline_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -212,9 +209,9 @@ impl FluxDeskEngine {
     pub fn inspect_readonly(paths: &FluxDeskPaths) -> Result<(NodeCapabilities, PermissionCheck)> {
         let cfg = AppConfig::load_or_default(&paths.config_file())?;
         let secrets = SecretStore::for_paths(paths);
-        let device_id = load_existing_identity(&secrets, paths)
+        let device_id = load_existing_identity(&secrets)
             .map(|id| id.device_id().to_string())
-            .unwrap_or_else(|| "uninitialized".to_string());
+            .unwrap_or_default();
         let easytier = locate_easytier_binaries(
             &paths.easytier_dir(),
             cfg.overrides.easytier_core.as_deref(),
@@ -228,6 +225,52 @@ impl FluxDeskEngine {
         let cfg_lock = Arc::new(RwLock::new(cfg));
         let caps = build_capabilities_live(&device_id, &cfg_lock, versions);
         Ok((caps, check_permissions()))
+    }
+
+    /// Start client-only discovery and attach to the active host daemon's EasyTier RPC portal
+    /// without binding port 17900 or spawning a duplicate `easytier-core` process.
+    pub async fn start_client_only(&mut self) -> Result<()> {
+        if let Some(old_ctrl) = self.control_server.take() {
+            old_ctrl.shutdown().await;
+        }
+        self.media_server = None;
+        self.lan = None;
+
+        let lan = LanDiscovery::start(self.identity.device_id().to_string())?;
+        self.lan = Some(lan);
+
+        let cfg = self.config.read().unwrap().clone();
+        self.attach_easytier_rpc(&cfg);
+        Ok(())
+    }
+
+    /// Update the in-memory config cache for a client-only engine and re-attach EasyTier RPC.
+    pub fn sync_config_cache(&mut self, cfg: AppConfig) {
+        if let Ok(mut guard) = self.config.write() {
+            *guard = cfg.clone();
+        }
+        self.attach_easytier_rpc(&cfg);
+    }
+
+    fn attach_easytier_rpc(&self, cfg: &AppConfig) {
+        stop_easytier_slot(&self.easytier);
+        if !cfg.easytier.is_configured() {
+            return;
+        }
+        if let Some((core_bin, cli_bin)) = locate_easytier_binaries(
+            &self.paths.easytier_dir(),
+            cfg.overrides.easytier_core.as_deref(),
+            cfg.overrides.easytier_cli.as_deref(),
+        ) {
+            let sup = EasyTierSupervisor::attach_existing(
+                core_bin,
+                cli_bin,
+                cfg.easytier.rpc_portal_port,
+            );
+            if let Ok(mut g) = self.easytier.lock() {
+                *g = Some(Arc::new(Mutex::new(sup)));
+            }
+        }
     }
 
     pub async fn start_services(&mut self) -> Result<()> {
@@ -246,19 +289,19 @@ impl FluxDeskEngine {
             self.identity.device_id(),
             &hostname,
             OsKind::current(),
-            cfg.host.quic_port,
+            cfg.host.service_port,
             cfg.host.enabled,
         )?;
         self.lan = Some(lan);
 
         if cfg.host.enabled {
             let media_srv = Arc::new(
-                MediaUdpServer::start(cfg.host.quic_port)
+                MediaUdpServer::start(cfg.host.service_port)
                     .await
                     .map_err(|err| {
                         anyhow::anyhow!(
                             "UDP media server failed to bind udp://0.0.0.0:{}: {err:#}",
-                            cfg.host.quic_port
+                            cfg.host.service_port
                         )
                     })?,
             );
@@ -272,7 +315,6 @@ impl FluxDeskEngine {
             let done_slot_for_ctrl = Arc::clone(&self.active_host_done);
             let preempt_slot_for_ctrl = Arc::clone(&self.active_host_preempt);
             let last_neg_for_ctrl = Arc::clone(&self.last_host_negotiated);
-            let pending_pairs_for_ctrl = Arc::clone(&self.pending_pairs);
             let events_for_ctrl = self.events_tx.clone();
             let state_dir_for_ctrl = self.paths.config_dir.clone();
             let transfers_dir_for_ctrl = self.paths.transfers_dir.clone();
@@ -288,7 +330,7 @@ impl FluxDeskEngine {
             let srv = ControlServer::start(
                 &self.identity,
                 &hostname,
-                cfg.host.quic_port,
+                cfg.host.service_port,
                 cfg.easytier.network_name.clone(),
                 cfg.easytier.network_secret.clone(),
                 caps_builder,
@@ -299,7 +341,6 @@ impl FluxDeskEngine {
                     let done_slot = Arc::clone(&done_slot_for_ctrl);
                     let preempt_slot = Arc::clone(&preempt_slot_for_ctrl);
                     let last_neg = Arc::clone(&last_neg_for_ctrl);
-                    let pending_pairs = Arc::clone(&pending_pairs_for_ctrl);
                     let events_tx = events_for_ctrl.clone();
                     let state_dir = state_dir_for_ctrl.clone();
                     let transfers_dir = transfers_dir_for_ctrl.clone();
@@ -331,7 +372,6 @@ impl FluxDeskEngine {
                             done_slot,
                             preempt_slot,
                             last_neg,
-                            pending_pairs,
                             events_tx,
                             state_dir,
                             transfers_dir,
@@ -344,7 +384,7 @@ impl FluxDeskEngine {
             .map_err(|err| {
                 anyhow::anyhow!(
                     "mTLS-TCP control server failed to bind tcp://0.0.0.0:{}: {err:#}",
-                    cfg.host.quic_port
+                    cfg.host.service_port
                 )
             })?;
             self.control_server = Some(srv);
@@ -353,18 +393,10 @@ impl FluxDeskEngine {
         self.reconcile_easytier(&cfg, &hostname)?;
 
         info!(
-            "FluxDesk v4 services started (tcp+udp port={})",
-            cfg.host.quic_port
+            "FluxDesk v5 services started (tcp+udp port={})",
+            cfg.host.service_port
         );
         Ok(())
-    }
-
-    pub fn respond_pair_request(&self, request_id: &str, approved: bool, reason: Option<String>) {
-        if let Ok(mut map) = self.pending_pairs.lock() {
-            if let Some(tx) = map.remove(request_id) {
-                let _ = tx.send((approved, reason));
-            }
-        }
     }
 
     fn current_easytier(&self) -> Option<Arc<Mutex<EasyTierSupervisor>>> {
@@ -414,6 +446,22 @@ impl FluxDeskEngine {
         (et_peers, devices)
     }
 
+    /// Merge externally provided EasyTier peers (e.g. synced from `FluxDeskHostWorker` over IPC)
+    /// with this engine's browse-only LAN snapshot without querying `easytier-cli` again.
+    pub fn merge_with_easytier_peers(&self, et_peers: Vec<EasyTierPeer>) -> Vec<DeviceSnapshot> {
+        let lan_peers = self
+            .lan
+            .as_ref()
+            .map(LanDiscovery::snapshot)
+            .unwrap_or_default();
+        merge_discovered_devices(
+            lan_peers,
+            et_peers,
+            self.identity.device_id(),
+            &self.local_hostname(),
+        )
+    }
+
     /// Returns a self-contained blocking closure that polls EasyTier peers/status and merges
     /// them with the current LAN snapshot without holding any lock on `FluxDeskEngine`.
     pub fn build_discovery_poller(
@@ -457,14 +505,19 @@ impl FluxDeskEngine {
         self.snapshot_discovery().1
     }
 
-    pub async fn pair_device(&self, device: &DeviceSnapshot) -> Result<()> {
+    pub async fn send_power_action(
+        &self,
+        device: &DeviceSnapshot,
+        action: PowerActionKind,
+    ) -> Result<()> {
         let cfg = self.config.read().unwrap().clone();
         let forward_backend = self
             .current_easytier()
             .map(|et| et as Arc<Mutex<dyn PortForwardBackend>>);
-        pair_with_peer(
+        send_power_action_to_peer(
             &self.identity,
             device,
+            action,
             &cfg,
             self.build_local_capabilities(),
             forward_backend,
@@ -593,7 +646,7 @@ impl FluxDeskEngine {
         let mut sup = EasyTierSupervisor::new(core_bin, cli_bin, cfg.easytier.rpc_portal_port);
         let et_hostname = encode_easytier_hostname(
             hostname,
-            DeviceOs::from_os_kind(OsKind::current()),
+            OsKind::current(),
             cfg.host.enabled,
             self.identity.device_id(),
         );
@@ -652,7 +705,7 @@ fn build_capabilities_with_probe(
         hostname,
         os: OsKind::current(),
         arch: std::env::consts::ARCH.to_string(),
-        quic_port: cfg.host.quic_port,
+        service_port: cfg.host.service_port,
         host_enabled: cfg.host.enabled,
         virtual_display_supported: DisplayManager::supports_virtual_display(),
         displays: DisplayManager::list_displays().unwrap_or_default(),
@@ -677,7 +730,6 @@ async fn handle_incoming_control_session(
     done_slot: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     preempt_slot: Arc<Mutex<Option<oneshot::Sender<String>>>>,
     last_neg: Arc<Mutex<Option<LastHostNegotiation>>>,
-    pending_pairs: Arc<Mutex<HashMap<String, oneshot::Sender<(bool, Option<String>)>>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     state_dir: std::path::PathBuf,
     transfers_dir: std::path::PathBuf,
@@ -736,33 +788,6 @@ async fn handle_incoming_control_session(
                 warn!("mTLS-TCP file receive failed from {peer_name}: {err:#}");
             }
         }
-        ControlMessage::PairRequest {
-            request_id,
-            controller_name,
-            verification_code,
-            ..
-        } => {
-            let (tx, rx) = oneshot::channel();
-            if let Ok(mut map) = pending_pairs.lock() {
-                map.insert(request_id.clone(), tx);
-            }
-            let _ = events_tx.send(EngineEvent::PairApprovalNeeded(PendingPairRequest {
-                request_id: request_id.clone(),
-                controller_name,
-                pin: verification_code,
-            }));
-            let (approved, reason) = match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                Ok(Ok(dec)) => dec,
-                _ => (false, Some("pairing approval timed out".to_string())),
-            };
-            let _ = sess
-                .send_control(&ControlMessage::PairDecision {
-                    request_id,
-                    approved,
-                    reason,
-                })
-                .await;
-        }
         ControlMessage::PrepareStream {
             session_id,
             spec,
@@ -777,6 +802,24 @@ async fn handle_incoming_control_session(
             };
             let mut effective_spec = spec.clone();
             let mut effective_host_caps = local_caps.clone();
+            // Wake sleeping host display before enumerating monitors/negotiating resolution so
+            // locked Macs with powered-down displays advertise their real native resolution.
+            if effective_host_caps.displays.is_empty() || fluxdesk_platform::is_display_asleep() {
+                if fluxdesk_platform::wake_display("FluxDesk incoming remote session") {
+                    for _ in 0..20 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if let Ok(refreshed) = fluxdesk_platform::DisplayManager::list_displays() {
+                            if !refreshed.is_empty() && !fluxdesk_platform::is_display_asleep() {
+                                effective_host_caps.displays = refreshed;
+                                break;
+                            }
+                            if !refreshed.is_empty() {
+                                effective_host_caps.displays = refreshed;
+                            }
+                        }
+                    }
+                }
+            }
             let wants_virtual = effective_spec.display_id.as_deref() == Some("__virtual__")
                 || (effective_spec.use_virtual_display && effective_host_caps.displays.is_empty());
             let display_guard = if wants_virtual
@@ -1062,6 +1105,27 @@ async fn handle_incoming_control_session(
                 stun_servers,
             );
         }
+        ControlMessage::PowerAction { action } => {
+            info!(
+                target: LOG_SESSION,
+                "received remote PowerAction {:?} from {} ({})",
+                action, peer_name, peer_id
+            );
+            let (ok, reason) = match fluxdesk_platform::execute_power_action(action) {
+                Ok(()) => (true, None),
+                Err(err) => {
+                    warn!(
+                        target: LOG_SESSION,
+                        "remote PowerAction {:?} failed: {err:#}",
+                        action
+                    );
+                    (false, Some(err.to_string()))
+                }
+            };
+            let _ = sess
+                .send_control(&ControlMessage::PowerActionResult { ok, reason })
+                .await;
+        }
         _ => {}
     }
 }
@@ -1231,7 +1295,7 @@ mod tests {
             hostname: name.to_string(),
             os: OsKind::current(),
             arch: std::env::consts::ARCH.to_string(),
-            quic_port: 0,
+            service_port: 0,
             host_enabled: true,
             virtual_display_supported: false,
             displays: Vec::new(),

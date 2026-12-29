@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use fluxdesk_proto::{CursorShapeUpdate, InputEvent, OsKind, SystemCursorKind};
 use tracing::warn;
-use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetSystemMetrics, HCURSOR, HICON, ICONINFO, IDC_APPSTARTING,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT, LoadCursorW, SM_CXCURSOR,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursor,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::hid_map::{WinScancode, hid_usage_to_win_scancode, translate_hid_usage};
@@ -442,10 +442,6 @@ pub struct WindowsCursorCache {
 unsafe impl Send for WindowsCursorCache {}
 
 impl WindowsCursorCache {
-    pub fn resolve(&mut self, shape: &CursorShapeUpdate) -> CursorLookup {
-        self.resolve_scaled(shape, 1.0)
-    }
-
     pub fn resolve_scaled(&mut self, shape: &CursorShapeUpdate, scale: f32) -> CursorLookup {
         if !shape.visible {
             return CursorLookup::Hidden;
@@ -479,24 +475,6 @@ impl WindowsCursorCache {
         }
         self.cached.insert(key, hcursor);
         CursorLookup::Handle(hcursor)
-    }
-
-    pub fn apply(&mut self, shape: &CursorShapeUpdate) -> bool {
-        match self.resolve(shape) {
-            CursorLookup::Hidden => {
-                unsafe {
-                    SetCursor(None);
-                }
-                true
-            }
-            CursorLookup::Handle(hcursor) => {
-                unsafe {
-                    SetCursor(Some(hcursor));
-                }
-                true
-            }
-            CursorLookup::Failed => false,
-        }
     }
 }
 
@@ -653,7 +631,6 @@ fn create_hcursor_from_rgba32(shape: &CursorShapeUpdate, scale: f32) -> Option<H
         let _ = DeleteObject(color_bmp.into());
         let _ = DeleteObject(mask_bmp.into());
         ReleaseDC(None, hdc);
-        let _ = POINT::default();
         icon.map(|ic| HCURSOR(ic.0))
     }
 }

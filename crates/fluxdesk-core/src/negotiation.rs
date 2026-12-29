@@ -97,12 +97,12 @@ pub fn build_profile_ladder(
         .and_then(|id| host_caps.displays.iter().find(|d| d.id.eq_ignore_ascii_case(id)))
         .or_else(|| host_caps.displays.iter().find(|d| d.is_primary))
         .or_else(|| host_caps.displays.first());
-    let raw_cap_w = spec
-        .width
-        .unwrap_or_else(|| target_display.map(|d| d.width).unwrap_or(1920));
-    let raw_cap_h = spec
-        .height
-        .unwrap_or_else(|| target_display.map(|d| d.height).unwrap_or(1080));
+    let (Some(raw_cap_w), Some(raw_cap_h)) = (
+        spec.width.or_else(|| target_display.map(|d| d.width)),
+        spec.height.or_else(|| target_display.map(|d| d.height)),
+    ) else {
+        return Vec::new();
+    };
     let host_dpi_scale_pct = target_display
         .map(|d| (d.scale_factor.clamp(0.5, 4.0) * 100.0).round() as u16)
         .unwrap_or(100);
@@ -367,7 +367,7 @@ mod tests {
             hostname: "node".to_string(),
             os: OsKind::Windows,
             arch: "x86_64".to_string(),
-            quic_port: 17900,
+            service_port: 17900,
             host_enabled: true,
             virtual_display_supported: false,
             displays: display
@@ -521,7 +521,7 @@ mod tests {
                 cap(VideoCodec::H264, MediaBackend::FfmpegNvenc, true, 3840, 2160, 60, 20),
             ],
             Vec::new(),
-            None,
+            Some((1920, 1080)),
         );
         let client = node(
             Vec::new(),
@@ -537,6 +537,17 @@ mod tests {
             false,
         );
         assert_eq!(ladder[0].codec, VideoCodec::H264);
+
+        let headless_host = node(host.media.encoders.clone(), Vec::new(), None);
+        let empty = build_profile_ladder(
+            &headless_host,
+            &client,
+            &client.media.decoders,
+            &default_spec(),
+            RouteKind::EasyTierP2p,
+            false,
+        );
+        assert!(empty.is_empty());
     }
 
     #[test]

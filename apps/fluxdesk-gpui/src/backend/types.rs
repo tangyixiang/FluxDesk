@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 
 use fluxdesk_core::{
-    AppConfig, DeviceSnapshot, EasyTierPeer, IncomingHostSessionInfo, PendingPairRequest,
-    StreamPreset, TransferRecord,
+    AppConfig, DeviceSnapshot, EasyTierPeer, IncomingHostSessionInfo, StreamPreset, TransferRecord,
 };
 use fluxdesk_platform::PermissionCheck;
-use fluxdesk_proto::NodeCapabilities;
+use fluxdesk_proto::{NodeCapabilities, PowerActionKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveStreamSummary {
@@ -25,12 +24,13 @@ pub struct UiSnapshot {
     pub easytier_peers: Vec<EasyTierPeer>,
     pub easytier_running: bool,
     pub transfers: Vec<TransferRecord>,
-    pub pending_pair: Option<PendingPairRequest>,
     pub status_message: Option<String>,
     pub last_error: Option<String>,
     pub active_streams: Vec<ActiveStreamSummary>,
     pub connecting_device_ids: Vec<String>,
     pub incoming_host_session: Option<IncomingHostSessionInfo>,
+    pub autostart_enabled: bool,
+    pub system_service_status: String,
 }
 
 #[derive(Debug)]
@@ -48,15 +48,7 @@ pub enum BackendCommand {
     DisconnectStream {
         session_id: String,
     },
-    #[allow(dead_code)]
-    DisconnectAllStreams,
     DisconnectIncomingHost,
-    #[allow(dead_code)]
-    PairDevice(DeviceSnapshot),
-    RespondPair {
-        request_id: String,
-        approved: bool,
-    },
     SendFile {
         device: DeviceSnapshot,
         path: PathBuf,
@@ -65,5 +57,10 @@ pub enum BackendCommand {
     RevealTransferFile(PathBuf),
     OpenPermission(String),
     OpenLogsDir,
+    SendPowerAction {
+        device: DeviceSnapshot,
+        action: PowerActionKind,
+    },
+    ToggleAutostart(bool),
     Shutdown(tokio::sync::oneshot::Sender<()>),
 }

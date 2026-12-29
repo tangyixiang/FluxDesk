@@ -41,5 +41,5 @@ pub use screenshot::save_decoded_frame_png;
 pub use service::{
     EasyTierSlot, EngineEvent, FluxDeskEngine, IncomingHostSessionInfo, stop_easytier_slot,
 };
-pub use session::{ActiveStreamSession, PendingPairRequest};
+pub use session::ActiveStreamSession;
 pub use transport::{PortForwardBackend, RouteKind, StreamEndpoint};

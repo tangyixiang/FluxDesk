@@ -12,5 +12,5 @@ pub use media_udp::{
     MediaUdpServer, UDP_EASYTIER_MAX_MTU, UDP_LAN_MAX_MTU,
 };
 pub use session_sm::{
-    CloseReason, DEFAULT_RECONNECT_GRACE, HostSessionCoordinator, RouteCandidate, SessionState,
+    CloseReason, DEFAULT_RECONNECT_GRACE, HostSessionCoordinator, SessionState,
 };

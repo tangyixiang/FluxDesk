@@ -164,7 +164,6 @@ impl PrivacyScreenGuard {
             let watchdog = std::thread::Builder::new()
                 .name("fluxdesk-privacy-watchdog".to_string())
                 .spawn(move || {
-                    let mut last_tick = Instant::now();
                     while !stop_wd.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(200));
                         let elapsed_hb = unix_ms().saturating_sub(hb_wd.load(Ordering::Relaxed));
@@ -189,9 +188,7 @@ impl PrivacyScreenGuard {
                             stop_wd.store(true, Ordering::Relaxed);
                             break;
                         }
-                        last_tick = Instant::now();
                     }
-                    let _ = last_tick;
                 })
                 .ok();
 

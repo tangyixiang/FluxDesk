@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use fluxdesk_proto::{
     ControlMessage, DeviceIdentity, DisplayInfo, InputEvent, NodeCapabilities, OsKind,
-    StreamProfile, StreamRequestSpec, VideoCodec,
+    PowerActionKind, StreamProfile, StreamRequestSpec, VideoCodec,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -28,14 +28,7 @@ use crate::transport::{ForwardSessionGuard, PortForwardBackend, RouteKind, Strea
 
 const LAN_PROBE_RACE_WINDOW: Duration = Duration::from_millis(80);
 
-#[derive(Debug, Clone)]
-pub struct PendingPairRequest {
-    pub request_id: String,
-    pub controller_name: String,
-    pub pin: String,
-}
-
-/// Holds live resources for an active v4 (mTLS-TCP control + AEAD UDP media) remote desktop session.
+/// Holds live resources for an active v5 (mTLS-TCP control + AEAD UDP media) remote desktop session.
 pub struct ActiveStreamSession {
     pub device_id: String,
     pub device_name: String,
@@ -170,10 +163,12 @@ impl Drop for ActiveStreamSession {
     }
 }
 
-/// Pair with a remote peer over mTLS-TCP control channel.
-pub async fn pair_with_peer(
+/// Request a remote power action (reboot, shutdown, lock screen) over the authenticated mTLS-TCP
+/// control channel without requiring an active video streaming session.
+pub async fn send_power_action_to_peer(
     identity: &DeviceIdentity,
     device: &DeviceSnapshot,
+    action: PowerActionKind,
     cfg: &AppConfig,
     local_caps: NodeCapabilities,
     forward_backend: Option<Arc<Mutex<dyn PortForwardBackend>>>,
@@ -182,35 +177,27 @@ pub async fn pair_with_peer(
         identity,
         device,
         cfg,
-        local_caps.clone(),
+        local_caps,
         forward_backend,
         false,
     )
     .await?;
 
-    let verification_code = format!("{:04}", rand::random::<u16>() % 10000);
-    let req_id = uuid::Uuid::new_v4().to_string();
-    sess.send_control(&ControlMessage::PairRequest {
-        request_id: req_id,
-        controller_device_id: local_caps.device_id,
-        controller_name: local_caps.hostname,
-        verification_code,
-    })
-    .await?;
+    sess.send_control(&ControlMessage::PowerAction { action })
+        .await?;
 
-    match sess.recv_control().await? {
-        ControlMessage::PairDecision {
-            approved: true, ..
-        } => Ok(()),
-        ControlMessage::PairDecision {
-            approved: false,
+    match tokio::time::timeout(Duration::from_secs(8), sess.recv_control()).await {
+        Ok(Ok(ControlMessage::PowerActionResult { ok: true, .. })) => Ok(()),
+        Ok(Ok(ControlMessage::PowerActionResult {
+            ok: false,
             reason,
-            ..
-        } => bail!(
-            "pair request rejected: {}",
-            reason.unwrap_or_else(|| "denied by host".to_string())
+        })) => bail!(
+            "{}",
+            reason.unwrap_or_else(|| format!("远端拒绝执行{}", action.label()))
         ),
-        other => bail!("unexpected response to PairRequest: {other:?}"),
+        Ok(Ok(other)) => bail!("unexpected response to PowerAction: {other:?}"),
+        Ok(Err(err)) => Err(err),
+        Err(_) => bail!("等待远端响应{}超时", action.label()),
     }
 }
 
@@ -442,9 +429,9 @@ pub async fn promote_stream_to_lan(
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
 ) -> Result<ActiveStreamSession> {
-    let lan_addr: SocketAddr = format!("{lan_ipv4}:{}", device.quic_port)
+    let lan_addr: SocketAddr = format!("{lan_ipv4}:{}", device.service_port)
         .parse()
-        .with_context(|| format!("invalid LAN promote address {lan_ipv4}:{}", device.quic_port))?;
+        .with_context(|| format!("invalid LAN promote address {lan_ipv4}:{}", device.service_port))?;
     let expected_peer = if device.device_id.starts_with("et-") {
         None
     } else {
@@ -671,7 +658,7 @@ async fn connect_transport_parallel(
     forward_backend: Option<Arc<Mutex<dyn PortForwardBackend>>>,
     open_media_udp: bool,
 ) -> Result<(ForwardSessionGuard, ControlSession, StreamEndpoint)> {
-    let remote_port = device.quic_port;
+    let remote_port = device.service_port;
     let expected_peer = if device.device_id.starts_with("et-") {
         None
     } else {

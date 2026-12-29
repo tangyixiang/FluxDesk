@@ -1,6 +1,6 @@
 use fluxdesk_core::{DeviceSnapshot, RouteKind};
 use fluxdesk_platform::PermissionState;
-use fluxdesk_proto::{DeviceKind, DeviceOs};
+use fluxdesk_proto::{DeviceKind, OsKind};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -485,20 +485,18 @@ fn render_device_card(
         .unwrap_or_else(|| "-".to_string());
     let is_mobile = device.device_kind == DeviceKind::Mobile;
     let is_remoteable = device.is_remoteable();
-    let os_label = match (device.device_os, device.device_kind) {
-        (Some(os), DeviceKind::Mobile) => format!("{} · {}", os.label(), DeviceKind::Mobile.label()),
-        (Some(os), DeviceKind::Desktop) => os.label().to_string(),
-        (None, DeviceKind::Mobile) => DeviceKind::Mobile.label().to_string(),
-        (None, DeviceKind::Desktop) => DeviceKind::Desktop.label().to_string(),
+    let os_label = match device.device_kind {
+        DeviceKind::Mobile => format!("{} · {}", device.os.label(), DeviceKind::Mobile.label()),
+        DeviceKind::Desktop => device.os.label().to_string(),
     };
-    let os_icon = match (device.device_os, device.device_kind) {
+    let os_icon = match (device.os, device.device_kind) {
         (_, DeviceKind::Mobile) => "icons/mobile.svg",
-        (Some(DeviceOs::Windows), _) => "icons/windows.svg",
-        (Some(DeviceOs::MacOs), _) => "icons/macos.svg",
+        (OsKind::Windows, _) => "icons/windows.svg",
+        (OsKind::MacOs, _) => "icons/macos.svg",
         _ => "icons/devices.svg",
     };
 
-    let port_hint = (device.quic_port > 0).then(|| format!(":{}", device.quic_port));
+    let port_hint = (device.service_port > 0).then(|| format!(":{}", device.service_port));
     let loss_hint = device.loss_rate.clone();
 
     let has_custom_preset = snap.config.device_presets.contains_key(&device.device_id);
@@ -509,6 +507,7 @@ fn render_device_card(
     let active_sid = active_session.map(|s| s.session_id.clone());
     let dev_connect = device.clone();
     let dev_transfer = device.clone();
+    let dev_power = device.clone();
     let dev_preset = device.clone();
 
     div()
@@ -728,6 +727,31 @@ fn render_device_card(
                                 cx.notify();
                             }))
                             .child("传文件"),
+                    )
+                })
+                .when(!offline && !is_mobile && is_remoteable, |el| {
+                    el.child(
+                        div()
+                            .id(("power-btn", global_idx))
+                            .cursor_pointer()
+                            .h(px(34.0))
+                            .px(px(11.0))
+                            .rounded(px(8.0))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .hover(|s| s.bg(theme::bg_surface_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.5))
+                            .text_color(theme::text_primary())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.drafts.power_modal_device = Some(dev_power.clone());
+                                this.drafts.power_confirm_action = None;
+                                cx.notify();
+                            }))
+                            .child("电源"),
                     )
                 })
                 .when(!is_mobile, |el| {

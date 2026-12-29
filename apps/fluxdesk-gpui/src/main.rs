@@ -69,8 +69,55 @@ fn open_or_focus_main_window(backend: BackendHandle, keep_alive_in_tray: bool, c
     cx.activate(true);
 }
 
-fn maybe_run_probe_subprocess() -> Option<i32> {
+fn maybe_run_cli_or_service_mode() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--service-run") {
+        let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
+        return Some(match fluxdesk_service::run_system_service() {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("FluxDeskService dispatcher failed: {err:#}");
+                1
+            }
+        });
+    }
+    if args.iter().any(|a| a == "--service-worker") {
+        let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to create tokio runtime for FluxDeskService worker");
+        return Some(match rt.block_on(fluxdesk_service::run_host_worker()) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("FluxDeskService worker failed: {err:#}");
+                1
+            }
+        });
+    }
+    if args.iter().any(|a| a == "--service-install") {
+        let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
+        let res = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|exe| fluxdesk_service::install_system_service(&exe));
+        return Some(match res {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("FluxDeskService install failed: {err:#}");
+                1
+            }
+        });
+    }
+    if args.iter().any(|a| a == "--service-uninstall") {
+        let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
+        return Some(match fluxdesk_service::uninstall_system_service() {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("FluxDeskService uninstall failed: {err:#}");
+                1
+            }
+        });
+    }
     if args.iter().any(|a| a == "--check-macos-permissions") {
         let perms = fluxdesk_platform::check_permissions();
         let granted = matches!(
@@ -112,9 +159,10 @@ fn maybe_run_probe_subprocess() -> Option<i32> {
 }
 
 fn main() {
-    if let Some(code) = maybe_run_probe_subprocess() {
+    if let Some(code) = maybe_run_cli_or_service_mode() {
         std::process::exit(code);
     }
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
 
     let backend = BackendHandle::spawn().expect("failed to initialize FluxDesk backend engine");
@@ -178,6 +226,8 @@ fn main() {
             .detach();
         }
 
-        open_or_focus_main_window(backend.clone(), has_tray, cx);
+        if !start_minimized || !has_tray {
+            open_or_focus_main_window(backend.clone(), has_tray, cx);
+        }
     });
 }

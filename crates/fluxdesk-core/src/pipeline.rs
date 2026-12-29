@@ -271,7 +271,6 @@ enum ClientDecodeEvent {
 
 enum HostEncoderCmd {
     ForceIdr,
-    InvalidateAfterRef { _reference_frame_id: u32 },
     ReconfigureResolution {
         width: u32,
         height: u32,
@@ -584,9 +583,6 @@ pub fn spawn_host_media_pipeline(
     let input_tx_tr = input_tx.clone();
     let privacy_tr = Arc::clone(&privacy_guard);
     let state_dir_tr = state_dir.clone();
-    let nack_ring_tr = Arc::clone(&nack_ring);
-    let pacer_tr = Arc::clone(&pacer);
-    let pacer_notify_tr = Arc::clone(&pacer_notify);
     let enc_cmd_tr = enc_cmd_tx.clone();
     let ctrl_out_tr = ctrl_out_tx.clone();
     let host_clip_enabled_tr = Arc::clone(&host_clip_enabled);
@@ -631,13 +627,6 @@ pub fn spawn_host_media_pipeline(
                     }
                     let _ = enc_cmd_tr.send(HostEncoderCmd::ForceIdr);
                 }
-                Ok(ControlMessage::Rpsi {
-                    reference_frame_id, ..
-                }) => {
-                    let _ = enc_cmd_tr.send(HostEncoderCmd::InvalidateAfterRef {
-                        _reference_frame_id: reference_frame_id,
-                    });
-                }
                 Ok(ControlMessage::FallbackRequest {
                     session_epoch,
                     failed_tier,
@@ -676,37 +665,6 @@ pub fn spawn_host_media_pipeline(
                         height,
                         refresh_hz: 60,
                     });
-                }
-                Ok(ControlMessage::NackFrame {
-                    frame_id,
-                    missing_bitmap,
-                    ..
-                }) => {
-                    resend_nack_shards(
-                        &nack_ring_tr,
-                        &pacer_tr,
-                        &pacer_notify_tr,
-                        frame_id,
-                        0,
-                        0,
-                        missing_bitmap,
-                    );
-                }
-                Ok(ControlMessage::NackFrameRange {
-                    frame_id,
-                    base_shard_idx,
-                    missing_bitmap,
-                    ..
-                }) => {
-                    resend_nack_shards(
-                        &nack_ring_tr,
-                        &pacer_tr,
-                        &pacer_notify_tr,
-                        frame_id,
-                        0,
-                        base_shard_idx,
-                        missing_bitmap,
-                    );
                 }
                 Ok(ControlMessage::RequestStreamReconfig {
                     width,
@@ -1073,6 +1031,8 @@ pub fn spawn_host_media_pipeline(
     let capture_game_mode_loop = Arc::clone(&capture_game_mode);
     tokio::task::spawn_blocking(move || {
         let _power_guard = HostPowerGuard::acquire("FluxDesk active remote desktop host session");
+        let ctrl_err_tx = ctrl_out_tx.clone();
+        let sid_err = session_id.clone();
         if let Err(err) = run_host_capture_encode_loop(
             media_tx,
             pacer,
@@ -1101,6 +1061,11 @@ pub fn spawn_host_media_pipeline(
             encoder_factory,
         ) {
             warn!("host capture/encode loop stopped: {err:#}");
+            let _ = ctrl_err_tx.send(ControlMessage::StreamFailed {
+                session_id: sid_err,
+                reason: err.to_string(),
+            });
+            std::thread::sleep(Duration::from_millis(80));
         }
         shutdown_cap.store(true, Ordering::Relaxed);
         if let Ok(mut pg) = privacy_exit.lock() {
@@ -1898,7 +1863,7 @@ fn run_host_capture_encode_loop(
 
         while let Ok(cmd) = enc_cmd_rx.try_recv() {
             match cmd {
-                HostEncoderCmd::ForceIdr | HostEncoderCmd::InvalidateAfterRef { .. } => {
+                HostEncoderCmd::ForceIdr => {
                     let now_pli = Instant::now();
                     while pli_storm_window
                         .front()
@@ -4775,7 +4740,7 @@ mod tests {
             hostname: "fsm-test".to_string(),
             os: OsKind::current(),
             arch: std::env::consts::ARCH.to_string(),
-            quic_port: 0,
+            service_port: 0,
             host_enabled: true,
             virtual_display_supported: false,
             displays: Vec::new(),

@@ -16,9 +16,9 @@ pub use logging::{
 };
 
 pub use desktop::{
-    SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
-    is_foreground_window_uipi_blocked, is_running_as_system, is_secure_desktop_active,
-    send_pipe_json_request, send_sas_native,
+    HOST_WORKER_IPC_PIPE_NAME, SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop,
+    dispatch_sas_native_or_ipc, is_foreground_window_uipi_blocked, is_running_as_system,
+    is_secure_desktop_active, send_pipe_json_request, send_pipe_json_request_to, send_sas_native,
 };
 pub use display::{DisplayManager, DisplaySessionGuard, VirtualDisplayHandle};
 pub use network::local_ipv4_addresses;
@@ -27,7 +27,10 @@ pub use permissions::{
     PermissionCheck, PermissionState, check_permissions, check_permissions_cached,
     open_permission_pane, refresh_permissions_cache, relaunch_current_app,
 };
-pub use power::{HostPowerGuard, TimerResolutionGuard};
+pub use power::{
+    HostPowerGuard, TimerResolutionGuard, execute_power_action, is_autostart_enabled,
+    is_display_asleep, is_screen_locked, set_autostart_enabled, wake_display,
+};
 pub use privacy::{
     PRIVACY_HEARTBEAT_TIMEOUT, PrivacyScreenGuard, PrivacyScreenTier,
     mount_windows_virtual_display, probe_windows_iddcx_driver, recover_displays_if_sentinel_present,

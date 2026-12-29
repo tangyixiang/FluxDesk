@@ -29,17 +29,6 @@ pub fn compute_video_rect(
     (draw_x, draw_y, draw_w, draw_h)
 }
 
-/// Compute aspect-ratio-preserving destination rectangle `[x, y, w, h]` inside a viewport.
-#[allow(dead_code)]
-pub fn compute_contain_rect(
-    view_w: u32,
-    view_h: u32,
-    video_w: u32,
-    video_h: u32,
-) -> (f32, f32, f32, f32) {
-    compute_video_rect(view_w, view_h, video_w, video_h, VideoScaleMode::Contain)
-}
-
 #[cfg(target_os = "windows")]
 mod win32_impl {
     use std::mem::size_of;
@@ -559,16 +548,6 @@ float4 main(VSOut input) : SV_TARGET {
         }
 
         #[allow(dead_code)]
-        pub fn video_rect(&self) -> (f32, f32, f32, f32) {
-            compute_video_rect(
-                self.client_w,
-                self.client_h,
-                self.video_w,
-                self.video_h,
-                self.scale_mode,
-            )
-        }
-
         pub fn render_p50_us(&self) -> u32 {
             self.render_us_ema.load(Ordering::Relaxed)
         }
@@ -2641,16 +2620,6 @@ fragment float4 yuv444_fs(
             Ok(())
         }
 
-        pub fn video_rect(&self) -> (f32, f32, f32, f32) {
-            compute_video_rect(
-                self.client_size.0,
-                self.client_size.1,
-                self.video_size.0,
-                self.video_size.1,
-                self.scale_mode,
-            )
-        }
-
         pub fn render_p50_us(&self) -> u32 {
             self.render_us_ema.load(Ordering::Relaxed)
         }
@@ -2690,6 +2659,7 @@ fragment float4 yuv444_fs(
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn create_system_metal_device() -> Option<Retained<AnyObject>> {
         unsafe { Retained::from_raw(MTLCreateSystemDefaultDevice()) }
     }
@@ -2919,18 +2889,6 @@ impl NativeVideoRenderer {
         self.last_video_size
     }
 
-    #[allow(dead_code)]
-    pub fn video_rect(&self) -> (f32, f32, f32, f32) {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        {
-            self.inner.video_rect()
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            (0.0, 0.0, self.client_size.0 as f32, self.client_size.1 as f32)
-        }
-    }
-
     pub fn render_p50_us(&self) -> u32 {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -2949,7 +2907,7 @@ mod tests {
 
     #[test]
     fn contain_rect_centers_letterbox_preserving_aspect() {
-        let (x, y, w, h) = compute_contain_rect(1000, 800, 1920, 1080);
+        let (x, y, w, h) = compute_video_rect(1000, 800, 1920, 1080, VideoScaleMode::Contain);
         assert!((w - 1000.0).abs() < 0.01);
         assert!((h - 562.5).abs() < 0.01);
         assert!((x - 0.0).abs() < 0.01);

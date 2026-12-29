@@ -475,8 +475,8 @@ impl Render for FluxDeskApp {
             root = root.child(modals::render_preset_modal(self, modal, cx));
         }
 
-        if let Some(req) = &snap.pending_pair {
-            root = root.child(modals::render_pair_modal(req, cx));
+        if let Some(device) = &self.drafts.power_modal_device {
+            root = root.child(modals::render_power_modal(self, device, cx));
         }
 
         root

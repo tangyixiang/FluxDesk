@@ -13,7 +13,26 @@ pub struct FluxDeskPaths {
 }
 
 impl FluxDeskPaths {
+    /// Shared machine-wide directory used on Windows when `FluxDeskService` (LocalSystem) is
+    /// installed so Session 0 service and interactive GUI share the same identity and config.
+    #[cfg(target_os = "windows")]
+    pub fn shared_service_root() -> PathBuf {
+        let base = std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("FluxDesk")
+    }
+
     pub fn discover() -> Result<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            let shared_root = Self::shared_service_root();
+            if crate::is_running_as_system() || shared_root.join("config").exists() {
+                return Ok(Self::from_root(shared_root));
+            }
+        }
+
         let proj = ProjectDirs::from("io", "fluxdesk", "FluxDesk")
             .context("unable to resolve OS application directories")?;
         let config_dir = proj.config_dir().to_path_buf();

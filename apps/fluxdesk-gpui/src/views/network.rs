@@ -1,7 +1,5 @@
 use fluxdesk_core::EasyTierNodeMode;
-use fluxdesk_proto::{
-    DeviceKind, device_id_matches_prefix, parse_easytier_hostname, same_normalized_hostname,
-};
+use fluxdesk_proto::{DeviceKind, device_id_matches_prefix, parse_easytier_hostname};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -199,7 +197,6 @@ fn render_peer_table(snap: &UiSnapshot) -> impl IntoElement {
     );
 
     let self_id = snap.capabilities.device_id.as_str();
-    let self_host = snap.capabilities.hostname.as_str();
     let local_ips: Vec<&str> = snap
         .easytier_peers
         .iter()
@@ -210,17 +207,15 @@ fn render_peer_table(snap: &UiSnapshot) -> impl IntoElement {
 
     for peer in &snap.easytier_peers {
         let is_local = peer.cost.eq_ignore_ascii_case("local");
-        let parsed = parse_easytier_hostname(&peer.hostname);
+        let Some(parsed) = parse_easytier_hostname(&peer.hostname) else {
+            continue;
+        };
         if !is_local {
             let ip_clean = peer.ipv4.split('/').next().unwrap_or("").trim();
             if !ip_clean.is_empty() && local_ips.contains(&ip_clean) {
                 continue;
             }
-            if let Some(ref pfx) = parsed.device_id_prefix {
-                if device_id_matches_prefix(self_id, pfx) {
-                    continue;
-                }
-            } else if same_normalized_hostname(&parsed.display_name, self_host) {
+            if device_id_matches_prefix(self_id, &parsed.device_id_prefix) {
                 continue;
             }
         }

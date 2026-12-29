@@ -7,7 +7,6 @@ use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -49,23 +48,6 @@ pub fn build_rustls_client_config_with_identity(
         }))
         .with_client_auth_cert(cert_chain, key)
         .context("failed to build mTLS client config")
-}
-
-/// Build a client config using an ephemeral Ed25519 identity for utility/control connections
-/// that still enforce full Ed25519 peer certificate and handshake signature verification.
-pub fn build_rustls_client_config() -> ClientConfig {
-    let ephemeral = DeviceIdentity::generate();
-    build_rustls_client_config_with_identity(&ephemeral, "fluxdesk-client", None)
-        .expect("ephemeral Ed25519 client mTLS config")
-}
-
-pub fn build_tls_acceptor(identity: &DeviceIdentity, hostname: &str) -> Result<TlsAcceptor> {
-    let server_cfg = build_rustls_server_config(identity, hostname)?;
-    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
-}
-
-pub fn build_tls_connector() -> TlsConnector {
-    TlsConnector::from(Arc::new(build_rustls_client_config()))
 }
 
 /// Extract verified FluxDesk Ed25519 `device_id` from a rustls peer certificate chain.

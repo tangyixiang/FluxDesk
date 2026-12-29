@@ -4,16 +4,21 @@ pub mod macos_daemon;
 pub mod windows_service;
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use fluxdesk_core::FluxDeskEngine;
+use fluxdesk_core::{EngineEvent, FluxDeskEngine, IncomingHostSessionInfo, TransferRecord};
 use fluxdesk_platform::{
     FluxDeskPaths, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
     is_running_as_system, recover_displays_if_sentinel_present,
 };
 use tracing::info;
 
-pub use ipc::{SERVICE_IPC_PIPE_NAME, ServiceIpcRequest, ServiceIpcResponse, send_ipc_request};
+pub use ipc::{
+    HOST_WORKER_IPC_PIPE_NAME, HostWorkerIpcRequest, HostWorkerIpcResponse, HostWorkerState,
+    SERVICE_IPC_PIPE_NAME, ServiceIpcRequest, ServiceIpcResponse, send_host_worker_ipc_request,
+    send_ipc_request,
+};
 
 /// L5 privilege-boundary execution mode for the FluxDesk host runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,21 +103,248 @@ pub fn run_system_service() -> Result<()> {
     }
 }
 
-/// Run the headless interactive-session `FluxDeskHostWorker` (typically launched by Session 0
-/// `FluxDeskService` with a projected LocalSystem token in Session `N`, or by `launchd` on macOS).
+#[derive(Default)]
+struct WorkerLiveState {
+    incoming_host_session: Option<IncomingHostSessionInfo>,
+    transfers: Vec<TransferRecord>,
+}
+
+fn upsert_worker_transfer(list: &mut Vec<TransferRecord>, record: TransferRecord) {
+    if let Some(existing) = list.iter_mut().find(|r| r.transfer_id == record.transfer_id) {
+        *existing = record;
+    } else {
+        list.insert(0, record);
+        if list.len() > 30 {
+            list.truncate(30);
+        }
+    }
+}
+
+/// Run the headless interactive-session `FluxDeskHostWorker` (hosted either by Session 0
+/// `FluxDeskService` with a projected LocalSystem token in Session `N`, or spawned directly by
+/// the portable Windows GUI in user mode).
 pub async fn run_host_worker() -> Result<()> {
     let paths = FluxDeskPaths::discover()?;
     let _ = recover_displays_if_sentinel_present(&paths.config_dir);
     let _ = attach_thread_to_active_input_desktop();
 
     let mut engine = FluxDeskEngine::init(paths)?;
+    let mut events_rx = engine.subscribe();
     engine.start_services().await?;
     info!(
-        "FluxDeskHostWorker active (privilege={:?}, device_id={}, quic_port={})",
+        "FluxDeskHostWorker active (privilege={:?}, device_id={}, service_port={})",
         current_privilege_mode(),
         engine.identity.device_id(),
-        engine.config.read().unwrap().host.quic_port
+        engine.config.read().unwrap().host.service_port
     );
-    tokio::signal::ctrl_c().await?;
+
+    let live_state = Arc::new(Mutex::new(WorkerLiveState::default()));
+    let live_for_events = Arc::clone(&live_state);
+    tokio::spawn(async move {
+        loop {
+            match events_rx.recv().await {
+                Ok(EngineEvent::HostSessionChanged(info)) => {
+                    if let Ok(mut s) = live_for_events.lock() {
+                        s.incoming_host_session = info;
+                    }
+                }
+                Ok(EngineEvent::TransferUpdated(rec)) => {
+                    if let Ok(mut s) = live_for_events.lock() {
+                        upsert_worker_transfer(&mut s.transfers, rec);
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let engine = Arc::new(tokio::sync::RwLock::new(engine));
+
+    #[cfg(target_os = "windows")]
+    let (ipc_stop, _ipc_thread) = {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let engine_ipc = Arc::clone(&engine);
+        let live_ipc = Arc::clone(&live_state);
+        let rt_handle = tokio::runtime::Handle::current();
+        let elevated = is_running_as_system();
+        let thread = ipc::windows_ipc::spawn_host_worker_ipc_server(
+            Arc::clone(&stop),
+            move |req| {
+                let build_state = |eng: &FluxDeskEngine| -> HostWorkerState {
+                    let live = live_ipc.lock().ok();
+                    let easytier_running = eng.easytier_running();
+                    let easytier_peers = if easytier_running {
+                        eng.easytier_peers()
+                    } else {
+                        Vec::new()
+                    };
+                    HostWorkerState {
+                        config: eng.config.read().unwrap().clone(),
+                        easytier_running,
+                        easytier_peers,
+                        incoming_host_session: live
+                            .as_ref()
+                            .and_then(|l| l.incoming_host_session.clone()),
+                        transfers: live.as_ref().map(|l| l.transfers.clone()).unwrap_or_default(),
+                        elevated_service: elevated,
+                    }
+                };
+                match req {
+                    HostWorkerIpcRequest::Ping => HostWorkerIpcResponse {
+                        ok: true,
+                        message: "pong".to_string(),
+                        state: None,
+                    },
+                    HostWorkerIpcRequest::GetState => {
+                        let state = rt_handle.block_on(async {
+                            let eng = engine_ipc.read().await;
+                            build_state(&eng)
+                        });
+                        HostWorkerIpcResponse {
+                            ok: true,
+                            message: "ok".to_string(),
+                            state: Some(state),
+                        }
+                    }
+                    HostWorkerIpcRequest::SaveConfig { config: new_cfg } => {
+                        rt_handle.block_on(async {
+                            let mut eng = engine_ipc.write().await;
+                            let needs_reload = {
+                                let prev = eng.config.read().unwrap();
+                                prev.device_name != new_cfg.device_name
+                                    || prev.easytier != new_cfg.easytier
+                                    || prev.host != new_cfg.host
+                                    || prev.overrides != new_cfg.overrides
+                            };
+                            let needs_et_start = !needs_reload
+                                && new_cfg.easytier.is_configured()
+                                && !eng.easytier_running();
+                            match eng.save_config(new_cfg) {
+                                Ok(()) if needs_reload => match eng.start_services().await {
+                                    Ok(()) => HostWorkerIpcResponse {
+                                        ok: true,
+                                        message: "配置已保存并生效".to_string(),
+                                        state: Some(build_state(&eng)),
+                                    },
+                                    Err(e) => HostWorkerIpcResponse {
+                                        ok: false,
+                                        message: format!("服务重载失败: {e}"),
+                                        state: Some(build_state(&eng)),
+                                    },
+                                },
+                                Ok(()) if needs_et_start => match eng.reconnect_easytier() {
+                                    Ok(()) => HostWorkerIpcResponse {
+                                        ok: true,
+                                        message: "EasyTier 已启动".to_string(),
+                                        state: Some(build_state(&eng)),
+                                    },
+                                    Err(e) => HostWorkerIpcResponse {
+                                        ok: false,
+                                        message: format!("EasyTier 启动失败: {e}"),
+                                        state: Some(build_state(&eng)),
+                                    },
+                                },
+                                Ok(()) => HostWorkerIpcResponse {
+                                    ok: true,
+                                    message: "配置已保存".to_string(),
+                                    state: Some(build_state(&eng)),
+                                },
+                                Err(e) => HostWorkerIpcResponse {
+                                    ok: false,
+                                    message: format!("保存配置失败: {e}"),
+                                    state: None,
+                                },
+                            }
+                        })
+                    }
+                    HostWorkerIpcRequest::ToggleHost { enabled } => rt_handle.block_on(async {
+                        let mut eng = engine_ipc.write().await;
+                        let mut cfg = eng.config.read().unwrap().clone();
+                        cfg.host.enabled = enabled;
+                        match eng.save_config(cfg) {
+                            Ok(()) => match eng.start_services().await {
+                                Ok(()) => HostWorkerIpcResponse {
+                                    ok: true,
+                                    message: if enabled {
+                                        "已开启本机被控服务".to_string()
+                                    } else {
+                                        "已关闭本机被控服务".to_string()
+                                    },
+                                    state: Some(build_state(&eng)),
+                                },
+                                Err(e) => HostWorkerIpcResponse {
+                                    ok: false,
+                                    message: format!("切换被控服务失败: {e}"),
+                                    state: Some(build_state(&eng)),
+                                },
+                            },
+                            Err(e) => HostWorkerIpcResponse {
+                                ok: false,
+                                message: e.to_string(),
+                                state: None,
+                            },
+                        }
+                    }),
+                    HostWorkerIpcRequest::DisconnectIncomingHost => rt_handle.block_on(async {
+                        let eng = engine_ipc.read().await;
+                        let disconnected = eng.disconnect_active_host_session();
+                        if disconnected {
+                            if let Ok(mut live) = live_ipc.lock() {
+                                live.incoming_host_session = None;
+                            }
+                        }
+                        HostWorkerIpcResponse {
+                            ok: true,
+                            message: if disconnected {
+                                "已断开当前远端控制".to_string()
+                            } else {
+                                "当前无活动远端控制".to_string()
+                            },
+                            state: Some(build_state(&eng)),
+                        }
+                    }),
+                    HostWorkerIpcRequest::DisconnectEasyTier => rt_handle.block_on(async {
+                        let eng = engine_ipc.read().await;
+                        eng.disconnect_easytier();
+                        HostWorkerIpcResponse {
+                            ok: true,
+                            message: "已断开 EasyTier 隧道".to_string(),
+                            state: Some(build_state(&eng)),
+                        }
+                    }),
+                    HostWorkerIpcRequest::ReconnectEasyTier => rt_handle.block_on(async {
+                        let mut eng = engine_ipc.write().await;
+                        match eng.reconnect_easytier() {
+                            Ok(()) => HostWorkerIpcResponse {
+                                ok: true,
+                                message: "EasyTier 已重连".to_string(),
+                                state: Some(build_state(&eng)),
+                            },
+                            Err(e) => HostWorkerIpcResponse {
+                                ok: false,
+                                message: format!("EasyTier 重连失败: {e}"),
+                                state: Some(build_state(&eng)),
+                            },
+                        }
+                    }),
+                }
+            },
+        );
+        (stop, thread)
+    };
+
+    if tokio::signal::ctrl_c().await.is_err() {
+        // Detached Windows GUI-subsystem workers spawned with CREATE_NO_WINDOW have no console;
+        // stay alive until terminated cleanly by the parent Service or GUI Job Object.
+        std::future::pending::<()>().await;
+    }
+
+    #[cfg(target_os = "windows")]
+    ipc_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let mut eng = engine.write().await;
+    eng.shutdown().await;
     Ok(())
 }

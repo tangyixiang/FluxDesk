@@ -8,8 +8,16 @@ use fluxdesk_core::{
     TransportMode, stop_easytier_slot,
 };
 use fluxdesk_platform::{
-    FluxDeskPaths, LOG_NETWORK, LOG_SESSION, LOG_SYSTEM, LOG_TRANSFER, current_log_dir, open_file,
-    open_permission_pane, refresh_permissions_cache, reveal_in_file_manager,
+    FluxDeskPaths, LOG_NETWORK, LOG_SESSION, LOG_SYSTEM, LOG_TRANSFER, current_log_dir,
+    is_autostart_enabled, open_file, open_permission_pane, refresh_permissions_cache,
+    reveal_in_file_manager, set_autostart_enabled,
+};
+#[cfg(target_os = "windows")]
+use fluxdesk_platform::ManagedChild;
+#[cfg(target_os = "windows")]
+use fluxdesk_service::{
+    HostWorkerIpcRequest, HostWorkerState, query_system_service_status,
+    send_host_worker_ipc_request,
 };
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, warn};
@@ -43,12 +51,29 @@ impl BackendHandle {
             .spawn(move || {
                 // Initialize FluxDeskEngine and hardware capability probes off the GPUI UI thread
                 // so Windows OleInitialize (STA) on the UI thread is never poisoned by COM MTA calls.
+                #[cfg(target_os = "windows")]
+                let mut _portable_worker = ensure_windows_host_worker_daemon();
+
                 let init_res = (|| -> anyhow::Result<(FluxDeskEngine, Arc<Mutex<UiSnapshot>>)> {
                     let paths = FluxDeskPaths::discover()?;
                     let engine = FluxDeskEngine::init(paths)?;
                     if let Ok(mut slot) = easytier_holder_bg.lock() {
                         *slot = Some(engine.easytier_slot());
                     }
+                    let initial_service_status = {
+                        #[cfg(target_os = "windows")]
+                        {
+                            if query_system_service_status() == "running" {
+                                "running".to_string()
+                            } else {
+                                "user_mode".to_string()
+                            }
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            String::new()
+                        }
+                    };
                     let initial = UiSnapshot {
                         revision: 1,
                         capabilities: engine.build_local_capabilities_fast(),
@@ -58,12 +83,13 @@ impl BackendHandle {
                         easytier_peers: Vec::new(),
                         easytier_running: false,
                         transfers: Vec::new(),
-                        pending_pair: None,
                         status_message: None,
                         last_error: None,
                         active_streams: Vec::new(),
                         connecting_device_ids: Vec::new(),
                         incoming_host_session: None,
+                        autostart_enabled: is_autostart_enabled(),
+                        system_service_status: initial_service_status,
                     };
                     let snap = Arc::new(Mutex::new(initial));
                     if let Ok(mut g) = snapshot_holder_bg.lock() {
@@ -103,7 +129,11 @@ impl BackendHandle {
 
                     {
                         let mut eng = engine.write().await;
-                        if let Err(err) = eng.start_services().await {
+                        #[cfg(target_os = "windows")]
+                        let start_res = eng.start_client_only().await;
+                        #[cfg(not(target_os = "windows"))]
+                        let start_res = eng.start_services().await;
+                        if let Err(err) = start_res {
                             warn!(target: LOG_SYSTEM, "initial service startup warning: {err:#}");
                             set_error(&snapshot_bg, format!("{err:#}"));
                         }
@@ -194,6 +224,10 @@ impl BackendHandle {
                                     } else {
                                         let slot = engine.read().await.easytier_slot();
                                         stop_easytier_slot(&slot);
+                                    }
+                                    #[cfg(target_os = "windows")]
+                                    if let Some(mut worker) = _portable_worker.take() {
+                                        worker.stop();
                                     }
                                     let _ = done_tx.send(());
                                     break;
@@ -306,58 +340,128 @@ async fn dispatch_command(
             set_error(snapshot, msg);
         }
         BackendCommand::SaveConfig(new_cfg) => {
-            let mut eng = engine.write().await;
-            let needs_service_reload = {
-                let prev = eng.config.read().unwrap();
-                prev.device_name != new_cfg.device_name
-                    || prev.easytier != new_cfg.easytier
-                    || prev.host != new_cfg.host
-                    || prev.overrides != new_cfg.overrides
-            };
-            let needs_easytier_start =
-                !needs_service_reload && new_cfg.easytier.is_configured() && !eng.easytier_running();
-            match eng.save_config(new_cfg) {
-                Ok(()) if needs_service_reload => match eng.start_services().await {
-                    Ok(()) => set_status(snapshot, "配置已保存并生效"),
-                    Err(e) => set_error(snapshot, format!("服务重载失败: {e}")),
-                },
-                Ok(()) if needs_easytier_start => match eng.reconnect_easytier() {
-                    Ok(()) => set_status(snapshot, "EasyTier 已启动"),
-                    Err(e) => set_error(snapshot, format!("EasyTier 启动失败: {e}")),
-                },
-                Ok(()) => set_status(snapshot, "配置已保存"),
-                Err(e) => set_error(snapshot, format!("保存配置失败: {e}")),
+            #[cfg(target_os = "windows")]
+            {
+                let res = tokio::task::spawn_blocking(move || {
+                    send_host_worker_ipc_request(&HostWorkerIpcRequest::SaveConfig {
+                        config: new_cfg,
+                    })
+                })
+                .await;
+                match res {
+                    Ok(Ok(resp)) => {
+                        if let Some(state) = resp.state {
+                            apply_windows_worker_state(engine, snapshot, state).await;
+                        }
+                        if resp.ok {
+                            set_status(snapshot, resp.message);
+                        } else {
+                            set_error(snapshot, resp.message);
+                        }
+                    }
+                    Ok(Err(e)) => set_error(snapshot, format!("保存配置失败: {e}")),
+                    Err(e) => set_error(snapshot, format!("保存配置失败: {e}")),
+                }
+                refresh_snapshot(engine, snapshot).await;
             }
-            drop(eng);
-            refresh_snapshot(engine, snapshot).await;
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut eng = engine.write().await;
+                let needs_service_reload = {
+                    let prev = eng.config.read().unwrap();
+                    prev.device_name != new_cfg.device_name
+                        || prev.easytier != new_cfg.easytier
+                        || prev.host != new_cfg.host
+                        || prev.overrides != new_cfg.overrides
+                };
+                let needs_easytier_start = !needs_service_reload
+                    && new_cfg.easytier.is_configured()
+                    && !eng.easytier_running();
+                match eng.save_config(new_cfg) {
+                    Ok(()) if needs_service_reload => match eng.start_services().await {
+                        Ok(()) => set_status(snapshot, "配置已保存并生效"),
+                        Err(e) => set_error(snapshot, format!("服务重载失败: {e}")),
+                    },
+                    Ok(()) if needs_easytier_start => match eng.reconnect_easytier() {
+                        Ok(()) => set_status(snapshot, "EasyTier 已启动"),
+                        Err(e) => set_error(snapshot, format!("EasyTier 启动失败: {e}")),
+                    },
+                    Ok(()) => set_status(snapshot, "配置已保存"),
+                    Err(e) => set_error(snapshot, format!("保存配置失败: {e}")),
+                }
+                drop(eng);
+                refresh_snapshot(engine, snapshot).await;
+            }
         }
         BackendCommand::DisconnectEasyTier => {
-            let eng = engine.read().await;
-            eng.disconnect_easytier();
-            drop(eng);
-            set_status(snapshot, "已断开 EasyTier 隧道");
-            refresh_snapshot(engine, snapshot).await;
+            #[cfg(target_os = "windows")]
+            {
+                let res = tokio::task::spawn_blocking(|| {
+                    send_host_worker_ipc_request(&HostWorkerIpcRequest::DisconnectEasyTier)
+                })
+                .await;
+                if let Ok(Ok(resp)) = res {
+                    if let Some(state) = resp.state {
+                        apply_windows_worker_state(engine, snapshot, state).await;
+                    }
+                    set_status(snapshot, resp.message);
+                }
+                refresh_snapshot(engine, snapshot).await;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let eng = engine.read().await;
+                eng.disconnect_easytier();
+                drop(eng);
+                set_status(snapshot, "已断开 EasyTier 隧道");
+                refresh_snapshot(engine, snapshot).await;
+            }
         }
         BackendCommand::ToggleHost(enabled) => {
-            let mut eng = engine.write().await;
-            let mut cfg = eng.config.read().unwrap().clone();
-            cfg.host.enabled = enabled;
-            match eng.save_config(cfg) {
-                Ok(()) => match eng.start_services().await {
-                    Ok(()) => set_status(
-                        snapshot,
-                        if enabled {
-                            "已开启本机被控服务"
+            #[cfg(target_os = "windows")]
+            {
+                let res = tokio::task::spawn_blocking(move || {
+                    send_host_worker_ipc_request(&HostWorkerIpcRequest::ToggleHost { enabled })
+                })
+                .await;
+                match res {
+                    Ok(Ok(resp)) => {
+                        if let Some(state) = resp.state {
+                            apply_windows_worker_state(engine, snapshot, state).await;
+                        }
+                        if resp.ok {
+                            set_status(snapshot, resp.message);
                         } else {
-                            "已关闭本机被控服务"
-                        },
-                    ),
+                            set_error(snapshot, resp.message);
+                        }
+                    }
+                    Ok(Err(e)) => set_error(snapshot, format!("切换被控服务失败: {e}")),
                     Err(e) => set_error(snapshot, format!("切换被控服务失败: {e}")),
-                },
-                Err(e) => set_error(snapshot, e.to_string()),
+                }
+                refresh_snapshot(engine, snapshot).await;
             }
-            drop(eng);
-            refresh_snapshot(engine, snapshot).await;
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut eng = engine.write().await;
+                let mut cfg = eng.config.read().unwrap().clone();
+                cfg.host.enabled = enabled;
+                match eng.save_config(cfg) {
+                    Ok(()) => match eng.start_services().await {
+                        Ok(()) => set_status(
+                            snapshot,
+                            if enabled {
+                                "已开启本机被控服务"
+                            } else {
+                                "已关闭本机被控服务"
+                            },
+                        ),
+                        Err(e) => set_error(snapshot, format!("切换被控服务失败: {e}")),
+                    },
+                    Err(e) => set_error(snapshot, e.to_string()),
+                }
+                drop(eng);
+                refresh_snapshot(engine, snapshot).await;
+            }
         }
         BackendCommand::ConnectDevice { device, preset } => {
             if !device.is_remoteable() {
@@ -556,64 +660,27 @@ async fn dispatch_command(
                 });
             }
         }
-        BackendCommand::DisconnectAllStreams => {
-            let sessions: Vec<ActiveStreamSession> = active_streams
-                .lock()
-                .ok()
-                .map(|mut g| g.drain().map(|(_, s)| s).collect())
-                .unwrap_or_default();
-            if let Ok(mut map) = stream_bridges.lock() {
-                for (_, bridge) in map.drain() {
-                    bridge.set_active_meta(None);
-                }
-            }
-            if let Ok(mut s) = snapshot.lock() {
-                s.active_streams.clear();
-                s.status_message = Some("已断开全部远程会话".to_string());
-                s.revision = s.revision.wrapping_add(1);
-            }
-            tokio::spawn(async move {
-                for mut session in sessions {
-                    session.close().await;
-                }
-            });
-        }
         BackendCommand::DisconnectIncomingHost => {
-            let eng = engine.read().await;
-            if eng.disconnect_active_host_session() {
-                set_status(snapshot, "已断开当前远端控制");
-            }
-        }
-        BackendCommand::PairDevice(device) => {
-            let eng_arc = Arc::clone(engine);
-            let snap = Arc::clone(snapshot);
-            tokio::spawn(async move {
-                let name = device.hostname.clone();
-                set_status(&snap, format!("正在向 {name} 发起信任配对..."));
-                let res = {
-                    let eng = eng_arc.read().await;
-                    eng.pair_device(&device).await
-                };
-                match res {
-                    Ok(()) => set_status(&snap, format!("与 {name} 配对成功")),
-                    Err(e) => set_error(&snap, format!("与 {name} 配对失败: {e}")),
+            #[cfg(target_os = "windows")]
+            {
+                let res = tokio::task::spawn_blocking(|| {
+                    send_host_worker_ipc_request(&HostWorkerIpcRequest::DisconnectIncomingHost)
+                })
+                .await;
+                if let Ok(Ok(resp)) = res {
+                    if let Some(state) = resp.state {
+                        apply_windows_worker_state(engine, snapshot, state).await;
+                    }
+                    set_status(snapshot, resp.message);
                 }
-            });
-        }
-        BackendCommand::RespondPair {
-            request_id,
-            approved,
-        } => {
-            let eng = engine.read().await;
-            eng.respond_pair_request(&request_id, approved, None);
-            if let Ok(mut s) = snapshot.lock() {
-                s.pending_pair = None;
-                s.revision = s.revision.wrapping_add(1);
             }
-            info!(
-                target: LOG_SESSION,
-                "responded to pair request {request_id}: approved={approved}"
-            );
+            #[cfg(not(target_os = "windows"))]
+            {
+                let eng = engine.read().await;
+                if eng.disconnect_active_host_session() {
+                    set_status(snapshot, "已断开当前远端控制");
+                }
+            }
         }
         BackendCommand::SendFile { device, path } => {
             let eng_arc = Arc::clone(engine);
@@ -691,6 +758,49 @@ async fn dispatch_command(
                 Err(e) => set_error(&snap_err, format!("打开日志目录失败: {e}")),
             }
         }
+        BackendCommand::SendPowerAction { device, action } => {
+            let eng_arc = Arc::clone(engine);
+            let snap = Arc::clone(snapshot);
+            tokio::spawn(async move {
+                let name = device.hostname.clone();
+                let label = action.label();
+                set_status(&snap, format!("正在向 {name} 发送{label}指令..."));
+                let res = {
+                    let eng = eng_arc.read().await;
+                    eng.send_power_action(&device, action).await
+                };
+                match res {
+                    Ok(()) => {
+                        info!(
+                            target: LOG_SESSION,
+                            "remote power action {:?} sent to {}",
+                            action, name
+                        );
+                        set_status(&snap, format!("已向 {name} 发送{label}指令"));
+                    }
+                    Err(e) => set_error(&snap, format!("向 {name} 发送{label}失败: {e:#}")),
+                }
+            });
+        }
+        BackendCommand::ToggleAutostart(enabled) => {
+            let res = tokio::task::spawn_blocking(move || set_autostart_enabled(enabled)).await;
+            match res {
+                Ok(Ok(())) => {
+                    if let Ok(mut s) = snapshot.lock() {
+                        s.autostart_enabled = enabled;
+                        s.last_error = None;
+                        s.status_message = Some(if enabled {
+                            "已开启开机自启动".to_string()
+                        } else {
+                            "已关闭开机自启动".to_string()
+                        });
+                        s.revision = s.revision.wrapping_add(1);
+                    }
+                }
+                Ok(Err(e)) => set_error(snapshot, format!("设置开机自启动失败: {e:#}")),
+                Err(e) => set_error(snapshot, format!("设置开机自启动失败: {e}")),
+            }
+        }
         BackendCommand::Shutdown(_) => {}
     }
 }
@@ -710,7 +820,6 @@ fn apply_engine_event(snapshot: &Arc<Mutex<UiSnapshot>>, evt: EngineEvent) {
     if let Ok(mut s) = snapshot.lock() {
         match evt {
             EngineEvent::DevicesUpdated(list) => s.devices = list,
-            EngineEvent::PairApprovalNeeded(req) => s.pending_pair = Some(req),
             EngineEvent::TransferUpdated(rec) => upsert_transfer(&mut s.transfers, rec),
             EngineEvent::StatusMessage(msg) => s.status_message = Some(msg),
             EngineEvent::HostSessionChanged(info) => s.incoming_host_session = info,
@@ -942,10 +1051,151 @@ fn spawn_permission_refresh(snapshot: Arc<Mutex<UiSnapshot>>, delay: Duration) {
     });
 }
 
+#[cfg(target_os = "windows")]
+fn ensure_windows_host_worker_daemon() -> Option<ManagedChild> {
+    if send_host_worker_ipc_request(&HostWorkerIpcRequest::Ping)
+        .map(|r| r.ok)
+        .unwrap_or(false)
+    {
+        info!(target: LOG_SYSTEM, "connected to active FluxDeskHostWorker daemon");
+        return None;
+    }
+
+    let svc = query_system_service_status();
+    if svc == "running" || svc == "starting" {
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(200));
+            if send_host_worker_ipc_request(&HostWorkerIpcRequest::Ping)
+                .map(|r| r.ok)
+                .unwrap_or(false)
+            {
+                info!(
+                    target: LOG_SYSTEM,
+                    "connected to FluxDeskService projected host worker"
+                );
+                return None;
+            }
+        }
+        warn!(
+            target: LOG_SYSTEM,
+            "FluxDeskService is {svc} but host worker pipe did not respond in time"
+        );
+        return None;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return None;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--service-worker");
+    match ManagedChild::spawn("fluxdesk-host-worker", cmd) {
+        Ok(child) => {
+            info!(
+                target: LOG_SYSTEM,
+                "spawned portable user-mode FluxDeskHostWorker pid={}",
+                child.id()
+            );
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(150));
+                if send_host_worker_ipc_request(&HostWorkerIpcRequest::Ping)
+                    .map(|r| r.ok)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+            Some(child)
+        }
+        Err(err) => {
+            error!(
+                target: LOG_SYSTEM,
+                "failed to spawn portable FluxDeskHostWorker: {err:#}"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn apply_windows_worker_state(
+    engine: &Arc<RwLock<FluxDeskEngine>>,
+    snapshot: &Arc<Mutex<UiSnapshot>>,
+    state: HostWorkerState,
+) {
+    let config_changed = {
+        let eng = engine.read().await;
+        *eng.config.read().unwrap() != state.config
+    };
+    if config_changed {
+        let mut eng = engine.write().await;
+        eng.sync_config_cache(state.config.clone());
+    }
+    let (caps, perms, devices) = {
+        let eng = engine.read().await;
+        (
+            eng.build_local_capabilities_fast(),
+            eng.permissions_cached(),
+            eng.merge_with_easytier_peers(state.easytier_peers.clone()),
+        )
+    };
+    let svc_status = if state.elevated_service {
+        "running".to_string()
+    } else {
+        "user_mode".to_string()
+    };
+    let autostart = tokio::task::spawn_blocking(is_autostart_enabled)
+        .await
+        .unwrap_or(false);
+
+    if let Ok(mut s) = snapshot.lock() {
+        let mut transfers = s.transfers.clone();
+        for rec in state.transfers {
+            upsert_transfer(&mut transfers, rec);
+        }
+        let changed = s.capabilities != caps
+            || s.permissions != perms
+            || s.config != state.config
+            || s.devices != devices
+            || s.easytier_peers != state.easytier_peers
+            || s.easytier_running != state.easytier_running
+            || s.incoming_host_session != state.incoming_host_session
+            || s.transfers != transfers
+            || s.autostart_enabled != autostart
+            || s.system_service_status != svc_status;
+        if changed {
+            s.capabilities = caps;
+            s.permissions = perms;
+            s.config = state.config;
+            s.devices = devices;
+            s.easytier_peers = state.easytier_peers;
+            s.easytier_running = state.easytier_running;
+            s.incoming_host_session = state.incoming_host_session;
+            s.transfers = transfers;
+            s.autostart_enabled = autostart;
+            s.system_service_status = svc_status;
+            s.revision = s.revision.wrapping_add(1);
+        }
+    }
+}
+
 async fn refresh_snapshot(
     engine: &Arc<RwLock<FluxDeskEngine>>,
     snapshot: &Arc<Mutex<UiSnapshot>>,
 ) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(Ok(resp)) = tokio::task::spawn_blocking(|| {
+            send_host_worker_ipc_request(&HostWorkerIpcRequest::GetState)
+        })
+        .await
+        {
+            if let Some(state) = resp.state {
+                apply_windows_worker_state(engine, snapshot, state).await;
+                return;
+            }
+        }
+    }
+
     let (caps, perms, cfg, poller) = {
         let eng = engine.read().await;
         (
@@ -955,9 +1205,12 @@ async fn refresh_snapshot(
             eng.build_discovery_poller(),
         )
     };
-    let (et_peers, et_running, devices) = tokio::task::spawn_blocking(poller)
-        .await
-        .unwrap_or_default();
+    let (et_peers, et_running, devices, autostart) = tokio::task::spawn_blocking(move || {
+        let (peers, running, devs) = poller();
+        (peers, running, devs, is_autostart_enabled())
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), false, Vec::new(), false));
 
     if let Ok(mut s) = snapshot.lock() {
         let changed = s.capabilities != caps
@@ -965,7 +1218,8 @@ async fn refresh_snapshot(
             || s.config != cfg
             || s.devices != devices
             || s.easytier_peers != et_peers
-            || s.easytier_running != et_running;
+            || s.easytier_running != et_running
+            || s.autostart_enabled != autostart;
         if changed {
             s.capabilities = caps;
             s.permissions = perms;
@@ -973,6 +1227,7 @@ async fn refresh_snapshot(
             s.devices = devices;
             s.easytier_peers = et_peers;
             s.easytier_running = et_running;
+            s.autostart_enabled = autostart;
             s.revision = s.revision.wrapping_add(1);
         }
     }

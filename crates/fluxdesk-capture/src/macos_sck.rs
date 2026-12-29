@@ -3,6 +3,7 @@
 use std::cell::OnceCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,7 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
     fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> *mut c_void;
@@ -108,6 +110,7 @@ unsafe extern "C" {
 struct SckOutputCallbackState {
     frame_tx: SyncSender<CapturedFrame>,
     started_at: Instant,
+    stream_stopped: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -152,6 +155,23 @@ define_class!(
                 drop(dropped);
             }
         }
+
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop_with_error(
+            &self,
+            _stream: *mut AnyObject,
+            error: *mut NSError,
+        ) {
+            if let Some(state) = self.ivars().state.get() {
+                state.stream_stopped.store(true, Ordering::Release);
+            }
+            if !error.is_null() {
+                warn!(
+                    "macOS ScreenCaptureKit stream stopped by system: {}",
+                    describe_ns_error(error)
+                );
+            }
+        }
     }
 );
 
@@ -188,6 +208,7 @@ struct SckStreamHandle {
     stream: Retained<AnyObject>,
     _delegate: Retained<SckStreamOutputDelegate>,
     queue: DispatchQueueRef,
+    stopped: Arc<AtomicBool>,
 }
 
 unsafe impl Send for SckStreamHandle {}
@@ -219,6 +240,7 @@ pub struct MacOsSckCapturer {
     frame_tx: SyncSender<CapturedFrame>,
     started_at: Instant,
     stream_guard: Option<SckStreamHandle>,
+    last_recovery_attempt: Option<Instant>,
     cursor_tracker: MacOsCursorTracker,
 }
 
@@ -252,18 +274,26 @@ impl MacOsSckCapturer {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(|| unsafe { CGMainDisplayID() });
 
-        let (phys_width, phys_height) = query_physical_display_pixels(display_id);
+        let (initial_w, initial_h) = query_physical_display_pixels(display_id);
         // Bounded channel depth = 3 matching SCStreamConfiguration.queueDepth = 3
         let (frame_tx, frame_rx) = mpsc::sync_channel::<CapturedFrame>(3);
 
         let stream_guard = start_sc_stream(
             display_id,
-            phys_width,
-            phys_height,
+            initial_w,
+            initial_h,
             &config,
             frame_tx.clone(),
             started_at,
         )?;
+        let (phys_width, phys_height) = {
+            let (w, h) = query_physical_display_pixels(display_id);
+            if w > 1 && h > 1 {
+                (w, h)
+            } else {
+                (initial_w, initial_h)
+            }
+        };
 
         info!(
             "macOS ScreenCaptureKit capturer started: display={} {}x{} @{}fps (NV12 Full Range, queueDepth=3, showsCursor={})",
@@ -283,6 +313,7 @@ impl MacOsSckCapturer {
             frame_tx,
             started_at,
             stream_guard: Some(stream_guard),
+            last_recovery_attempt: None,
             cursor_tracker: MacOsCursorTracker::new(),
         })
     }
@@ -341,6 +372,20 @@ impl ScreenCapturer for MacOsSckCapturer {
     }
 
     fn acquire_next(&mut self, timeout_ms: u32) -> Result<CaptureTick> {
+        // Automatically wake and restart SCStream if macOS stopped it during sleep/lock transition.
+        let needs_restart = self
+            .stream_guard
+            .as_ref()
+            .is_none_or(|g| g.stopped.load(Ordering::Acquire));
+        if needs_restart
+            && self
+                .last_recovery_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.last_recovery_attempt = Some(Instant::now());
+            let _ = self.recover_stalled();
+        }
+
         let mut tick = CaptureTick::default();
         let wait = Duration::from_millis(u64::from(timeout_ms.max(1)));
         match self.frame_rx.recv_timeout(wait) {
@@ -365,6 +410,29 @@ impl ScreenCapturer for MacOsSckCapturer {
         }
 
         Ok(tick)
+    }
+
+    fn recover_stalled(&mut self) -> Result<bool> {
+        let _ = fluxdesk_platform::wake_display("FluxDesk ScreenCaptureKit recovery");
+        self.stream_guard = None;
+        while self.frame_rx.try_recv().is_ok() {}
+        let (w, h) = query_physical_display_pixels(self.display_id);
+        let new_guard = start_sc_stream(
+            self.display_id,
+            w,
+            h,
+            &self.config,
+            self.frame_tx.clone(),
+            self.started_at,
+        )?;
+        self.phys_width = w;
+        self.phys_height = h;
+        self.stream_guard = Some(new_guard);
+        info!(
+            "macOS ScreenCaptureKit capturer recovered: display={} {}x{} @{}fps",
+            self.display_id, self.phys_width, self.phys_height, self.config.target_fps
+        );
+        Ok(true)
     }
 
     fn reconfigure(&mut self, config: CaptureConfig) -> Result<()> {
@@ -425,9 +493,53 @@ fn start_sc_stream(
     frame_tx: SyncSender<CapturedFrame>,
     started_at: Instant,
 ) -> Result<SckStreamHandle> {
+    if unsafe { CGDisplayIsAsleep(display_id) != 0 } {
+        let _ = fluxdesk_platform::wake_display("FluxDesk ScreenCaptureKit wake");
+    }
+
     autoreleasepool(|_| {
-        let content = query_shareable_content()?;
-        let display = find_sc_display(&content, display_id)?;
+        // When a Mac was locked and its display went to sleep, WindowServer may take
+        // 200-1500ms after IOPMAssertionDeclareUserActivity to re-publish SCDisplay entries.
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut found_display: Option<Retained<AnyObject>> = None;
+        for attempt in 0..10 {
+            if attempt > 0 {
+                if attempt == 1 {
+                    let _ = fluxdesk_platform::wake_display("FluxDesk ScreenCaptureKit retry wake");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            match query_shareable_content().and_then(|content| find_sc_display(&content, display_id))
+            {
+                Ok(disp) => {
+                    found_display = Some(disp);
+                    break;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let retryable = msg.contains("zero displays")
+                        || msg.contains("not found in SCShareableContent");
+                    last_err = Some(err);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+        let display = match found_display {
+            Some(d) => d,
+            None => {
+                let err = last_err.unwrap_or_else(|| {
+                    anyhow::anyhow!("SCShareableContent returned zero displays")
+                });
+                if fluxdesk_platform::is_screen_locked() {
+                    bail!(
+                        "macOS 当前处于锁屏状态，系统未开放画面采集，请解锁 Mac 后重试 ({err})"
+                    );
+                }
+                return Err(err);
+            }
+        };
 
         let filter_cls = AnyClass::get(c"SCContentFilter")
             .ok_or_else(|| anyhow::anyhow!("SCContentFilter class unavailable"))?;
@@ -455,6 +567,14 @@ fn start_sc_stream(
                 bail!("failed to initialize SCStreamConfiguration");
             };
 
+            let (actual_w, actual_h) = {
+                let (w, h) = query_physical_display_pixels(display_id);
+                if w > 1 && h > 1 {
+                    (w, h)
+                } else {
+                    (phys_width, phys_height)
+                }
+            };
             let fps = config.target_fps.clamp(15, 240) as i32;
             let min_interval = CmTime {
                 value: 1,
@@ -462,29 +582,31 @@ fn start_sc_stream(
                 flags: 1,
                 epoch: 0,
             };
-            let _: () = msg_send![&*sc_cfg, setWidth: phys_width as usize];
-            let _: () = msg_send![&*sc_cfg, setHeight: phys_height as usize];
+            let _: () = msg_send![&*sc_cfg, setWidth: actual_w as usize];
+            let _: () = msg_send![&*sc_cfg, setHeight: actual_h as usize];
             let _: () = msg_send![&*sc_cfg, setPixelFormat: K_CV_PIXEL_FORMAT_420F];
             let _: () = msg_send![&*sc_cfg, setShowsCursor: Bool::new(!config.capture_cursor_separately)];
             let _: () = msg_send![&*sc_cfg, setQueueDepth: 3isize];
             let _: () = msg_send![&*sc_cfg, setMinimumFrameInterval: min_interval];
             let _: () = msg_send![&*sc_cfg, setScalesToFit: Bool::NO];
 
+            let stopped = Arc::new(AtomicBool::new(false));
+            let delegate = SckStreamOutputDelegate::new(Arc::new(SckOutputCallbackState {
+                frame_tx,
+                started_at,
+                stream_stopped: Arc::clone(&stopped),
+            }));
+
             let stream_alloc: *mut AnyObject = msg_send![stream_cls, alloc];
             let stream: Option<Retained<AnyObject>> = Retained::from_raw(msg_send![
                 stream_alloc,
                 initWithFilter: &*filter,
                 configuration: &*sc_cfg,
-                delegate: std::ptr::null_mut::<AnyObject>()
+                delegate: &*delegate
             ]);
             let Some(stream) = stream else {
                 bail!("failed to initialize SCStream");
             };
-
-            let delegate = SckStreamOutputDelegate::new(Arc::new(SckOutputCallbackState {
-                frame_tx,
-                started_at,
-            }));
 
             let label = CStr::from_bytes_with_nul(b"io.fluxdesk.sck.video\0").unwrap();
             let queue = dispatch_queue_create(label.as_ptr(), std::ptr::null());
@@ -533,6 +655,7 @@ fn start_sc_stream(
                 stream,
                 _delegate: delegate,
                 queue,
+                stopped,
             })
         }
     })
@@ -626,7 +749,7 @@ fn query_shareable_content() -> Result<Retained<AnyObject>> {
         let _: () = msg_send![
             cls,
             getShareableContentExcludingDesktopWindows: Bool::NO,
-            onScreenWindowsOnly: Bool::YES,
+            onScreenWindowsOnly: Bool::NO,
             completionHandler: &*completion
         ];
     }

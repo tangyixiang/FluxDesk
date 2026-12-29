@@ -14,8 +14,7 @@ pub fn render_launchd_plist(binary_path: &Path) -> String {
     <key>ProgramArguments</key>
     <array>
         <string>{bin}</string>
-        <string>service</string>
-        <string>worker</string>
+        <string>--service-worker</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -92,9 +91,10 @@ mod tests {
 
     #[test]
     fn renders_valid_launchd_plist() {
-        let xml = render_launchd_plist(Path::new("/usr/local/bin/fluxdesk-cli"));
+        let xml = render_launchd_plist(Path::new("/Applications/FluxDesk.app/Contents/MacOS/fluxdesk-gpui"));
         assert!(xml.contains("com.fluxdesk.host"));
-        assert!(xml.contains("/usr/local/bin/fluxdesk-cli"));
+        assert!(xml.contains("/Applications/FluxDesk.app/Contents/MacOS/fluxdesk-gpui"));
+        assert!(xml.contains("<string>--service-worker</string>"));
         assert!(xml.contains("<key>KeepAlive</key>"));
     }
 }

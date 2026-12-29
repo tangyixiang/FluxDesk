@@ -1,10 +1,11 @@
 use std::path::Path;
 
 use anyhow::Result;
-pub use fluxdesk_platform::SERVICE_IPC_PIPE_NAME;
+use fluxdesk_core::{AppConfig, EasyTierPeer, IncomingHostSessionInfo, TransferRecord};
+pub use fluxdesk_platform::{HOST_WORKER_IPC_PIPE_NAME, SERVICE_IPC_PIPE_NAME};
 use serde::{Deserialize, Serialize};
 
-/// Privileged commands accepted by `FluxDeskService` over the hardened local Named Pipe.
+/// Privileged commands accepted by Session 0 `FluxDeskService` over its hardened local Named Pipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ServiceIpcRequest {
@@ -12,16 +13,47 @@ pub enum ServiceIpcRequest {
     QueryStatus,
     SendSas,
     RestorePhysicalDisplays,
-    RestartWorker,
 }
 
-/// Response returned by `FluxDeskService` over the local Named Pipe.
+/// Response returned by Session 0 `FluxDeskService` over the local Named Pipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceIpcResponse {
     pub ok: bool,
     pub message: String,
     pub active_session_id: Option<u32>,
     pub worker_pid: Option<u32>,
+}
+
+/// Live host daemon state synced from `FluxDeskHostWorker` to the Windows thin GUI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostWorkerState {
+    pub config: AppConfig,
+    pub easytier_running: bool,
+    pub easytier_peers: Vec<EasyTierPeer>,
+    pub incoming_host_session: Option<IncomingHostSessionInfo>,
+    pub transfers: Vec<TransferRecord>,
+    pub elevated_service: bool,
+}
+
+/// Control & state-sync commands accepted by `FluxDeskHostWorker` over `HOST_WORKER_IPC_PIPE_NAME`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HostWorkerIpcRequest {
+    Ping,
+    GetState,
+    SaveConfig { config: AppConfig },
+    ToggleHost { enabled: bool },
+    DisconnectIncomingHost,
+    DisconnectEasyTier,
+    ReconnectEasyTier,
+}
+
+/// Response returned by `FluxDeskHostWorker` over `HOST_WORKER_IPC_PIPE_NAME`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostWorkerIpcResponse {
+    pub ok: bool,
+    pub message: String,
+    pub state: Option<HostWorkerState>,
 }
 
 /// Result of Windows Authenticode signature verification via `wintrust.dll!WinVerifyTrust`.
@@ -118,6 +150,22 @@ pub fn send_ipc_request(req: &ServiceIpcRequest) -> Result<ServiceIpcResponse> {
     }
 }
 
+/// Send a control or state-query request to the active `FluxDeskHostWorker` Named Pipe.
+pub fn send_host_worker_ipc_request(req: &HostWorkerIpcRequest) -> Result<HostWorkerIpcResponse> {
+    #[cfg(target_os = "windows")]
+    {
+        let payload = serde_json::to_vec(req)?;
+        let raw = fluxdesk_platform::send_pipe_json_request_to(HOST_WORKER_IPC_PIPE_NAME, &payload)?;
+        let resp: HostWorkerIpcResponse = serde_json::from_slice(&raw)?;
+        Ok(resp)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = req;
+        anyhow::bail!("Windows Named Pipe IPC is only supported on Windows")
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub mod windows_ipc {
     use std::ffi::c_void;
@@ -147,7 +195,8 @@ pub mod windows_ipc {
     };
 
     use super::{
-        AuthenticodeStatus, SERVICE_IPC_PIPE_NAME, ServiceIpcRequest, ServiceIpcResponse,
+        AuthenticodeStatus, HOST_WORKER_IPC_PIPE_NAME, HostWorkerIpcRequest,
+        HostWorkerIpcResponse, SERVICE_IPC_PIPE_NAME, ServiceIpcRequest, ServiceIpcResponse,
         verify_peer_binary_strict,
     };
 
@@ -266,18 +315,73 @@ pub mod windows_ipc {
         }
     }
 
-    /// Spawn the hardened Named Pipe IPC server loop inside `FluxDeskService`.
-    pub fn spawn_ipc_server<F>(stop: Arc<AtomicBool>, handler: F) -> std::io::Result<std::thread::JoinHandle<()>>
+    /// Spawn the hardened Named Pipe IPC server loop inside Session 0 `FluxDeskService`.
+    pub fn spawn_ipc_server<F>(
+        stop: Arc<AtomicBool>,
+        handler: F,
+    ) -> std::io::Result<std::thread::JoinHandle<()>>
     where
         F: Fn(ServiceIpcRequest) -> ServiceIpcResponse + Send + Sync + 'static,
     {
-        let service_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fluxdesk-cli.exe"));
+        spawn_json_pipe_server(
+            SERVICE_IPC_PIPE_NAME,
+            "fluxdesk-service-ipc",
+            true,
+            stop,
+            handler,
+            |msg| ServiceIpcResponse {
+                ok: false,
+                message: msg,
+                active_session_id: None,
+                worker_pid: None,
+            },
+        )
+    }
+
+    /// Spawn the hardened Named Pipe IPC server loop inside `FluxDeskHostWorker` (both LocalSystem
+    /// service-hosted workers and portable user-session workers).
+    pub fn spawn_host_worker_ipc_server<F>(
+        stop: Arc<AtomicBool>,
+        handler: F,
+    ) -> std::io::Result<std::thread::JoinHandle<()>>
+    where
+        F: Fn(HostWorkerIpcRequest) -> HostWorkerIpcResponse + Send + Sync + 'static,
+    {
+        spawn_json_pipe_server(
+            HOST_WORKER_IPC_PIPE_NAME,
+            "fluxdesk-host-worker-ipc",
+            fluxdesk_platform::is_running_as_system(),
+            stop,
+            handler,
+            |msg| HostWorkerIpcResponse {
+                ok: false,
+                message: msg,
+                state: None,
+            },
+        )
+    }
+
+    fn spawn_json_pipe_server<Req, Resp, F, E>(
+        pipe_name: &'static str,
+        thread_name: &'static str,
+        use_system_dacl: bool,
+        stop: Arc<AtomicBool>,
+        handler: F,
+        error_resp: E,
+    ) -> std::io::Result<std::thread::JoinHandle<()>>
+    where
+        Req: serde::de::DeserializeOwned,
+        Resp: serde::Serialize,
+        F: Fn(Req) -> Resp + Send + Sync + 'static,
+        E: Fn(String) -> Resp + Send + Sync + 'static,
+    {
+        let service_exe = std::env::current_exe()?;
         std::thread::Builder::new()
-            .name("fluxdesk-service-ipc".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
-                info!("hardened service IPC listening on {SERVICE_IPC_PIPE_NAME}");
+                info!("hardened IPC listening on {pipe_name}");
                 while !stop.load(Ordering::Relaxed) {
-                    let Ok(pipe) = create_hardened_pipe() else {
+                    let Ok(pipe) = create_hardened_pipe(pipe_name, use_system_dacl) else {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         continue;
                     };
@@ -291,15 +395,10 @@ pub mod windows_ipc {
                     }
 
                     let resp = match verify_pipe_peer(pipe, &service_exe) {
-                        Ok(()) => handle_connected_client(pipe, &handler),
+                        Ok(()) => handle_connected_client(pipe, &handler, &error_resp),
                         Err(reason) => {
-                            warn!("rejected untrusted IPC peer: {reason}");
-                            ServiceIpcResponse {
-                                ok: false,
-                                message: format!("untrusted IPC client rejected: {reason}"),
-                                active_session_id: None,
-                                worker_pid: None,
-                            }
+                            warn!("rejected untrusted IPC peer on {pipe_name}: {reason}");
+                            error_resp(format!("untrusted IPC client rejected: {reason}"))
                         }
                     };
 
@@ -324,11 +423,13 @@ pub mod windows_ipc {
             })
     }
 
-    fn handle_connected_client<F>(pipe: HANDLE, handler: &F) -> ServiceIpcResponse
+    fn handle_connected_client<Req, Resp, F, E>(pipe: HANDLE, handler: &F, error_resp: &E) -> Resp
     where
-        F: Fn(ServiceIpcRequest) -> ServiceIpcResponse,
+        Req: serde::de::DeserializeOwned,
+        F: Fn(Req) -> Resp,
+        E: Fn(String) -> Resp,
     {
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0u8; 65_536];
         let mut read = 0u32;
         let ok = unsafe {
             ReadFile(
@@ -340,21 +441,11 @@ pub mod windows_ipc {
             )
         };
         if ok == 0 || read == 0 {
-            return ServiceIpcResponse {
-                ok: false,
-                message: "empty IPC request".to_string(),
-                active_session_id: None,
-                worker_pid: None,
-            };
+            return error_resp("empty IPC request".to_string());
         }
-        match serde_json::from_slice::<ServiceIpcRequest>(&buf[..read as usize]) {
+        match serde_json::from_slice::<Req>(&buf[..read as usize]) {
             Ok(req) => handler(req),
-            Err(e) => ServiceIpcResponse {
-                ok: false,
-                message: format!("malformed IPC request: {e}"),
-                active_session_id: None,
-                worker_pid: None,
-            },
+            Err(e) => error_resp(format!("malformed IPC request: {e}")),
         }
     }
 
@@ -383,34 +474,35 @@ pub mod windows_ipc {
         Ok(())
     }
 
-    fn create_hardened_pipe() -> Result<HANDLE> {
-        let wide_name: Vec<u16> = SERVICE_IPC_PIPE_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let wide_sddl: Vec<u16> = IPC_PIPE_SDDL
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
+    fn create_hardened_pipe(pipe_name: &str, use_system_dacl: bool) -> Result<HANDLE> {
+        let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut sd: *mut c_void = std::ptr::null_mut();
-        let mut sd_size = 0u32;
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                &mut sd_size,
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            bail!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
-        }
-
-        let sa = SECURITY_ATTRIBUTES {
+        let mut sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
+            lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 0,
+        };
+        let sa_ptr = if use_system_dacl {
+            let wide_sddl: Vec<u16> = IPC_PIPE_SDDL
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd_size = 0u32;
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    &mut sd_size,
+                )
+            };
+            if ok == 0 || sd.is_null() {
+                bail!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
+            }
+            sa.lpSecurityDescriptor = sd;
+            &sa as *const SECURITY_ATTRIBUTES
+        } else {
+            std::ptr::null()
         };
 
         let pipe = unsafe {
@@ -419,17 +511,19 @@ pub mod windows_ipc {
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
-                8192,
-                8192,
+                65_536,
+                65_536,
                 0,
-                &sa,
+                sa_ptr,
             )
         };
-        unsafe {
-            let _ = LocalFree(sd);
+        if !sd.is_null() {
+            unsafe {
+                let _ = LocalFree(sd);
+            }
         }
         if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
-            bail!("CreateNamedPipeW failed");
+            bail!("CreateNamedPipeW failed for {pipe_name}");
         }
         Ok(pipe)
     }
@@ -445,6 +539,27 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let parsed: ServiceIpcRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, req);
+
+        let worker_req = HostWorkerIpcRequest::ToggleHost { enabled: true };
+        let worker_json = serde_json::to_string(&worker_req).unwrap();
+        let worker_parsed: HostWorkerIpcRequest = serde_json::from_str(&worker_json).unwrap();
+        assert_eq!(worker_parsed, worker_req);
+
+        let worker_resp = HostWorkerIpcResponse {
+            ok: true,
+            message: "ok".to_string(),
+            state: Some(HostWorkerState {
+                config: AppConfig::default(),
+                easytier_running: false,
+                easytier_peers: Vec::new(),
+                incoming_host_session: None,
+                transfers: Vec::new(),
+                elevated_service: true,
+            }),
+        };
+        let resp_json = serde_json::to_string(&worker_resp).unwrap();
+        let resp_parsed: HostWorkerIpcResponse = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(resp_parsed, worker_resp);
 
         // Non-existent paths must always be rejected
         assert!(!is_peer_binary_trusted(

@@ -14,7 +14,6 @@ pub fn render_sidebar(
 ) -> impl IntoElement {
     let device_count = snap.devices.len();
     let host_enabled = snap.config.host.enabled;
-    let host_port = snap.capabilities.quic_port;
     let short_id: String = snap.capabilities.device_id.chars().take(8).collect();
     let full_id = snap.capabilities.device_id.clone();
 
@@ -276,8 +275,7 @@ pub fn render_sidebar(
                             "允许其他设备连接"
                         } else {
                             "仅控制端"
-                        })
-                        .child(format!(":{host_port}")),
+                        }),
                 )
                 .when_some(snap.incoming_host_session.clone(), |el, inc| {
                     el.child(

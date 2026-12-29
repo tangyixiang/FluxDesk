@@ -3,6 +3,10 @@ use anyhow::Result;
 /// Windows Named Pipe endpoint shared between Session 0 `FluxDeskService` and user-session hosts.
 pub const SERVICE_IPC_PIPE_NAME: &str = r"\\.\pipe\FluxDeskServiceIpc";
 
+/// Windows Named Pipe endpoint exposed by the active `FluxDeskHostWorker` daemon (whether hosted
+/// by `FluxDeskService` or spawned in user mode by the portable GUI).
+pub const HOST_WORKER_IPC_PIPE_NAME: &str = r"\\.\pipe\FluxDeskHostWorkerIpc";
+
 /// Returns `true` when the current process is executing under the Windows `LocalSystem`
 /// (`NT AUTHORITY\SYSTEM`) security context (or root on Unix/macOS).
 pub fn is_running_as_system() -> bool {
@@ -71,18 +75,23 @@ pub fn send_sas_native() -> Result<()> {
     }
 }
 
-/// Send a JSON request over the hardened `FluxDeskService` local Named Pipe and return the raw
-/// JSON response bytes. Shared by both `fluxdesk-service` and user-session `fluxdesk-core` hosts.
-pub fn send_pipe_json_request(payload: &[u8]) -> Result<Vec<u8>> {
+/// Send a JSON request over a local Windows Named Pipe and return the raw JSON response bytes.
+pub fn send_pipe_json_request_to(pipe_name: &str, payload: &[u8]) -> Result<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::send_pipe_request(SERVICE_IPC_PIPE_NAME, payload)
+        windows_impl::send_pipe_request(pipe_name, payload)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = payload;
+        let _ = (pipe_name, payload);
         anyhow::bail!("Windows Named Pipe IPC is only supported on Windows")
     }
+}
+
+/// Send a JSON request over the hardened `FluxDeskService` local Named Pipe and return the raw
+/// JSON response bytes. Shared by both `fluxdesk-service` and user-session `fluxdesk-core` hosts.
+pub fn send_pipe_json_request(payload: &[u8]) -> Result<Vec<u8>> {
+    send_pipe_json_request_to(SERVICE_IPC_PIPE_NAME, payload)
 }
 
 /// Trigger `Ctrl+Alt+Del` (`SendSAS`) directly when executing under LocalSystem, or automatically
@@ -354,7 +363,7 @@ mod windows_impl {
             bail!("failed to write request to FluxDeskService IPC pipe");
         }
 
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0u8; 65_536];
         let mut read = 0u32;
         let read_ok = unsafe {
             ReadFile(
@@ -369,7 +378,7 @@ mod windows_impl {
             let _ = CloseHandle(handle);
         }
         if read_ok == 0 || read == 0 {
-            bail!("failed to read response from FluxDeskService IPC pipe");
+            bail!("failed to read response from local IPC pipe {pipe_name}");
         }
         buf.truncate(read as usize);
         Ok(buf)

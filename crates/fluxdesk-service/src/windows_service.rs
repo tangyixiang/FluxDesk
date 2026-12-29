@@ -52,7 +52,6 @@ struct ServiceRuntimeState {
     status_handle: usize,
     stop: Arc<AtomicBool>,
     session_changed: Arc<AtomicBool>,
-    restart_worker: Arc<AtomicBool>,
     active_session_id: AtomicU32,
     worker_pid: AtomicU32,
 }
@@ -93,6 +92,14 @@ impl Drop for ProjectedWorker {
     }
 }
 
+fn service_run_cmdline(binary_path: &Path) -> String {
+    format!("\"{}\" --service-run", binary_path.display())
+}
+
+fn service_worker_cmdline(binary_path: &Path) -> String {
+    format!("\"{}\" --service-worker", binary_path.display())
+}
+
 /// Register `FluxDeskService` in Windows SCM running as `LocalSystem` with `SERVICE_AUTO_START`.
 pub fn install_windows_service(binary_path: &Path) -> Result<()> {
     let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
@@ -102,7 +109,7 @@ pub fn install_windows_service(binary_path: &Path) -> Result<()> {
 
     let svc_name = to_wide(WINDOWS_SERVICE_NAME);
     let display = to_wide(WINDOWS_SERVICE_DISPLAY);
-    let cmdline = to_wide(&format!("\"{}\" service run", binary_path.display()));
+    let cmdline = to_wide(&service_run_cmdline(binary_path));
 
     let svc = unsafe {
         CreateServiceW(
@@ -269,7 +276,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         status_handle: handle as usize,
         stop: Arc::new(AtomicBool::new(false)),
         session_changed: Arc::new(AtomicBool::new(true)),
-        restart_worker: Arc::new(AtomicBool::new(false)),
         active_session_id: AtomicU32::new(INVALID_SESSION_ID),
         worker_pid: AtomicU32::new(0),
     });
@@ -322,15 +328,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 worker_pid: None,
             },
         },
-        ServiceIpcRequest::RestartWorker => {
-            state_ipc.restart_worker.store(true, Ordering::Relaxed);
-            ServiceIpcResponse {
-                ok: true,
-                message: "worker restart scheduled".to_string(),
-                active_session_id: valid_session_opt(state_ipc.active_session_id.load(Ordering::Relaxed)),
-                worker_pid: nonzero_opt(state_ipc.worker_pid.load(Ordering::Relaxed)),
-            }
-        }
     });
 
     report_service_status(handle, SERVICE_RUNNING, 0, 0);
@@ -356,17 +353,12 @@ fn supervise_interactive_worker(state: &Arc<ServiceRuntimeState>) {
     while !state.stop.load(Ordering::Relaxed) {
         let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
         state.active_session_id.store(console_sid, Ordering::Relaxed);
-        let forced_restart = state.restart_worker.swap(false, Ordering::Relaxed);
         let _ = state.session_changed.swap(false, Ordering::Relaxed);
 
         if let Ok(mut guard) = worker_slot.lock() {
             let need_respawn = match guard.as_ref() {
                 None => console_sid != INVALID_SESSION_ID,
-                Some(w) => {
-                    forced_restart
-                        || w.session_id != console_sid
-                        || !w.is_alive()
-                }
+                Some(w) => w.session_id != console_sid || !w.is_alive(),
             };
 
             if need_respawn {
@@ -445,7 +437,7 @@ fn spawn_system_token_projected_worker(exe_path: &Path, session_id: u32) -> Resu
         }
 
         let mut desktop = to_wide("winsta0\\default");
-        let mut cmdline = to_wide(&format!("\"{}\" service worker", exe_path.display()));
+        let mut cmdline = to_wide(&service_worker_cmdline(exe_path));
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         si.lpDesktop = desktop.as_mut_ptr();

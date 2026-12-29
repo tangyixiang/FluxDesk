@@ -9,9 +9,8 @@ use fluxdesk_platform::{
     restore_physical_display_topology,
 };
 use fluxdesk_service::{
-    ServiceIpcRequest, current_privilege_mode, dispatch_sas, install_system_service,
-    query_system_service_status, run_host_worker, run_system_service, send_ipc_request,
-    uninstall_system_service,
+    ServiceIpcRequest, current_privilege_mode, dispatch_sas, query_system_service_status,
+    send_ipc_request,
 };
 
 #[derive(Parser)]
@@ -45,16 +44,8 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ServiceAction {
-    /// Install and start FluxDeskService (requires Administrator / root privileges)
-    Install,
-    /// Stop and remove FluxDeskService
-    Uninstall,
     /// Query service installation state and IPC status
     Status,
-    /// Internal entrypoint invoked by Windows Service Control Manager (Session 0)
-    Run,
-    /// Internal entrypoint invoked as SYSTEM-projected interactive session worker
-    Worker,
     /// Trigger Ctrl+Alt+Del (SendSAS) via native SYSTEM call or hardened service IPC
     SendSas,
 }
@@ -102,22 +93,13 @@ async fn main() -> Result<()> {
             let mut engine = FluxDeskEngine::init(paths)?;
             engine.start_services().await?;
             println!(
-                "FluxDesk daemon running (device_id={}, quic_port={}). Press Ctrl+C to stop.",
+                "FluxDesk daemon running (device_id={}, service_port={}). Press Ctrl+C to stop.",
                 engine.identity.device_id(),
-                engine.config.read().unwrap().host.quic_port
+                engine.config.read().unwrap().host.service_port
             );
             tokio::signal::ctrl_c().await?;
         }
         Commands::Service { action } => match action {
-            ServiceAction::Install => {
-                let exe = std::env::current_exe()?;
-                install_system_service(&exe)?;
-                println!("FluxDesk system service installed and started.");
-            }
-            ServiceAction::Uninstall => {
-                uninstall_system_service()?;
-                println!("FluxDesk system service uninstalled.");
-            }
             ServiceAction::Status => {
                 let scm_status = query_system_service_status();
                 let ipc_status = send_ipc_request(&ServiceIpcRequest::QueryStatus).ok();
@@ -127,12 +109,6 @@ async fn main() -> Result<()> {
                     "ipc": ipc_status,
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            }
-            ServiceAction::Run => {
-                run_system_service()?;
-            }
-            ServiceAction::Worker => {
-                run_host_worker().await?;
             }
             ServiceAction::SendSas => {
                 dispatch_sas()?;

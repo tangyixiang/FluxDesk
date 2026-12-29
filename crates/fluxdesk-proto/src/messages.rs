@@ -1,13 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OsKind {
     Windows,
     MacOs,
     Linux,
+    Android,
+    Ios,
 }
 
 impl OsKind {
@@ -20,9 +22,50 @@ impl OsKind {
         {
             Self::MacOs
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "android")]
+        {
+            Self::Android
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Self::Ios
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios"
+        )))]
         {
             Self::Linux
+        }
+    }
+
+    pub fn device_kind(self) -> crate::discovery_meta::DeviceKind {
+        match self {
+            Self::Windows | Self::MacOs | Self::Linux => crate::discovery_meta::DeviceKind::Desktop,
+            Self::Android | Self::Ios => crate::discovery_meta::DeviceKind::Mobile,
+        }
+    }
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::MacOs => "macos",
+            Self::Linux => "linux",
+            Self::Android => "android",
+            Self::Ios => "ios",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windows" => Some(Self::Windows),
+            "macos" => Some(Self::MacOs),
+            "linux" => Some(Self::Linux),
+            "android" => Some(Self::Android),
+            "ios" => Some(Self::Ios),
+            _ => None,
         }
     }
 
@@ -31,6 +74,29 @@ impl OsKind {
             Self::Windows => "Windows",
             Self::MacOs => "macOS",
             Self::Linux => "Linux",
+            Self::Android => "Android",
+            Self::Ios => "iOS",
+        }
+    }
+
+    pub(crate) fn code(self) -> char {
+        match self {
+            Self::Windows => 'w',
+            Self::MacOs => 'm',
+            Self::Linux => 'l',
+            Self::Android => 'a',
+            Self::Ios => 'i',
+        }
+    }
+
+    pub(crate) fn from_code(c: char) -> Option<Self> {
+        match c {
+            'w' => Some(Self::Windows),
+            'm' => Some(Self::MacOs),
+            'l' => Some(Self::Linux),
+            'a' => Some(Self::Android),
+            'i' => Some(Self::Ios),
+            _ => None,
         }
     }
 }
@@ -72,7 +138,6 @@ pub struct CodecCapability {
     pub max_height: u32,
     pub max_fps: u16,
     pub priority: u8,
-    #[serde(default)]
     pub supports_yuv444: bool,
 }
 
@@ -98,10 +163,6 @@ impl Default for MediaCapabilities {
     }
 }
 
-fn default_dpi_scale_pct() -> u16 {
-    100
-}
-
 /// Negotiated single-tier streaming profile decoupling capture size from encode size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamProfile {
@@ -116,9 +177,7 @@ pub struct StreamProfile {
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hdr: bool,
-    #[serde(default)]
     pub yuv444: bool,
-    #[serde(default = "default_dpi_scale_pct")]
     pub host_dpi_scale_pct: u16,
     pub audio_opus_frame_ms: u8,
     pub mtu: u16,
@@ -157,7 +216,7 @@ pub struct NodeCapabilities {
     pub hostname: String,
     pub os: OsKind,
     pub arch: String,
-    pub quic_port: u16,
+    pub service_port: u16,
     pub host_enabled: bool,
     pub virtual_display_supported: bool,
     pub displays: Vec<DisplayInfo>,
@@ -180,11 +239,8 @@ pub struct StreamRequestSpec {
     pub use_virtual_display: bool,
     pub enable_clipboard_sync: bool,
     pub enable_audio: bool,
-    #[serde(default)]
     pub match_client_resolution: bool,
-    #[serde(default)]
     pub client_viewport_width: Option<u32>,
-    #[serde(default)]
     pub client_viewport_height: Option<u32>,
 }
 
@@ -257,9 +313,7 @@ pub struct CursorShapeUpdate {
     pub hotspot_y: i16,
     pub visible: bool,
     pub rgba32: Vec<u8>,
-    #[serde(default)]
     pub system_cursor: Option<SystemCursorKind>,
-    #[serde(default = "default_dpi_scale_pct")]
     pub host_dpi_scale_pct: u16,
 }
 
@@ -309,6 +363,24 @@ pub enum ClipboardPayload {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerActionKind {
+    Reboot,
+    Shutdown,
+    LockScreen,
+}
+
+impl PowerActionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reboot => "重启",
+            Self::Shutdown => "关机",
+            Self::LockScreen => "锁屏",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -329,17 +401,6 @@ pub enum ControlMessage {
     Pong {
         nonce: u64,
         sent_at_ms: i64,
-    },
-    PairRequest {
-        request_id: String,
-        controller_device_id: String,
-        controller_name: String,
-        verification_code: String,
-    },
-    PairDecision {
-        request_id: String,
-        approved: bool,
-        reason: Option<String>,
     },
     PrepareStream {
         session_id: String,
@@ -400,18 +461,9 @@ pub enum ControlMessage {
         session_id: String,
         by_device_name: String,
     },
-    Rpsi {
-        session_epoch: u32,
-        reference_frame_id: u32,
-    },
     RequestKeyFrame {
         session_epoch: u32,
         last_good_frame_id: Option<u32>,
-    },
-    NackFrame {
-        session_epoch: u32,
-        frame_id: u32,
-        missing_bitmap: u64,
     },
     EndStream {
         session_id: String,
@@ -444,12 +496,6 @@ pub enum ControlMessage {
         verified: bool,
         error: Option<String>,
     },
-    NackFrameRange {
-        session_epoch: u32,
-        frame_id: u32,
-        base_shard_idx: u16,
-        missing_bitmap: u64,
-    },
     InputBlockedByUipi {
         active: bool,
     },
@@ -477,4 +523,41 @@ pub enum ControlMessage {
         session_id: String,
         candidates: Vec<String>,
     },
+    /// Request a remote host power action (reboot, shutdown, or lock screen) over the authenticated
+    /// mTLS-TCP control channel.
+    PowerAction {
+        action: PowerActionKind,
+    },
+    PowerActionResult {
+        ok: bool,
+        reason: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::{decode_frame, encode_frame};
+
+    #[test]
+    fn power_action_control_messages_roundtrip() {
+        for action in [
+            PowerActionKind::LockScreen,
+            PowerActionKind::Reboot,
+            PowerActionKind::Shutdown,
+        ] {
+            let msg = ControlMessage::PowerAction { action };
+            let bytes = encode_frame(&msg).unwrap();
+            let decoded: ControlMessage = decode_frame(&bytes[4..]).unwrap();
+            assert_eq!(decoded, msg);
+        }
+
+        let res = ControlMessage::PowerActionResult {
+            ok: false,
+            reason: Some("permission denied".to_string()),
+        };
+        let bytes = encode_frame(&res).unwrap();
+        let decoded: ControlMessage = decode_frame(&bytes[4..]).unwrap();
+        assert_eq!(decoded, res);
+    }
 }

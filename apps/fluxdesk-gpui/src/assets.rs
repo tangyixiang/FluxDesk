@@ -15,7 +15,6 @@ const ICON_MACOS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const ICON_MOBILE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="11" y1="18" x2="13" y2="18"/></svg>"#;
 const ICON_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"#;
 const ICON_FULLSCREEN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>"#;
-const ICON_KEYBOARD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>"#;
 const ICON_VOLUME: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>"#;
 const ICON_SEND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>"#;
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/fluxdesk_64.png");
@@ -33,7 +32,6 @@ impl AssetSource for FluxDeskAssets {
             "icons/mobile.svg" => Some(ICON_MOBILE),
             "icons/close.svg" => Some(ICON_CLOSE),
             "icons/fullscreen.svg" => Some(ICON_FULLSCREEN),
-            "icons/keyboard.svg" => Some(ICON_KEYBOARD),
             "icons/volume.svg" => Some(ICON_VOLUME),
             "icons/send.svg" => Some(ICON_SEND),
             "icons/fluxdesk.png" => Some(BRAND_ICON_PNG),
@@ -54,7 +52,6 @@ impl AssetSource for FluxDeskAssets {
             "icons/mobile.svg".into(),
             "icons/close.svg".into(),
             "icons/fullscreen.svg".into(),
-            "icons/keyboard.svg".into(),
             "icons/volume.svg".into(),
             "icons/send.svg".into(),
             "icons/fluxdesk.png".into(),

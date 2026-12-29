@@ -1,11 +1,11 @@
-; FluxDesk Windows NSIS Installer (Per-user, no administrator privileges required)
+; FluxDesk Windows NSIS Installer (System-wide with unattended FluxDeskService)
 !include "MUI2.nsh"
 
 !define APP_NAME "FluxDesk"
 !define APP_EXE "fluxdesk-gpui.exe"
 !define APP_CLI "fluxdesk-cli.exe"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.7"
+  !define APP_VERSION "0.4.0"
 !endif
 !ifndef DIST_DIR
   !define DIST_DIR "..\..\dist\windows\FluxDesk"
@@ -16,8 +16,8 @@
 
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\${APP_NAME}"
-RequestExecutionLevel user
+InstallDir "$PROGRAMFILES64\${APP_NAME}"
+RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
 !define MUI_ABORTWARNING
@@ -36,6 +36,10 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "English"
 
 Section "FluxDesk Core" SecCore
+  ; Stop any running background FluxDeskService and wait for worker/EasyTier file locks to release.
+  nsExec::ExecToLog 'sc stop FluxDeskService'
+  Sleep 1500
+
   SetOutPath "$INSTDIR"
   File "${DIST_DIR}\${APP_EXE}"
   File "${DIST_DIR}\${APP_CLI}"
@@ -51,20 +55,26 @@ Section "FluxDesk Core" SecCore
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayName" "${APP_NAME}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayVersion" "${APP_VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation" "$INSTDIR"
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoModify" 1
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoRepair" 1
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoModify" 1
+  WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoRepair" 1
 
-  ; Best-effort Windows Firewall allow rules for FluxDesk QUIC/UDP if installer runs elevated
-  ExecWait 'netsh advfirewall firewall delete rule name="FluxDesk"'
-  ExecWait 'netsh advfirewall firewall add rule name="FluxDesk" dir=in action=allow program="$INSTDIR\${APP_EXE}" enable=yes profile=any'
-  ExecWait 'netsh advfirewall firewall add rule name="FluxDesk EasyTier" dir=in action=allow program="$INSTDIR\runtime\easytier\easytier-core.exe" enable=yes profile=any'
+  ; Windows Firewall allow rules for FluxDesk media/control and EasyTier
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="FluxDesk"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="FluxDesk" dir=in action=allow program="$INSTDIR\${APP_EXE}" enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="FluxDesk EasyTier" dir=in action=allow program="$INSTDIR\runtime\easytier\easytier-core.exe" enable=yes profile=any'
+
+  ; Register and start unattended LocalSystem FluxDeskService (boot autostart, lock screen, UAC)
+  nsExec::ExecToLog '"$INSTDIR\${APP_EXE}" --service-install'
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToLog '"$INSTDIR\${APP_EXE}" --service-uninstall'
+  Sleep 1000
+
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
@@ -77,5 +87,5 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\runtime"
   RMDir "$INSTDIR"
 
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 SectionEnd

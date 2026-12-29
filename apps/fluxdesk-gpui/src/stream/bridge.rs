@@ -416,15 +416,6 @@ impl StreamBridge {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn is_audio_muted(&self) -> bool {
-        self.meta
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|m| m.audio_muted.load(Ordering::Relaxed)))
-            .unwrap_or(false)
-    }
-
     pub fn toggle_audio_muted(&self) -> bool {
         if let Ok(g) = self.meta.lock() {
             if let Some(meta) = g.as_ref() {
@@ -434,15 +425,6 @@ impl StreamBridge {
             }
         }
         false
-    }
-
-    #[allow(dead_code)]
-    pub fn is_clipboard_enabled(&self) -> bool {
-        self.meta
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|m| m.clipboard_enabled.load(Ordering::Relaxed)))
-            .unwrap_or(false)
     }
 
     pub fn set_clipboard_enabled(&self, enabled: bool) {
