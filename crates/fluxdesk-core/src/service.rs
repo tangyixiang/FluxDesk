@@ -254,7 +254,7 @@ impl FluxDeskEngine {
 
     fn attach_easytier_rpc(&self, cfg: &AppConfig) {
         stop_easytier_slot(&self.easytier);
-        if !cfg.easytier.is_configured() {
+        if !cfg.easytier.should_auto_connect() {
             return;
         }
         if let Some((core_bin, cli_bin)) = locate_easytier_binaries(
@@ -616,15 +616,29 @@ impl FluxDeskEngine {
         .await
     }
 
+    pub fn disable_easytier(&mut self) -> Result<()> {
+        self.disconnect_easytier();
+        let mut cfg = self.config.read().unwrap().clone();
+        if cfg.easytier.enabled {
+            cfg.easytier.enabled = false;
+            self.save_config(cfg)?;
+        }
+        Ok(())
+    }
+
     pub fn reconnect_easytier(&mut self) -> Result<()> {
-        let cfg = self.config.read().unwrap().clone();
+        let mut cfg = self.config.read().unwrap().clone();
+        if cfg.easytier.is_configured() && !cfg.easytier.enabled {
+            cfg.easytier.enabled = true;
+            self.save_config(cfg.clone())?;
+        }
         let hostname = self.local_hostname();
         self.reconcile_easytier(&cfg, &hostname)
     }
 
     fn reconcile_easytier(&mut self, cfg: &AppConfig, hostname: &str) -> Result<()> {
         stop_easytier_slot(&self.easytier);
-        if !cfg.easytier.is_configured() {
+        if !cfg.easytier.should_auto_connect() {
             return Ok(());
         }
         let Some((core_bin, cli_bin)) = locate_easytier_binaries(

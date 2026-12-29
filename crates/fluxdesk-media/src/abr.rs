@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 /// Safety margin reserving 15% of link capacity for FEC, audio, and control traffic.
 pub const ABR_SAFETY_HEADROOM_RATIO: f32 = 0.85;
 
-/// Compute sharpness-preserving minimum bitrate floor for desktop text legibility.
+/// Compute sharpness-preserving minimum bitrate floor for desktop text legibility on LAN.
 pub fn min_bitrate_for_resolution(width: u32, height: u32) -> u32 {
     let pixels = u64::from(width) * u64::from(height);
     if pixels >= 3840 * 2160 {
@@ -12,6 +12,23 @@ pub fn min_bitrate_for_resolution(width: u32, height: u32) -> u32 {
         6_000
     } else {
         4_000
+    }
+}
+
+/// Compute minimum ABR bitrate floor taking route type into account.
+/// LAN keeps high text-legibility floors; WAN/P2P/Relay allows deeper backoff
+/// so congested mobile or relay links stay smooth instead of stalling.
+pub fn min_bitrate_for_route(width: u32, height: u32, is_lan_direct: bool) -> u32 {
+    if is_lan_direct {
+        return min_bitrate_for_resolution(width, height);
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels >= 3840 * 2160 {
+        3_000
+    } else if pixels >= 2560 * 1440 {
+        2_000
+    } else {
+        1_500
     }
 }
 

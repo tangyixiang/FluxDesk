@@ -34,6 +34,8 @@ fn default_service_port() -> u16 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EasyTierConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub network_name: String,
     pub network_secret: String,
     pub node_mode: EasyTierNodeMode,
@@ -48,6 +50,7 @@ pub struct EasyTierConfig {
 impl Default for EasyTierConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             network_name: String::new(),
             network_secret: String::new(),
             node_mode: EasyTierNodeMode::Public,
@@ -67,6 +70,10 @@ impl Default for EasyTierConfig {
 impl EasyTierConfig {
     pub fn is_configured(&self) -> bool {
         !self.network_name.trim().is_empty() && !self.network_secret.trim().is_empty()
+    }
+
+    pub fn should_auto_connect(&self) -> bool {
+        self.enabled && self.is_configured()
     }
 
     pub fn effective_peers(&self) -> Vec<String> {

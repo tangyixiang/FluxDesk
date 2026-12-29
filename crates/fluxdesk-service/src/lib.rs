@@ -219,7 +219,7 @@ pub async fn run_host_worker() -> Result<()> {
                                     || prev.overrides != new_cfg.overrides
                             };
                             let needs_et_start = !needs_reload
-                                && new_cfg.easytier.is_configured()
+                                && new_cfg.easytier.should_auto_connect()
                                 && !eng.easytier_running();
                             match eng.save_config(new_cfg) {
                                 Ok(()) if needs_reload => match eng.start_services().await {
@@ -306,12 +306,18 @@ pub async fn run_host_worker() -> Result<()> {
                         }
                     }),
                     HostWorkerIpcRequest::DisconnectEasyTier => rt_handle.block_on(async {
-                        let eng = engine_ipc.read().await;
-                        eng.disconnect_easytier();
-                        HostWorkerIpcResponse {
-                            ok: true,
-                            message: "已断开 EasyTier 隧道".to_string(),
-                            state: Some(build_state(&eng)),
+                        let mut eng = engine_ipc.write().await;
+                        match eng.disable_easytier() {
+                            Ok(()) => HostWorkerIpcResponse {
+                                ok: true,
+                                message: "已断开 EasyTier 隧道".to_string(),
+                                state: Some(build_state(&eng)),
+                            },
+                            Err(e) => HostWorkerIpcResponse {
+                                ok: false,
+                                message: format!("断开 EasyTier 失败: {e}"),
+                                state: Some(build_state(&eng)),
+                            },
                         }
                     }),
                     HostWorkerIpcRequest::ReconnectEasyTier => rt_handle.block_on(async {

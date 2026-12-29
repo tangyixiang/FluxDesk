@@ -190,6 +190,7 @@ impl FormDrafts {
         cfg.easytier.node_mode = self.node_mode;
         cfg.easytier.network_name = self.network_name.trim().to_string();
         cfg.easytier.network_secret = self.network_secret.trim().to_string();
+        cfg.easytier.enabled = cfg.easytier.is_configured();
         let peers: Vec<String> = self
             .peers
             .split(',')

@@ -375,7 +375,7 @@ async fn dispatch_command(
                         || prev.overrides != new_cfg.overrides
                 };
                 let needs_easytier_start = !needs_service_reload
-                    && new_cfg.easytier.is_configured()
+                    && new_cfg.easytier.should_auto_connect()
                     && !eng.easytier_running();
                 match eng.save_config(new_cfg) {
                     Ok(()) if needs_service_reload => match eng.start_services().await {
@@ -410,10 +410,12 @@ async fn dispatch_command(
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let eng = engine.read().await;
-                eng.disconnect_easytier();
+                let mut eng = engine.write().await;
+                match eng.disable_easytier() {
+                    Ok(()) => set_status(snapshot, "已断开 EasyTier 隧道"),
+                    Err(e) => set_error(snapshot, format!("断开 EasyTier 失败: {e}")),
+                }
                 drop(eng);
-                set_status(snapshot, "已断开 EasyTier 隧道");
                 refresh_snapshot(engine, snapshot).await;
             }
         }

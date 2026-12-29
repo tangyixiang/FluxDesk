@@ -19,7 +19,7 @@ use fluxdesk_input::{KeyMappingMode, create_default_injector};
 use fluxdesk_media::{
     AbrController, AbrDecision, AudioJitterBuffer, AudioPop, EASYTIER_SAFE_PAYLOAD_BYTES,
     FrameReassembler, LAN_SAFE_PAYLOAD_BYTES, MediaPacer, MediaPacketizer, RecoveryAction,
-    RecoveryScheduler, min_bitrate_for_resolution,
+    RecoveryScheduler, min_bitrate_for_route,
 };
 use fluxdesk_platform::{
     DisplayManager, DisplaySessionGuard, HostPowerGuard, LOG_DISPLAY, LOG_INPUT, LOG_NETWORK,
@@ -1196,7 +1196,12 @@ struct HostAbrState {
 
 impl HostAbrState {
     fn new(profile: &StreamProfile, route: RouteKind, now: Instant) -> Self {
-        let floor = min_bitrate_for_resolution(profile.encode_width, profile.encode_height);
+        let is_lan_direct = matches!(route, RouteKind::LanDirect);
+        let floor = min_bitrate_for_route(
+            profile.encode_width,
+            profile.encode_height,
+            is_lan_direct,
+        );
         let max_kbps = profile.bitrate_kbps.max(floor);
         let abr = AbrController::with_floor(
             profile.bitrate_kbps,
@@ -1212,7 +1217,7 @@ impl HostAbrState {
             base_width: profile.encode_width,
             base_height: profile.encode_height,
             epoch_started_at: now,
-            is_lan_direct: matches!(route, RouteKind::LanDirect),
+            is_lan_direct,
             baseline_rtt_ms: None,
             last_feedback_at: now,
             applied_enc_bitrate_kbps: profile.bitrate_kbps,
@@ -1221,7 +1226,11 @@ impl HostAbrState {
     }
 
     fn reset(&mut self, profile: &StreamProfile, now: Instant) {
-        let floor = min_bitrate_for_resolution(profile.encode_width, profile.encode_height);
+        let floor = min_bitrate_for_route(
+            profile.encode_width,
+            profile.encode_height,
+            self.is_lan_direct,
+        );
         let max_kbps = profile.bitrate_kbps.max(floor);
         self.abr = AbrController::with_floor(
             profile.bitrate_kbps,
@@ -1354,8 +1363,9 @@ impl HostAbrState {
         // when actual throughput is saturating (>= 65%) of the active bitrate target.
         let saturated_delivery =
             delivered_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(65)) / 100;
-        let bw_cap = if (rtt_inflated && delivered_kbps >= 4_000)
-            || (loss_ratio >= 0.02 && delivered_kbps >= 4_000 && saturated_delivery)
+        let min_bw_cap = if self.is_lan_direct { 4_000 } else { 1_500 };
+        let bw_cap = if (rtt_inflated && delivered_kbps >= min_bw_cap)
+            || (loss_ratio >= 0.02 && delivered_kbps >= min_bw_cap && saturated_delivery)
         {
             Some(delivered_kbps)
         } else {
@@ -2879,9 +2889,10 @@ fn run_host_capture_encode_loop(
                     && last_pli_backoff_at
                         .is_none_or(|prev| now_idr.saturating_duration_since(prev) >= Duration::from_secs(2))
                 {
-                    let floor = min_bitrate_for_resolution(
+                    let floor = min_bitrate_for_route(
                         negotiated.encode_width,
                         negotiated.encode_height,
+                        !is_wan,
                     );
                     let next_kbps = ((negotiated.bitrate_kbps as f32) * 0.75)
                         .round() as u32;

@@ -112,7 +112,10 @@ pub fn build_profile_ladder(
     let req_fps = u16::try_from(spec.fps.unwrap_or(60))
         .unwrap_or(60)
         .clamp(15, 240);
-    let bitrate_kbps = spec.bitrate_kbps.clamp(1_000, 150_000);
+    let bitrate_kbps = match route {
+        RouteKind::EasyTierRelay => spec.bitrate_kbps.clamp(1_000, 12_000),
+        _ => spec.bitrate_kbps.clamp(1_000, 150_000),
+    };
     let hdr_supported = spec.hdr && host_caps.media.hdr_supported && client_caps.media.hdr_supported;
     let mtu = match route {
         RouteKind::LanDirect => 1452,
@@ -631,5 +634,9 @@ mod tests {
         );
         assert_eq!(android_ladder[0].client_backend, MediaBackend::AndroidMediacodec);
         assert_eq!((android_ladder[0].encode_width, android_ladder[0].encode_height), (2560, 1440));
+        assert_eq!(fit_within_bounds(3840, 2160, 2560, 2560), (2560, 1440));
+        assert_eq!(fit_within_bounds(3024, 1964, 2560, 2560), (2560, 1662));
+        assert_eq!(fit_within_bounds(2160, 3840, 2560, 2560), (1440, 2560));
+        assert_eq!(fit_within_bounds(1920, 1080, 2560, 2560), (1920, 1080));
     }
 }

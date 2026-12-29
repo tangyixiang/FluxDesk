@@ -7,7 +7,7 @@ pub mod recovery;
 
 pub use abr::{
     ABR_SAFETY_HEADROOM_RATIO, AbrController, AbrDecision, BandwidthState, KalmanDelayFilter,
-    min_bitrate_for_resolution,
+    min_bitrate_for_resolution, min_bitrate_for_route,
 };
 pub use audio_jitter::{
     AV_SYNC_CATCHUP_RATE, AV_SYNC_CATCHUP_THRESHOLD_US, AudioJitterBuffer, AudioPop,
