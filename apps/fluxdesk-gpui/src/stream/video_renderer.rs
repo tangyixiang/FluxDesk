@@ -1,5 +1,178 @@
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+use std::collections::VecDeque;
+
 use anyhow::Result;
 use fluxdesk_core::{DecodedVideoFrame, VideoScaleMode};
+
+/// Maximum decoded frames buffered ahead of VSync presentation. Holds 1-2 frames so 5-15 ms
+/// WAN micro-jitter bursts display across consecutive VSync intervals instead of dropping frames,
+/// while bounding worst-case pacing latency to <= 1-2 display refresh periods.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+const VSYNC_PACING_MAX_FRAMES: usize = 2;
+/// Number of consecutive VSync pops at full queue depth before shedding 1 oldest frame to clear
+/// persistent +1-frame phase offset once transient jitter ends.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+const VSYNC_PERSISTENT_FULL_TICKS: u8 = 4;
+
+/// Bounded 1-2 frame adaptive FIFO queue shared by the macOS Metal and Windows DirectComposition
+/// VSync presentation threads.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(crate) struct FramePacingQueue<T> {
+    frames: VecDeque<T>,
+    consecutive_full_pops: u8,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+impl<T> FramePacingQueue<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            frames: VecDeque::with_capacity(VSYNC_PACING_MAX_FRAMES),
+            consecutive_full_pops: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Enqueue a newly decoded frame. Returns `true` if an oldest queued frame was evicted to keep
+    /// the queue within `VSYNC_PACING_MAX_FRAMES`.
+    pub(crate) fn push(&mut self, frame: T) -> bool {
+        let mut dropped = false;
+        while self.frames.len() >= VSYNC_PACING_MAX_FRAMES {
+            self.frames.pop_front();
+            dropped = true;
+        }
+        self.frames.push_back(frame);
+        dropped
+    }
+
+    /// Pop the next frame for a VSync tick, returning `(frame, dropped_count)`.
+    /// Preserves both buffered frames across transient micro-jitter; sheds 1 stale frame if the
+    /// queue stays full for `VSYNC_PERSISTENT_FULL_TICKS` consecutive VSync ticks.
+    pub(crate) fn pop_for_vsync(&mut self) -> (Option<T>, u32) {
+        if self.frames.len() >= VSYNC_PACING_MAX_FRAMES {
+            self.consecutive_full_pops = self.consecutive_full_pops.saturating_add(1);
+            if self.consecutive_full_pops >= VSYNC_PERSISTENT_FULL_TICKS {
+                self.consecutive_full_pops = 0;
+                let _ = self.frames.pop_front();
+                return (self.frames.pop_front(), 1);
+            }
+        } else {
+            self.consecutive_full_pops = 0;
+        }
+        (self.frames.pop_front(), 0)
+    }
+
+    /// Pop the freshest queued frame for immediate re-present (resize / scale-mode change),
+    /// dropping any older buffered frame. Returns `(frame, dropped_count)`.
+    pub(crate) fn pop_latest(&mut self) -> (Option<T>, u32) {
+        self.consecutive_full_pops = 0;
+        let mut dropped = 0u32;
+        while self.frames.len() > 1 {
+            self.frames.pop_front();
+            dropped = dropped.saturating_add(1);
+        }
+        (self.frames.pop_front(), dropped)
+    }
+
+    /// Release all queued frames immediately.
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+        self.consecutive_full_pops = 0;
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nv12LumaRangeStats {
+    pub y_min: u8,
+    pub y_p05: u8,
+    pub y_p50: u8,
+    pub y_p95: u8,
+    pub y_max: u8,
+    pub uv_min: u8,
+    pub uv_max: u8,
+}
+
+/// Sample a coarse 64x36 grid from an 8-bit NV12 frame to verify actual decoded luma/chroma
+/// bounds (e.g. Studio 16..235 vs Full 0..255 vs double-compressed ~30..218) without heap alloc.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn sample_nv12_luma_range(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+) -> Option<Nv12LumaRangeStats> {
+    if width < 2 || height < 2 || y_stride < width || uv_stride < width {
+        return None;
+    }
+    let ch = height.div_ceil(2);
+    if y_plane.len() < y_stride * height || uv_plane.len() < uv_stride * ch {
+        return None;
+    }
+    let step_x = (width / 64).max(1);
+    let step_y = (height / 36).max(1);
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+    let mut y_min = u8::MAX;
+    let mut y_max = 0u8;
+    let mut uv_min = u8::MAX;
+    let mut uv_max = 0u8;
+
+    let mut row = 0usize;
+    while row < height {
+        let y_row = row * y_stride;
+        let uv_row = (row / 2) * uv_stride;
+        let mut col = 0usize;
+        while col < width {
+            let y = y_plane[y_row + col];
+            hist[usize::from(y)] += 1;
+            total += 1;
+            y_min = y_min.min(y);
+            y_max = y_max.max(y);
+            let uv_idx = uv_row + (col & !1);
+            if uv_idx + 1 < uv_plane.len() {
+                let u = uv_plane[uv_idx];
+                let v = uv_plane[uv_idx + 1];
+                uv_min = uv_min.min(u).min(v);
+                uv_max = uv_max.max(u).max(v);
+            }
+            col += step_x;
+        }
+        row += step_y;
+    }
+    if total == 0 {
+        return None;
+    }
+    let percentile = |pct: u32| -> u8 {
+        let target = ((u64::from(total) * u64::from(pct)) / 100).max(1) as u32;
+        let mut acc = 0u32;
+        for (val, &cnt) in hist.iter().enumerate() {
+            acc += cnt;
+            if acc >= target {
+                return val as u8;
+            }
+        }
+        y_max
+    };
+    Some(Nv12LumaRangeStats {
+        y_min,
+        y_p05: percentile(5),
+        y_p50: percentile(50),
+        y_p95: percentile(95),
+        y_max,
+        uv_min,
+        uv_max,
+    })
+}
 
 /// Compute destination rectangle `[x, y, w, h]` inside a viewport according to the chosen scale mode.
 pub fn compute_video_rect(
@@ -33,6 +206,8 @@ pub fn compute_video_rect(
 mod win32_impl {
     use std::mem::size_of;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
     use std::time::Instant;
 
     use anyhow::{Context, Result};
@@ -71,7 +246,7 @@ mod win32_impl {
     use windows::Win32::System::Threading::WaitForSingleObjectEx;
     use windows::core::{Interface, PCSTR};
 
-    use super::compute_video_rect;
+    use super::{FramePacingQueue, compute_video_rect};
 
     const MATTE_BG_RGBA: [f32; 4] = [0.0667, 0.0745, 0.0902, 1.0];
 
@@ -394,8 +569,47 @@ float4 main(VSOut input) : SV_TARGET {
         }
     }
 
-    /// DirectComposition bottom-layer video renderer bound below GPUI's topmost visual.
-    pub struct DirectCompositionVideoLayer {
+    enum PendingDCompFrame {
+        D3D11(D3D11DecodedFrame),
+        CpuNv12 {
+            width: u32,
+            height: u32,
+            y_plane: Vec<u8>,
+            y_stride: usize,
+            uv_plane: Vec<u8>,
+            uv_stride: usize,
+            is_full_range: bool,
+        },
+        CpuYuv444 {
+            width: u32,
+            height: u32,
+            y_plane: Vec<u8>,
+            y_stride: usize,
+            u_plane: Vec<u8>,
+            u_stride: usize,
+            v_plane: Vec<u8>,
+            v_stride: usize,
+            is_full_range: bool,
+        },
+    }
+
+    struct DCompVsyncState {
+        pending: FramePacingQueue<PendingDCompFrame>,
+        pending_resize: Option<(u32, u32)>,
+        scale_mode: VideoScaleMode,
+        sharpen: bool,
+        re_present: bool,
+        dropped_stale: u32,
+        stop: bool,
+    }
+
+    struct DCompVsyncShared {
+        state: Mutex<DCompVsyncState>,
+        cv: Condvar,
+        render_us_ema: AtomicU32,
+    }
+
+    struct DCompRenderCore {
         hwnd: HWND,
         client_w: u32,
         client_h: u32,
@@ -407,11 +621,24 @@ float4 main(VSOut input) : SV_TARGET {
         last_uv_max: (f32, f32),
         last_is_full_range: bool,
         pipeline: Option<PipelineState>,
-        render_us_ema: AtomicU32,
         last_diag_at: Instant,
         diag_ok: u32,
+        diag_dropped: u32,
         diag_last_sub: u32,
         diag_last_hr: i32,
+    }
+
+    unsafe impl Send for DCompRenderCore {}
+
+    /// DirectComposition bottom-layer video renderer bound below GPUI's topmost visual,
+    /// decoupled from the decode thread via a bounded 1-2 frame VSync pacing queue and dedicated present thread.
+    pub struct DirectCompositionVideoLayer {
+        client_w: u32,
+        client_h: u32,
+        scale_mode: VideoScaleMode,
+        sharpen: bool,
+        vsync: Arc<DCompVsyncShared>,
+        present_thread: Option<JoinHandle<()>>,
     }
 
     unsafe impl Send for DirectCompositionVideoLayer {}
@@ -422,7 +649,7 @@ float4 main(VSOut input) : SV_TARGET {
             let w = client_w.max(1);
             let h = client_h.max(1);
             let pipeline = Some(PipelineState::new(hwnd, device, context, w, h)?);
-            let mut layer = Self {
+            let mut core = DCompRenderCore {
                 hwnd,
                 client_w: w,
                 client_h: h,
@@ -434,17 +661,264 @@ float4 main(VSOut input) : SV_TARGET {
                 last_uv_max: (1.0, 1.0),
                 last_is_full_range: true,
                 pipeline,
-                render_us_ema: AtomicU32::new(0),
                 last_diag_at: Instant::now(),
                 diag_ok: 0,
+                diag_dropped: 0,
                 diag_last_sub: 0,
                 diag_last_hr: 0,
             };
-            layer.clear_matte()?;
-            Ok(layer)
+            core.clear_matte()?;
+
+            let vsync = Arc::new(DCompVsyncShared {
+                state: Mutex::new(DCompVsyncState {
+                    pending: FramePacingQueue::new(),
+                    pending_resize: None,
+                    scale_mode: VideoScaleMode::Contain,
+                    sharpen: true,
+                    re_present: false,
+                    dropped_stale: 0,
+                    stop: false,
+                }),
+                cv: Condvar::new(),
+                render_us_ema: AtomicU32::new(0),
+            });
+            let vsync_bg = Arc::clone(&vsync);
+            let present_thread = std::thread::Builder::new()
+                .name("fluxdesk-dcomp-vsync".to_string())
+                .spawn(move || {
+                    loop {
+                        let (has_pending, resize_req, scale_mode, sharpen, do_re_present, dropped) = {
+                            let Ok(mut st) = vsync_bg.state.lock() else {
+                                return;
+                            };
+                            loop {
+                                if st.stop {
+                                    return;
+                                }
+                                if !st.pending.is_empty()
+                                    || st.pending_resize.is_some()
+                                    || st.re_present
+                                {
+                                    let resize_req = st.pending_resize.take();
+                                    let scale_mode = st.scale_mode;
+                                    let sharpen = st.sharpen;
+                                    let re_present = std::mem::take(&mut st.re_present);
+                                    let dropped = std::mem::take(&mut st.dropped_stale);
+                                    let has_pending = !st.pending.is_empty();
+                                    break (
+                                        has_pending,
+                                        resize_req,
+                                        scale_mode,
+                                        sharpen,
+                                        re_present,
+                                        dropped,
+                                    );
+                                }
+                                let Ok(g) = vsync_bg.cv.wait(st) else {
+                                    return;
+                                };
+                                st = g;
+                            }
+                        };
+
+                        core.diag_dropped = core.diag_dropped.saturating_add(dropped);
+                        core.scale_mode = scale_mode;
+                        core.sharpen = sharpen;
+
+                        if let Some((rw, rh)) = resize_req {
+                            core.apply_resize(rw, rh);
+                        }
+
+                        let will_present =
+                            has_pending || (do_re_present && core.video_w > 0 && core.video_h > 0);
+                        if will_present {
+                            // Wait for the next DXGI flip slot before popping one frame from the
+                            // bounded pacing queue so micro-jitter bursts render evenly per VSync.
+                            core.wait_for_vsync_slot();
+                        }
+
+                        let frame_to_draw = if let Ok(mut st) = vsync_bg.state.lock() {
+                            if st.stop {
+                                return;
+                            }
+                            let (frame, adaptive_dropped) = if do_re_present {
+                                st.pending.pop_latest()
+                            } else {
+                                st.pending.pop_for_vsync()
+                            };
+                            let extra_dropped = std::mem::take(&mut st.dropped_stale)
+                                .saturating_add(adaptive_dropped);
+                            core.diag_dropped = core.diag_dropped.saturating_add(extra_dropped);
+                            frame
+                        } else {
+                            return;
+                        };
+
+                        let t0 = Instant::now();
+                        let drew_frame = frame_to_draw.is_some();
+                        let draw_res = if let Some(pending) = frame_to_draw {
+                            core.present_pending(pending)
+                        } else if do_re_present && core.video_w > 0 && core.video_h > 0 {
+                            let (ux, uy) = core.last_uv_scale;
+                            let (mx, my) = core.last_uv_max;
+                            core.draw_current_nv12(ux, uy, mx, my, core.last_is_full_range)
+                        } else {
+                            Ok(())
+                        };
+
+                        if let Err(err) = draw_res {
+                            warn!("Windows VSync DirectComposition present error: {err:#}");
+                        } else if drew_frame {
+                            let us = t0.elapsed().as_micros() as u32;
+                            let prev = vsync_bg.render_us_ema.load(Ordering::Relaxed);
+                            let next = if prev == 0 {
+                                us
+                            } else {
+                                ((prev as u64 * 3 + us as u64) / 4) as u32
+                            };
+                            vsync_bg.render_us_ema.store(next, Ordering::Relaxed);
+                            core.maybe_log_diag(next);
+                        }
+                    }
+                })
+                .context("spawn Windows DirectComposition VSync thread")?;
+
+            info!(
+                "Windows DirectComposition compositor attached ({}x{}, max_frame_latency=1, vsync_thread=true)",
+                w, h
+            );
+            Ok(Self {
+                client_w: w,
+                client_h: h,
+                scale_mode: VideoScaleMode::Contain,
+                sharpen: true,
+                vsync,
+                present_thread: Some(present_thread),
+            })
         }
 
         pub fn resize(&mut self, width: u32, height: u32) {
+            let w = width.max(1);
+            let h = height.max(1);
+            if self.client_w == w && self.client_h == h {
+                return;
+            }
+            self.client_w = w;
+            self.client_h = h;
+            if let Ok(mut st) = self.vsync.state.lock() {
+                st.pending_resize = Some((w, h));
+                st.re_present = true;
+                self.vsync.cv.notify_one();
+            }
+        }
+
+        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
+            let pending = match frame {
+                DecodedVideoFrame::D3D11(d3d) => PendingDCompFrame::D3D11(d3d.clone()),
+                DecodedVideoFrame::CpuNv12 {
+                    y_plane,
+                    uv_plane,
+                    y_stride,
+                    uv_stride,
+                    width,
+                    height,
+                    is_full_range,
+                    ..
+                } => PendingDCompFrame::CpuNv12 {
+                    width: *width,
+                    height: *height,
+                    y_plane: y_plane.clone(),
+                    y_stride: *y_stride,
+                    uv_plane: uv_plane.clone(),
+                    uv_stride: *uv_stride,
+                    is_full_range: *is_full_range,
+                },
+                DecodedVideoFrame::CpuYuv444 {
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    y_stride,
+                    u_stride,
+                    v_stride,
+                    width,
+                    height,
+                    is_full_range,
+                    ..
+                } => PendingDCompFrame::CpuYuv444 {
+                    width: *width,
+                    height: *height,
+                    y_plane: y_plane.clone(),
+                    y_stride: *y_stride,
+                    u_plane: u_plane.clone(),
+                    u_stride: *u_stride,
+                    v_plane: v_plane.clone(),
+                    v_stride: *v_stride,
+                    is_full_range: *is_full_range,
+                },
+            };
+            if let Ok(mut st) = self.vsync.state.lock() {
+                if st.pending.push(pending) {
+                    st.dropped_stale = st.dropped_stale.saturating_add(1);
+                }
+                self.vsync.cv.notify_one();
+            }
+            Ok(())
+        }
+
+        pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+            if self.scale_mode == mode {
+                return;
+            }
+            self.scale_mode = mode;
+            if let Ok(mut st) = self.vsync.state.lock() {
+                st.scale_mode = mode;
+                st.re_present = true;
+                self.vsync.cv.notify_one();
+            }
+        }
+
+        pub fn set_sharpen(&mut self, enabled: bool) {
+            if self.sharpen == enabled {
+                return;
+            }
+            self.sharpen = enabled;
+            if let Ok(mut st) = self.vsync.state.lock() {
+                st.sharpen = enabled;
+                st.re_present = true;
+                self.vsync.cv.notify_one();
+            }
+        }
+
+        pub fn render_p50_us(&self) -> u32 {
+            self.vsync.render_us_ema.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for DirectCompositionVideoLayer {
+        fn drop(&mut self) {
+            if let Ok(mut st) = self.vsync.state.lock() {
+                st.stop = true;
+                st.pending.clear();
+                self.vsync.cv.notify_all();
+            }
+            if let Some(handle) = self.present_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl DCompRenderCore {
+        fn wait_for_vsync_slot(&self) {
+            if let Some(p) = self.pipeline.as_ref() {
+                if !p.waitable_object.is_invalid() {
+                    unsafe {
+                        let _ = WaitForSingleObjectEx(p.waitable_object, 20, false);
+                    }
+                }
+            }
+        }
+
+        fn apply_resize(&mut self, width: u32, height: u32) {
             let w = width.max(1);
             let h = height.max(1);
             if self.client_w == w && self.client_h == h {
@@ -460,96 +934,71 @@ float4 main(VSOut input) : SV_TARGET {
             }
             if self.video_w == 0 || self.video_h == 0 {
                 let _ = self.clear_matte();
-            } else {
-                let (ux, uy) = self.last_uv_scale;
-                let (mx, my) = self.last_uv_max;
-                let _ = self.draw_current_nv12(ux, uy, mx, my, self.last_is_full_range);
             }
         }
 
-        pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
-            let t0 = Instant::now();
+        fn present_pending(&mut self, frame: PendingDCompFrame) -> Result<()> {
             match frame {
-                DecodedVideoFrame::D3D11(d3d) => self.render_d3d11(d3d)?,
-                DecodedVideoFrame::CpuNv12 {
+                PendingDCompFrame::D3D11(d3d) => self.render_d3d11(&d3d),
+                PendingDCompFrame::CpuNv12 {
+                    width,
+                    height,
                     y_plane,
-                    uv_plane,
                     y_stride,
+                    uv_plane,
                     uv_stride,
-                    width,
-                    height,
                     is_full_range,
-                    ..
                 } => self.render_cpu_nv12(
-                    *width,
-                    *height,
-                    y_plane,
-                    *y_stride,
-                    uv_plane,
-                    *uv_stride,
-                    *is_full_range,
-                )?,
-                DecodedVideoFrame::CpuYuv444 {
-                    y_plane,
-                    u_plane,
-                    v_plane,
-                    y_stride,
-                    u_stride,
-                    v_stride,
                     width,
                     height,
+                    &y_plane,
+                    y_stride,
+                    &uv_plane,
+                    uv_stride,
                     is_full_range,
-                    ..
-                } => self.render_cpu_yuv444(
-                    *width,
-                    *height,
+                ),
+                PendingDCompFrame::CpuYuv444 {
+                    width,
+                    height,
                     y_plane,
-                    *y_stride,
+                    y_stride,
                     u_plane,
-                    *u_stride,
+                    u_stride,
                     v_plane,
-                    *v_stride,
-                    *is_full_range,
-                )?,
-            }
-            let us = t0.elapsed().as_micros() as u32;
-            let prev = self.render_us_ema.load(Ordering::Relaxed);
-            let next = if prev == 0 {
-                us
-            } else {
-                ((prev as u64 * 3 + us as u64) / 4) as u32
-            };
-            self.render_us_ema.store(next, Ordering::Relaxed);
-            Ok(())
-        }
-
-        pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
-            if self.scale_mode == mode {
-                return;
-            }
-            self.scale_mode = mode;
-            if self.video_w > 0 && self.video_h > 0 {
-                let (ux, uy) = self.last_uv_scale;
-                let (mx, my) = self.last_uv_max;
-                let _ = self.draw_current_nv12(ux, uy, mx, my, self.last_is_full_range);
+                    v_stride,
+                    is_full_range,
+                } => self.render_cpu_yuv444(
+                    width,
+                    height,
+                    &y_plane,
+                    y_stride,
+                    &u_plane,
+                    u_stride,
+                    &v_plane,
+                    v_stride,
+                    is_full_range,
+                ),
             }
         }
 
-        pub fn set_sharpen(&mut self, enabled: bool) {
-            if self.sharpen == enabled {
-                return;
+        fn maybe_log_diag(&mut self, render_us_ema: u32) {
+            if self.last_diag_at.elapsed() >= std::time::Duration::from_secs(2) {
+                self.last_diag_at = Instant::now();
+                info!(
+                    "client render stats (2s): ok={} drop={} sub={} present_hr=0x{:08x} ren={:.1}ms video={}x{} client={}x{}",
+                    self.diag_ok,
+                    self.diag_dropped,
+                    self.diag_last_sub,
+                    self.diag_last_hr as u32,
+                    render_us_ema as f32 / 1000.0,
+                    self.video_w,
+                    self.video_h,
+                    self.client_w,
+                    self.client_h
+                );
+                self.diag_ok = 0;
+                self.diag_dropped = 0;
             }
-            self.sharpen = enabled;
-            if self.video_w > 0 && self.video_h > 0 {
-                let (ux, uy) = self.last_uv_scale;
-                let (mx, my) = self.last_uv_max;
-                let _ = self.draw_current_nv12(ux, uy, mx, my, self.last_is_full_range);
-            }
-        }
-
-        #[allow(dead_code)]
-        pub fn render_p50_us(&self) -> u32 {
-            self.render_us_ema.load(Ordering::Relaxed)
         }
 
         fn clear_matte(&mut self) -> Result<()> {
@@ -656,23 +1105,7 @@ float4 main(VSOut input) : SV_TARGET {
             self.last_uv_scale = (uv_x, uv_y);
             self.last_uv_max = (uv_max_x, uv_max_y);
             self.last_is_full_range = frame.is_full_range;
-            let res = self.draw_current_nv12(uv_x, uv_y, uv_max_x, uv_max_y, frame.is_full_range);
-            if self.last_diag_at.elapsed() >= std::time::Duration::from_secs(2) {
-                self.last_diag_at = Instant::now();
-                info!(
-                    "client render stats (2s): ok={} sub={} present_hr=0x{:08x} ren={:.1}ms video={}x{} client={}x{}",
-                    self.diag_ok,
-                    self.diag_last_sub,
-                    self.diag_last_hr as u32,
-                    self.render_us_ema.load(Ordering::Relaxed) as f32 / 1000.0,
-                    self.video_w,
-                    self.video_h,
-                    self.client_w,
-                    self.client_h
-                );
-                self.diag_ok = 0;
-            }
-            res
+            self.draw_current_nv12(uv_x, uv_y, uv_max_x, uv_max_y, frame.is_full_range)
         }
 
         fn render_cpu_nv12(
@@ -838,12 +1271,6 @@ float4 main(VSOut input) : SV_TARGET {
                 }
             };
 
-            if !p.waitable_object.is_invalid() {
-                unsafe {
-                    let _ = WaitForSingleObjectEx(p.waitable_object, 16, false);
-                }
-            }
-
             let (vx, vy, vw, vh) = compute_video_rect(
                 self.client_w,
                 self.client_h,
@@ -966,8 +1393,8 @@ float4 main(VSOut input) : SV_TARGET {
             let swap_chain: IDXGISwapChain2 = sc1.cast()?;
             let waitable_object = unsafe {
                 swap_chain
-                    .SetMaximumFrameLatency(2)
-                    .context("SetMaximumFrameLatency(2) failed")?;
+                    .SetMaximumFrameLatency(1)
+                    .context("SetMaximumFrameLatency(1) failed")?;
                 let h = swap_chain.GetFrameLatencyWaitableObject();
                 _comp_visual.SetContent(&swap_chain)?;
                 comp_target.SetRoot(&_comp_visual)?;
@@ -1409,7 +1836,7 @@ mod metal_impl {
     use objc2_foundation::{NSError, NSString};
     use tracing::{info, warn};
 
-    use super::compute_video_rect;
+    use super::{FramePacingQueue, compute_video_rect};
 
     type CVMetalTextureCacheRef = *mut c_void;
     type CVMetalTextureRef = *mut c_void;
@@ -1442,8 +1869,10 @@ mod metal_impl {
     const NS_WINDOW_BELOW: isize = -1;
     // NV12 & P010 pixel format FourCCs ('420f' full, '420v' video, 'xf20' p010 full, 'x420' p010 video)
     const K_CV_PIXEL_FORMAT_420F: u32 = 0x3432_3066;
+    const K_CV_PIXEL_FORMAT_420V: u32 = 0x3432_3076;
     const K_CV_PIXEL_FORMAT_P010_FULL: u32 = 0x7866_3230;
     const K_CV_PIXEL_FORMAT_P010_VIDEO: u32 = 0x7834_3230;
+    const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 
     const MSL_VIDEO_SHADERS: &str = r#"
 #include <metal_stdlib>
@@ -1465,7 +1894,17 @@ vertex VSOut video_vs(uint vid [[vertex_id]]) {
 struct MetalVideoParams {
     uint is_full_range;
     uint sharpen;
+    uint gamma_22_to_srgb;
 };
+
+// Map Windows/Linux pure Gamma 2.2 SDR tones to macOS sRGB piecewise display TRC so dark
+// grays (code 1..64) match PC monitor black-level depth instead of appearing lifted/milky.
+static inline float3 gamma22_to_srgb(float3 rgb) {
+    float3 lin = pow(saturate(rgb), float3(2.2));
+    float3 lo = lin * 12.92;
+    float3 hi = 1.055 * pow(max(lin, float3(1e-6)), float3(1.0 / 2.4)) - 0.055;
+    return saturate(select(hi, lo, lin <= float3(0.0031308)));
+}
 
 static inline float cas_luma(texture2d<float> y_tex, sampler s, float2 uv, float y_raw, uint sharpen) {
     if (sharpen == 0u) {
@@ -1478,9 +1917,9 @@ static inline float cas_luma(texture2d<float> y_tex, sampler s, float2 uv, float
     float ye = y_tex.sample(s, saturate(uv + float2(step_uv.x, 0.0))).r;
     float ymin = min(y_raw, min(min(yn, ys), min(yw, ye)));
     float ymax = max(y_raw, max(max(yn, ys), max(yw, ye)));
-    float contrast = saturate(min(ymin, 1.0 - ymax) / max(ymax, 1e-3));
-    float lap = y_raw - 0.25 * (yn + ys + yw + ye);
-    return saturate(y_raw + lap * (0.45 * contrast));
+    float amp = sqrt(saturate(min(ymin, 1.0 - ymax) / max(ymax, 1e-3)));
+    float w = -0.12 * amp;
+    return saturate((y_raw + w * (yn + ys + yw + ye)) / max(1.0 + 4.0 * w, 1e-3));
 }
 
 fragment float4 nv12_fs(
@@ -1502,7 +1941,11 @@ fragment float4 nv12_fs(
     float r = y + 1.5748 * uv.y;
     float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
     float b = y + 1.8556 * uv.x;
-    return float4(saturate(float3(r, g, b)), 1.0);
+    float3 rgb = saturate(float3(r, g, b));
+    if (params.gamma_22_to_srgb != 0u) {
+        rgb = gamma22_to_srgb(rgb);
+    }
+    return float4(rgb, 1.0);
 }
 
 static inline float3 pq_to_linear(float3 pq) {
@@ -1562,7 +2005,11 @@ fragment float4 yuv444_fs(
     float r = y + 1.5748 * uv.y;
     float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
     float b = y + 1.8556 * uv.x;
-    return float4(saturate(float3(r, g, b)), 1.0);
+    float3 rgb = saturate(float3(r, g, b));
+    if (params.gamma_22_to_srgb != 0u) {
+        rgb = gamma22_to_srgb(rgb);
+    }
+    return float4(rgb, 1.0);
 }
 "#;
 
@@ -1706,6 +2153,17 @@ fragment float4 yuv444_fs(
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
         fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> u32;
+        fn CVPixelBufferLockBaseAddress(pixel_buffer: CVPixelBufferRef, lock_flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVPixelBufferRef, unlock_flags: u64) -> i32;
+        fn CVPixelBufferGetPlaneCount(pixel_buffer: CVPixelBufferRef) -> usize;
+        fn CVPixelBufferGetBaseAddressOfPlane(
+            pixel_buffer: CVPixelBufferRef,
+            plane_index: usize,
+        ) -> *const u8;
+        fn CVPixelBufferGetBytesPerRowOfPlane(
+            pixel_buffer: CVPixelBufferRef,
+            plane_index: usize,
+        ) -> usize;
         fn CVMetalTextureCacheCreate(
             allocator: *const c_void,
             cache_attributes: *const c_void,
@@ -1901,7 +2359,7 @@ fragment float4 yuv444_fs(
     }
 
     struct VsyncQueueState {
-        pending: Option<PendingMetalFrame>,
+        pending: FramePacingQueue<PendingMetalFrame>,
         re_present: bool,
         stop: bool,
     }
@@ -1949,6 +2407,9 @@ fragment float4 yuv444_fs(
         video_size: (u32, u32),
         scale_mode: VideoScaleMode,
         sharpen: bool,
+        srgb_color_space: bool,
+        gamma_22_to_srgb: bool,
+        last_luma_diag_sig: (u32, u32, u32),
     }
 
     unsafe impl Send for MetalRenderCore {}
@@ -2025,11 +2486,9 @@ fragment float4 yuv444_fs(
                 begin_no_anim_transaction();
                 let _: () = msg_send![&*metal_layer, setDevice: &*mtl_device];
                 let _: () = msg_send![&*metal_layer, setPixelFormat: MTL_PIXEL_FORMAT_BGRA8_UNORM];
-                let srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                if !srgb_space.is_null() {
-                    let _: () = msg_send![&*metal_layer, setColorspace: srgb_space];
-                    CGColorSpaceRelease(srgb_space);
-                }
+                // Leave colorspace nil by default (display native gamut passthrough, e.g. Display P3
+                // on Retina Macs) to match GPUI's compositor and avoid sRGB gamut desaturation; users
+                // can toggle strict kCGColorSpaceSRGB live via `set_srgb_color_space`.
                 let _: () = msg_send![&*metal_layer, setFramebufferOnly: Bool::YES];
                 let _: () = msg_send![&*metal_layer, setDisplaySyncEnabled: Bool::YES];
                 let _: () = msg_send![&*metal_layer, setMaximumDrawableCount: 3usize];
@@ -2092,11 +2551,14 @@ fragment float4 yuv444_fs(
                     video_size: (0, 0),
                     scale_mode: VideoScaleMode::Contain,
                     sharpen: true,
+                    srgb_color_space: false,
+                    gamma_22_to_srgb: false,
+                    last_luma_diag_sig: (0, 0, 0),
                 }));
 
                 let vsync = Arc::new(VsyncShared {
                     state: Mutex::new(VsyncQueueState {
-                        pending: None,
+                        pending: FramePacingQueue::new(),
                         re_present: false,
                         stop: false,
                     }),
@@ -2146,9 +2608,10 @@ fragment float4 yuv444_fs(
                                     }
                                     if st.re_present {
                                         st.re_present = false;
-                                        break (st.pending.take(), true);
+                                        let (frame, _) = st.pending.pop_latest();
+                                        break (frame, true);
                                     }
-                                    if st.pending.is_some() {
+                                    if !st.pending.is_empty() {
                                         if vsync_bg.has_display_link.load(Ordering::Acquire) {
                                             let cur = vsync_bg.vsync_seq.load(Ordering::Acquire);
                                             if cur == last_presented_vsync {
@@ -2173,13 +2636,19 @@ fragment float4 yuv444_fs(
                                                         &mut st.re_present,
                                                         false,
                                                     );
-                                                    break (st.pending.take(), re);
+                                                    let (frame, _) = if re {
+                                                        st.pending.pop_latest()
+                                                    } else {
+                                                        st.pending.pop_for_vsync()
+                                                    };
+                                                    break (frame, re);
                                                 }
                                                 continue;
                                             }
                                             last_presented_vsync = cur;
                                         }
-                                        break (st.pending.take(), false);
+                                        let (frame, _) = st.pending.pop_for_vsync();
+                                        break (frame, false);
                                     }
                                     let Ok(g) = vsync_bg.cv.wait(st) else {
                                         return;
@@ -2336,6 +2805,59 @@ fragment float4 yuv444_fs(
             }
         }
 
+        pub fn set_srgb_color_space(&mut self, enabled: bool) {
+            let changed = if let Ok(mut c) = self.core.lock() {
+                if c.srgb_color_space == enabled {
+                    false
+                } else {
+                    c.srgb_color_space = enabled;
+                    true
+                }
+            } else {
+                false
+            };
+            if !changed {
+                return;
+            }
+            autoreleasepool(|_| unsafe {
+                begin_no_anim_transaction();
+                if enabled {
+                    let srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    if !srgb_space.is_null() {
+                        let _: () = msg_send![&*self.metal_layer, setColorspace: srgb_space];
+                        CGColorSpaceRelease(srgb_space);
+                    }
+                } else {
+                    let null_space: *mut c_void = std::ptr::null_mut();
+                    let _: () = msg_send![&*self.metal_layer, setColorspace: null_space];
+                }
+                commit_transaction();
+            });
+            if let Ok(mut st) = self.vsync.state.lock() {
+                st.re_present = true;
+                self.vsync.cv.notify_one();
+            }
+        }
+
+        pub fn set_gamma_22_to_srgb(&mut self, enabled: bool) {
+            let changed = if let Ok(mut c) = self.core.lock() {
+                if c.gamma_22_to_srgb == enabled {
+                    false
+                } else {
+                    c.gamma_22_to_srgb = enabled;
+                    true
+                }
+            } else {
+                false
+            };
+            if changed {
+                if let Ok(mut st) = self.vsync.state.lock() {
+                    st.re_present = true;
+                    self.vsync.cv.notify_one();
+                }
+            }
+        }
+
         pub fn render_frame(&mut self, frame: &DecodedVideoFrame) -> Result<()> {
             let pending = match frame {
                 DecodedVideoFrame::CvPixelBuffer {
@@ -2400,9 +2922,9 @@ fragment float4 yuv444_fs(
             };
 
             if let Ok(mut st) = self.vsync.state.lock() {
-                // Overwrite any unpresented older frame (dropping it releases its CVPixelBuffer)
-                // so the VSync thread always displays the freshest decoded frame with zero backlog.
-                st.pending = Some(pending);
+                // Keep up to 2 decoded frames so short WAN jitter bursts pace evenly across VSync
+                // ticks while dropping oldest frames beyond capacity (releasing their CVPixelBuffer).
+                let _ = st.pending.push(pending);
                 self.vsync.cv.notify_one();
             }
             Ok(())
@@ -2708,6 +3230,66 @@ fragment float4 yuv444_fs(
             })
         }
 
+        fn log_first_frame_luma_stats(
+            &mut self,
+            pb: CVPixelBufferRef,
+            fmt: u32,
+            width: u32,
+            height: u32,
+            is_full_range: bool,
+        ) {
+            let sig = (fmt, width, height);
+            if self.last_luma_diag_sig == sig {
+                return;
+            }
+            self.last_luma_diag_sig = sig;
+            if fmt != K_CV_PIXEL_FORMAT_420V && fmt != K_CV_PIXEL_FORMAT_420F {
+                return;
+            }
+            let fourcc = fourcc_to_string(fmt);
+            let cs_label = if self.srgb_color_space { "srgb" } else { "native" };
+            unsafe {
+                if CVPixelBufferLockBaseAddress(pb, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) != 0 {
+                    return;
+                }
+                let planes = CVPixelBufferGetPlaneCount(pb);
+                if planes >= 2 {
+                    let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+                    let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+                    let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+                    let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                    let w = width as usize;
+                    let h = height as usize;
+                    if !y_ptr.is_null() && !uv_ptr.is_null() && y_stride >= w && uv_stride >= w {
+                        let y_slice = std::slice::from_raw_parts(y_ptr, y_stride * h);
+                        let uv_slice =
+                            std::slice::from_raw_parts(uv_ptr, uv_stride * h.div_ceil(2));
+                        if let Some(stats) =
+                            super::sample_nv12_luma_range(y_slice, y_stride, uv_slice, uv_stride, w, h)
+                        {
+                            info!(
+                                "macOS decoded first-frame luma check: fmt='{}' (is_full_range={}) {}x{} Y[min={} p05={} p50={} p95={} max={}] UV[min={} max={}] colorspace={} gamma22={}",
+                                fourcc,
+                                is_full_range,
+                                width,
+                                height,
+                                stats.y_min,
+                                stats.y_p05,
+                                stats.y_p50,
+                                stats.y_p95,
+                                stats.y_max,
+                                stats.uv_min,
+                                stats.uv_max,
+                                cs_label,
+                                self.gamma_22_to_srgb
+                            );
+                        }
+                    }
+                }
+                let _ = CVPixelBufferUnlockBaseAddress(pb, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
+            }
+        }
+
         fn render_cv_pixel_buffer(
             &mut self,
             pb: CVPixelBufferRef,
@@ -2720,6 +3302,7 @@ fragment float4 yuv444_fs(
                     fmt == K_CV_PIXEL_FORMAT_P010_FULL || fmt == K_CV_PIXEL_FORMAT_P010_VIDEO;
                 let is_full_range =
                     fmt == K_CV_PIXEL_FORMAT_420F || fmt == K_CV_PIXEL_FORMAT_P010_FULL;
+                self.log_first_frame_luma_stats(pb, fmt, width, height, is_full_range);
                 let (y_fmt, uv_fmt) = if is_p010 {
                     (MTL_PIXEL_FORMAT_R16_UNORM, MTL_PIXEL_FORMAT_RG16_UNORM)
                 } else {
@@ -2876,10 +3459,12 @@ fragment float4 yuv444_fs(
             struct MetalParams {
                 is_full_range: u32,
                 sharpen: u32,
+                gamma_22_to_srgb: u32,
             }
             let params = MetalParams {
                 is_full_range: u32::from(is_full_range),
                 sharpen: u32::from(self.sharpen),
+                gamma_22_to_srgb: u32::from(self.gamma_22_to_srgb),
             };
             unsafe {
                 let _: () = msg_send![
@@ -2958,7 +3543,7 @@ fragment float4 yuv444_fs(
         fn drop(&mut self) {
             if let Ok(mut st) = self.vsync.state.lock() {
                 st.stop = true;
-                st.pending = None;
+                st.pending.clear();
                 self.vsync.cv.notify_all();
             }
             if !self.display_link.is_null() {
@@ -3000,6 +3585,20 @@ fragment float4 yuv444_fs(
         if let Some(cls) = AnyClass::get(c"CATransaction") {
             let _: () = msg_send![cls, commit];
         }
+    }
+
+    fn fourcc_to_string(fmt: u32) -> String {
+        let bytes = fmt.to_be_bytes();
+        bytes
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '?'
+                }
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -3228,6 +3827,20 @@ impl NativeVideoRenderer {
         let _ = enabled;
     }
 
+    pub fn set_srgb_color_space(&mut self, enabled: bool) {
+        #[cfg(target_os = "macos")]
+        self.inner.set_srgb_color_space(enabled);
+        #[cfg(not(target_os = "macos"))]
+        let _ = enabled;
+    }
+
+    pub fn set_gamma_22_to_srgb(&mut self, enabled: bool) {
+        #[cfg(target_os = "macos")]
+        self.inner.set_gamma_22_to_srgb(enabled);
+        #[cfg(not(target_os = "macos"))]
+        let _ = enabled;
+    }
+
     pub fn video_size(&self) -> (u32, u32) {
         self.last_video_size
     }
@@ -3272,6 +3885,47 @@ mod tests {
         assert!((sh - 720.0).abs() < 0.01);
     }
 
+    #[test]
+    fn frame_pacing_queue_absorbs_micro_jitter_bounds_bursts_and_sheds_persistent_backlog() {
+        let mut q: FramePacingQueue<u32> = FramePacingQueue::new();
+
+        // Transient micro-jitter: 2 frames arrive back-to-back before VSync -> both present in order.
+        assert!(!q.push(1));
+        assert!(!q.push(2));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop_for_vsync(), (Some(1), 0));
+        assert_eq!(q.pop_for_vsync(), (Some(2), 0));
+        assert!(q.is_empty());
+
+        // Sudden 4-frame burst: capacity stays strictly bounded at 2 by dropping oldest frames.
+        assert!(!q.push(10));
+        assert!(!q.push(11));
+        assert!(q.push(12));
+        assert!(q.push(13));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop_latest(), (Some(13), 1));
+        assert!(q.is_empty());
+
+        // Persistent +1-frame backlog (queue stays at depth 2 for 4 consecutive VSync ticks):
+        // ticks 1..3 pace normally, tick 4 sheds 1 stale frame to snap back to minimum latency.
+        assert!(!q.push(20));
+        assert!(!q.push(21));
+        assert_eq!(q.pop_for_vsync(), (Some(20), 0));
+        assert!(!q.push(22));
+        assert_eq!(q.pop_for_vsync(), (Some(21), 0));
+        assert!(!q.push(23));
+        assert_eq!(q.pop_for_vsync(), (Some(22), 0));
+        assert!(!q.push(24));
+        assert_eq!(q.pop_for_vsync(), (Some(24), 1));
+        assert!(q.is_empty());
+
+        // clear() drops all queued frames cleanly.
+        assert!(!q.push(30));
+        assert!(!q.push(31));
+        q.clear();
+        assert!(q.is_empty());
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn nv12_video_shaders_compile() {
@@ -3304,5 +3958,25 @@ mod tests {
         metal_impl::upload_metal_nv12_planes(
             &y_tex, &uv_tex, 64, 48, &y_plane, y_stride, &uv_plane, uv_stride,
         );
+    }
+
+    #[test]
+    fn sample_nv12_luma_range_reports_limited_and_full_bounds() {
+        let w = 128usize;
+        let h = 72usize;
+        let mut y = vec![16u8; w * h];
+        for row in (h / 2)..h {
+            for col in 0..w {
+                y[row * w + col] = 235;
+            }
+        }
+        let uv = vec![128u8; w * (h / 2)];
+        let stats = sample_nv12_luma_range(&y, w, &uv, w, w, h).expect("luma stats");
+        assert_eq!(stats.y_min, 16);
+        assert_eq!(stats.y_p05, 16);
+        assert_eq!(stats.y_p95, 235);
+        assert_eq!(stats.y_max, 235);
+        assert_eq!(stats.uv_min, 128);
+        assert_eq!(stats.uv_max, 128);
     }
 }

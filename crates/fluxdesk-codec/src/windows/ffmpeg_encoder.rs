@@ -1,18 +1,14 @@
 use std::collections::VecDeque;
 use std::ffi::c_char;
 
-use fluxdesk_capture::{CapturePixelFormat, CaptureRotation, CapturedFrame};
+use fluxdesk_capture::{CapturePixelFormat, CapturedFrame};
 use fluxdesk_proto::{MediaBackend, VideoCodec};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEXTURE2D_DESC,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::IDXGIResource;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 use windows::core::Interface;
 
 use crate::windows::d3d11_preprocess::{
-    CrossAdapterBridge, D3D11Preprocessor, PreprocessFormat, bgra_to_nv12_cpu,
-    create_video_d3d11_device_for_vendor, lock_shared_texture, upload_bgra_texture,
+    D3D11EncodeInput, D3D11Preprocessor, PreprocessFormat, bgra_to_nv12_cpu,
+    create_video_d3d11_device_for_vendor,
 };
 use crate::windows::ffi::{
     FF_STATUS_NEED_MORE_INPUT, FF_STATUS_OK, FfEncConfig, FfEncPacket, FfEncPacketGuard, FfEncoder,
@@ -27,12 +23,8 @@ pub struct FfmpegEncoder {
     config: EncoderConfig,
     is_hardware: bool,
     enc_ptr: *mut FfEncoder,
-    device: Option<ID3D11Device>,
-    context: Option<ID3D11DeviceContext>,
-    preprocess: Option<D3D11Preprocessor>,
-    cached_shared_src: [Option<(usize, ID3D11Texture2D)>; 3],
-    cached_shared_next: usize,
-    cross_adapter_bridge: Option<CrossAdapterBridge>,
+    hw_input: Option<D3D11EncodeInput>,
+    sw_preprocess: Option<D3D11Preprocessor>,
     pending: VecDeque<EncodedPacket>,
     sw_y: Vec<u8>,
     sw_uv: Vec<u8>,
@@ -77,16 +69,25 @@ impl FfmpegEncoder {
             })?;
         }
 
-        let (device, context) = if is_hardware {
-            let (dev, ctx) = create_video_d3d11_device_for_vendor(preferred_vendor).map_err(
-                |err| MediaError::InitFailed {
-                    backend: config.backend,
-                    detail: format!("{err:#}"),
-                },
-            )?;
-            (Some(dev), Some(ctx))
+        let hw_input = if is_hardware {
+            let allow_direct_bgra =
+                config.yuv444 && config.backend == MediaBackend::FfmpegNvenc;
+            let fmt = if allow_direct_bgra {
+                PreprocessFormat::Bgra8
+            } else if config.hdr && config.codec == VideoCodec::Hevc {
+                PreprocessFormat::P010
+            } else {
+                PreprocessFormat::Nv12
+            };
+            Some(
+                D3D11EncodeInput::new(preferred_vendor, width, height, fmt, allow_direct_bgra)
+                    .map_err(|err| MediaError::InitFailed {
+                        backend: config.backend,
+                        detail: format!("{err:#}"),
+                    })?,
+            )
         } else {
-            (None, None)
+            None
         };
 
         let ff_cfg = FfEncConfig {
@@ -98,9 +99,9 @@ impl FfmpegEncoder {
             bitrate_bps: config.bitrate_kbps.saturating_mul(1000).max(100_000),
             is_p010: i32::from(config.hdr && config.codec == VideoCodec::Hevc),
             is_yuv444: i32::from(config.yuv444 && config.backend == MediaBackend::FfmpegNvenc),
-            d3d11_device: device
+            d3d11_device: hw_input
                 .as_ref()
-                .map(|d| d.as_raw())
+                .map(|inp| inp.device().as_raw())
                 .unwrap_or(std::ptr::null_mut()),
         };
 
@@ -125,29 +126,6 @@ impl FfmpegEncoder {
             ));
         }
 
-        let preprocess = if let (Some(dev), Some(ctx)) = (device.as_ref(), context.as_ref()) {
-            let fmt = if config.yuv444 && config.backend == MediaBackend::FfmpegNvenc {
-                PreprocessFormat::Bgra8
-            } else if config.hdr && config.codec == VideoCodec::Hevc {
-                PreprocessFormat::P010
-            } else {
-                PreprocessFormat::Nv12
-            };
-            Some(
-                D3D11Preprocessor::new(dev.clone(), ctx.clone(), width, height, fmt).map_err(
-                    |err| {
-                        unsafe { ff_enc_destroy(enc_ptr) };
-                        MediaError::InitFailed {
-                            backend: config.backend,
-                            detail: format!("D3D11Preprocessor init failed: {err:#}"),
-                        }
-                    },
-                )?,
-            )
-        } else {
-            None
-        };
-
         let mut normalized = config;
         normalized.width = width;
         normalized.height = height;
@@ -156,12 +134,8 @@ impl FfmpegEncoder {
             config: normalized,
             is_hardware,
             enc_ptr,
-            device,
-            context,
-            preprocess,
-            cached_shared_src: [None, None, None],
-            cached_shared_next: 0,
-            cross_adapter_bridge: None,
+            hw_input,
+            sw_preprocess: None,
             pending: VecDeque::new(),
             sw_y: Vec::new(),
             sw_uv: Vec::new(),
@@ -215,73 +189,13 @@ impl FfmpegEncoder {
         });
     }
 
-    fn open_or_reuse_shared_texture(
-        &mut self,
-        src_tex: &ID3D11Texture2D,
-        src_dev: &ID3D11Device,
-        src_ctx: &ID3D11DeviceContext,
-    ) -> Result<ID3D11Texture2D, MediaError> {
-        let enc_dev = self.device.as_ref().ok_or_else(|| MediaError::RuntimeFailed {
-            backend: self.config.backend,
-            detail: "missing encoder D3D11Device".to_string(),
-        })?;
-        let enc_ctx = self.context.as_ref().ok_or_else(|| MediaError::RuntimeFailed {
-            backend: self.config.backend,
-            detail: "missing encoder D3D11DeviceContext".to_string(),
-        })?;
-        if src_dev.as_raw() == enc_dev.as_raw() {
-            return Ok(src_tex.clone());
-        }
-
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { src_tex.GetDesc(&mut desc) };
-        let share_mask =
-            (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
-        if (desc.MiscFlags & share_mask) != 0 {
-            let raw_key = src_tex.as_raw() as usize;
-            for entry in self.cached_shared_src.iter().flatten() {
-                if entry.0 == raw_key {
-                    return Ok(entry.1.clone());
-                }
-            }
-
-            if let Ok(dxgi_res) = src_tex.cast::<IDXGIResource>() {
-                if let Ok(shared_handle) = unsafe { dxgi_res.GetSharedHandle() } {
-                    let mut opened: Option<ID3D11Texture2D> = None;
-                    if unsafe { enc_dev.OpenSharedResource(shared_handle, &mut opened) }.is_ok() {
-                        if let Some(tex) = opened {
-                            let slot = self.cached_shared_next % self.cached_shared_src.len();
-                            self.cached_shared_next = self.cached_shared_next.wrapping_add(1);
-                            self.cached_shared_src[slot] = Some((raw_key, tex.clone()));
-                            return Ok(tex);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Cross-adapter Optimus/hybrid-GPU fallback: stage BGRA across adapters.
-        CrossAdapterBridge::transfer(
-            &mut self.cross_adapter_bridge,
-            src_dev,
-            src_ctx,
-            src_tex,
-            enc_dev,
-            enc_ctx,
-        )
-        .map_err(|err| MediaError::RuntimeFailed {
-            backend: self.config.backend,
-            detail: format!("cross-adapter texture transfer failed: {err:#}"),
-        })
-    }
-
     fn ensure_sw_preprocess(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext) -> Result<(), MediaError> {
         let same = self
-            .preprocess
+            .sw_preprocess
             .as_ref()
             .is_some_and(|p| p.device().as_raw() == dev.as_raw());
         if !same {
-            self.preprocess = Some(
+            self.sw_preprocess = Some(
                 D3D11Preprocessor::new(
                     dev.clone(),
                     ctx.clone(),
@@ -307,17 +221,8 @@ impl Drop for FfmpegEncoder {
             }
             self.enc_ptr = std::ptr::null_mut();
         }
-        self.cached_shared_src = [None, None, None];
-        self.cached_shared_next = 0;
-        self.cross_adapter_bridge = None;
-        self.preprocess = None;
-        if let Some(ctx) = self.context.take() {
-            unsafe {
-                ctx.Flush();
-            }
-            drop(ctx);
-        }
-        self.device = None;
+        self.hw_input = None;
+        self.sw_preprocess = None;
     }
 }
 
@@ -339,88 +244,15 @@ impl VideoEncoder for FfmpegEncoder {
         let force_i32 = i32::from(force_idr);
 
         if self.is_hardware {
-            let (gpu_tex, format, rotation) = match frame {
-                CapturedFrame::D3D11(d3d) => {
-                    let shared_tex =
-                        self.open_or_reuse_shared_texture(&d3d.texture, &d3d.device, &d3d.context)?;
-                    (shared_tex, d3d.format, d3d.rotation)
-                }
-                CapturedFrame::CpuBuffer {
-                    width,
-                    height,
-                    stride,
-                    format: CapturePixelFormat::Bgra8Unorm,
-                    rotation,
-                    data,
-                    ..
-                } => {
-                    let dev = self.device.as_ref().ok_or_else(|| MediaError::RuntimeFailed {
-                        backend: self.config.backend,
-                        detail: "missing D3D11Device".to_string(),
-                    })?;
-                    let tex = upload_bgra_texture(dev, *width, *height, *stride, data).map_err(
-                        |err| MediaError::RuntimeFailed {
-                            backend: self.config.backend,
-                            detail: format!("{err:#}"),
-                        },
-                    )?;
-                    (tex, CapturePixelFormat::Bgra8Unorm, *rotation)
-                }
-                CapturedFrame::CpuBuffer { .. } | CapturedFrame::GpuHandle { .. } => {
-                    return Err(MediaError::RuntimeFailed {
-                        backend: self.config.backend,
-                        detail: "hardware encoder expects D3D11 or BGRA8 CpuBuffer frame"
-                            .to_string(),
-                    });
-                }
-            };
-
-            let (enc_tex, convert_us, direct_shared) = if self.config.yuv444
-                && self.config.backend == MediaBackend::FfmpegNvenc
-                && format == CapturePixelFormat::Bgra8Unorm
-                && rotation == CaptureRotation::Identity
-            {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe { gpu_tex.GetDesc(&mut desc) };
-                if desc.Width == self.config.width && desc.Height == self.config.height {
-                    (gpu_tex, 0u32, true)
-                } else {
-                    let pre = self.preprocess.as_mut().ok_or_else(|| MediaError::RuntimeFailed {
-                        backend: self.config.backend,
-                        detail: "missing D3D11Preprocessor for YUV444 GPU scaling".to_string(),
-                    })?;
-                    let (t, us) = pre.process(&gpu_tex, format, rotation).map_err(|err| {
-                        MediaError::RuntimeFailed {
-                            backend: self.config.backend,
-                            detail: format!("D3D11 BGRA scale failed: {err:#}"),
-                        }
-                    })?;
-                    (t, us, false)
-                }
-            } else {
-                let pre = self.preprocess.as_mut().ok_or_else(|| MediaError::RuntimeFailed {
+            let hw_input = self.hw_input.as_mut().ok_or_else(|| MediaError::RuntimeFailed {
+                backend: self.config.backend,
+                detail: "missing D3D11EncodeInput".to_string(),
+            })?;
+            let (enc_tex, convert_us, _direct_km) =
+                hw_input.prepare(frame).map_err(|err| MediaError::RuntimeFailed {
                     backend: self.config.backend,
-                    detail: "missing D3D11Preprocessor".to_string(),
+                    detail: format!("{err:#}"),
                 })?;
-                let (t, us) = pre.process(&gpu_tex, format, rotation).map_err(|err| {
-                    MediaError::RuntimeFailed {
-                        backend: self.config.backend,
-                        detail: format!("D3D11 preprocess failed: {err:#}"),
-                    }
-                })?;
-                (t, us, false)
-            };
-
-            let _direct_km = if direct_shared {
-                Some(lock_shared_texture(&enc_tex, 100).map_err(|err| {
-                    MediaError::RuntimeFailed {
-                        backend: self.config.backend,
-                        detail: format!("shared texture sync failed: {err:#}"),
-                    }
-                })?)
-            } else {
-                None
-            };
 
             let mut pkt_guard = FfEncPacketGuard(FfEncPacket::default());
             let mut err_buf = [0 as c_char; 512];
@@ -458,7 +290,7 @@ impl VideoEncoder for FfmpegEncoder {
         let convert_us = match frame {
             CapturedFrame::D3D11(d3d) => {
                 self.ensure_sw_preprocess(&d3d.device, &d3d.context)?;
-                let pre = self.preprocess.as_mut().unwrap();
+                let pre = self.sw_preprocess.as_mut().unwrap();
                 let (nv12_tex, c_us) = pre.process(&d3d.texture, d3d.format, d3d.rotation).map_err(
                     |err| MediaError::RuntimeFailed {
                         backend: self.config.backend,

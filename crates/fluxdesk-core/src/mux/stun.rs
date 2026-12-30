@@ -11,13 +11,25 @@ const STUN_BINDING_RESPONSE: u16 = 0x0101;
 const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
+/// Domestic mainland China STUN servers prioritized to keep latency < 50 ms and avoid proxy
+/// TUN overseas egress routing when EasyTier or FluxDesk probes reflexive IPv4 addresses.
+pub const DOMESTIC_STUN_SERVERS: &[&str] = &[
+    "stun.miwifi.com:3478",
+    "stun.chat.bilibili.com:3478",
+    "stun.qq.com:3478",
+];
+
 /// Built-in low-latency public STUN servers used only for 20-byte NAT reflexive address discovery.
 /// No media or control traffic ever passes through STUN servers.
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.miwifi.com:3478",
     "stun.chat.bilibili.com:3478",
     "stun.qq.com:3478",
+    "turn.cloudflare.com:3478",
     "stun.cloudflare.com:3478",
+    "fwa.lifesizecloud.com:3478",
+    "global.turn.twilio.com:3478",
+    "stun.hot-chilli.net:3478",
 ];
 
 pub fn random_tx_id() -> [u8; 12] {
@@ -149,8 +161,173 @@ fn is_usable_reflexive_addr(addr: SocketAddr) -> bool {
     addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_loopback()
 }
 
-/// Resolve configured STUN servers (or built-in defaults when empty) to IPv4 socket addresses.
+fn parse_host_port(entry: &str) -> Option<(String, u16)> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some((sa.ip().to_string(), sa.port()));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once("]:")?;
+        let port = after.parse::<u16>().ok()?;
+        return Some((host.to_string(), port));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Synchronously resolve domestic STUN servers to real IPv4 `SocketAddr`s directly over the
+/// physical interface so `easytier-core` under a proxy TUN never probes overseas STUN servers
+/// through a proxy exit node (which causes false Symmetric NAT classification).
+pub fn resolve_domestic_stun_servers_physical_v4_sync(
+    per_host_timeout: std::time::Duration,
+) -> Vec<SocketAddr> {
+    let custom: Vec<String> = DOMESTIC_STUN_SERVERS.iter().map(|s| (*s).to_string()).collect();
+    resolve_stun_servers_physical_v4_sync(&custom, per_host_timeout)
+}
+
+/// Synchronously resolve STUN server entries to real IPv4 `SocketAddr`s directly over the physical
+/// interface (bypassing proxy TUN Fake-IP DNS `198.18.0.0/15`).
+pub fn resolve_stun_servers_physical_v4_sync(
+    custom_servers: &[String],
+    per_host_timeout: std::time::Duration,
+) -> Vec<SocketAddr> {
+    let raw_list: Vec<&str> = if custom_servers.is_empty() {
+        DEFAULT_STUN_SERVERS.to_vec()
+    } else {
+        custom_servers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw_list {
+        let Some((host, port)) = parse_host_port(entry) else {
+            continue;
+        };
+        for ip in fluxdesk_platform::resolve_ipv4_direct_via_physical_if(&host, per_host_timeout) {
+            let sa = SocketAddr::new(IpAddr::V4(ip), port);
+            if seen.insert(sa) {
+                out.push(sa);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Resolve configured STUN servers (or built-in defaults when empty) to real IPv4 socket addresses.
+/// When a proxy TUN is active or system DNS returns Fake-IP (`198.18.0.0/15`), falls back to
+/// direct physical-interface DNS so STUN probes never route through proxy tunnels.
 pub async fn resolve_stun_servers(custom_servers: &[String]) -> Vec<SocketAddr> {
+    if fluxdesk_platform::is_proxy_tun_active() {
+        let owned: Vec<String> = custom_servers.to_vec();
+        if let Ok(addrs) = tokio::task::spawn_blocking(move || {
+            resolve_stun_servers_physical_v4_sync(&owned, std::time::Duration::from_millis(600))
+        })
+        .await
+        {
+            if !addrs.is_empty() {
+                return addrs;
+            }
+        }
+    }
+
+    let raw_list: Vec<&str> = if custom_servers.is_empty() {
+        DEFAULT_STUN_SERVERS.to_vec()
+    } else {
+        custom_servers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut saw_fake_ip = false;
+    for entry in &raw_list {
+        if let Ok(Ok(addrs)) =
+            tokio::time::timeout(std::time::Duration::from_millis(600), lookup_host(*entry)).await
+        {
+            for sa in addrs {
+                if let IpAddr::V4(v4) = sa.ip() {
+                    if fluxdesk_platform::is_proxy_tun_ipv4(v4) {
+                        saw_fake_ip = true;
+                        continue;
+                    }
+                    if seen.insert(sa) {
+                        out.push(sa);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if out.is_empty() && saw_fake_ip {
+        let owned: Vec<String> = custom_servers.to_vec();
+        if let Ok(addrs) = tokio::task::spawn_blocking(move || {
+            resolve_stun_servers_physical_v4_sync(&owned, std::time::Duration::from_millis(600))
+        })
+        .await
+        {
+            return addrs;
+        }
+    }
+    out
+}
+
+/// Resolve configured STUN servers (or built-in defaults) to globally routable IPv6 socket addresses.
+pub async fn resolve_stun_servers_v6(custom_servers: &[String]) -> Vec<SocketAddr> {
+    if fluxdesk_platform::is_proxy_tun_active() {
+        let owned: Vec<String> = custom_servers.to_vec();
+        if let Ok(addrs) = tokio::task::spawn_blocking(move || {
+            let raw_list: Vec<&str> = if owned.is_empty() {
+                DEFAULT_STUN_SERVERS.to_vec()
+            } else {
+                owned
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for entry in raw_list {
+                let Some((host, port)) = parse_host_port(entry) else {
+                    continue;
+                };
+                for ip in fluxdesk_platform::resolve_ipv6_direct_via_physical_if(
+                    &host,
+                    std::time::Duration::from_millis(600),
+                ) {
+                    let sa = SocketAddr::new(IpAddr::V6(ip), port);
+                    if seen.insert(sa) {
+                        out.push(sa);
+                        break;
+                    }
+                }
+            }
+            out
+        })
+        .await
+        {
+            if !addrs.is_empty() {
+                return addrs;
+            }
+        }
+    }
+
     let raw_list: Vec<&str> = if custom_servers.is_empty() {
         DEFAULT_STUN_SERVERS.to_vec()
     } else {
@@ -168,14 +345,27 @@ pub async fn resolve_stun_servers(custom_servers: &[String]) -> Vec<SocketAddr> 
             tokio::time::timeout(std::time::Duration::from_millis(600), lookup_host(entry)).await
         {
             for sa in addrs {
-                if sa.is_ipv4() && seen.insert(sa) {
-                    out.push(sa);
-                    break;
+                if let IpAddr::V6(v6) = sa.ip() {
+                    if fluxdesk_platform::is_usable_global_ipv6(v6) && seen.insert(sa) {
+                        out.push(sa);
+                        break;
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Discover all usable globally routable local IPv6 candidates for the given UDP port.
+pub fn local_udp_v6_candidates(local_port: u16) -> Vec<SocketAddr> {
+    if local_port == 0 {
+        return Vec::new();
+    }
+    fluxdesk_platform::local_global_ipv6_addresses()
+        .into_iter()
+        .map(|v6| SocketAddr::new(IpAddr::V6(v6), local_port))
+        .collect()
 }
 
 /// Discover all usable local LAN IPv4 candidates for the given UDP port, filtering out

@@ -7,12 +7,13 @@ pub mod ports;
 
 pub use datagram::{
     AudioDatagram, FastNackDatagram, FastPliDatagram, MEDIA_DATAGRAM_HEADER_LEN,
-    MediaDatagramHeader, MediaDatagramType, TwccFeedbackDatagram, decode_audio_datagram,
-    decode_fast_nack_datagram, decode_fast_pli_datagram, decode_mouse_abs_datagram,
-    decode_mouse_rel_datagram, decode_twcc_feedback_datagram, encode_audio_datagram,
-    encode_fast_nack_datagram, encode_fast_pli_datagram, encode_media_hello,
-    encode_media_hello_ack, encode_media_ping, encode_media_pong, encode_mouse_abs_datagram,
-    encode_mouse_rel_datagram, encode_twcc_feedback_datagram,
+    MediaDatagramHeader, MediaDatagramType, TwccFeedbackDatagram, WIRE_SEND_TS_TICK_US,
+    decode_audio_datagram, decode_fast_nack_datagram, decode_fast_pli_datagram,
+    decode_mouse_abs_datagram, decode_mouse_rel_datagram, decode_twcc_feedback_datagram,
+    encode_audio_datagram, encode_fast_nack_datagram, encode_fast_pli_datagram,
+    encode_media_hello, encode_media_hello_ack, encode_media_ping, encode_media_pong,
+    encode_mouse_abs_datagram, encode_mouse_rel_datagram, encode_twcc_feedback_datagram,
+    encode_wire_send_ts, stamp_transport_seq, stamp_wire_send_ts, wire_send_ts_delta_us,
 };
 pub use discovery_meta::{
     DeviceKind, EASYTIER_HOSTNAME_MAX_CHARS, ParsedEasyTierHostname, device_id_matches_prefix,

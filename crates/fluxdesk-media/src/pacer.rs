@@ -102,7 +102,11 @@ impl MediaPacer {
             self.target_bytes_per_sec = lan_kbps * 1000.0 / 8.0;
             self.max_burst_bytes = 64_000.0;
         } else {
-            let headroom = if self.wan_mode { 1.25 } else { 1.8 };
+            let headroom = if self.wan_mode {
+                if clamped_kbps >= 20_000 { 1.12 } else { 1.22 }
+            } else {
+                1.8
+            };
             self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * headroom;
             self.max_burst_bytes = if self.wan_mode {
                 (self.target_bytes_per_sec * 0.0025).clamp(8_000.0, 16_000.0)
@@ -133,18 +137,29 @@ impl MediaPacer {
     /// - Never drops an already-encoded P-frame out of an active GOP (which would break the
     ///   reference chain of every subsequent P-frame and trigger an IDR storm). Backpressure is
     ///   enforced before encoding via `estimated_video_drain_ms()`.
-    pub fn push_video_frame(&mut self, _frame_id: u32, is_keyframe: bool, shards: Vec<Vec<u8>>) {
+    ///
+    /// Returns the number of video packets dropped or evicted (stale queue clear + cap overflow).
+    pub fn push_video_frame(
+        &mut self,
+        _frame_id: u32,
+        is_keyframe: bool,
+        shards: Vec<Vec<u8>>,
+    ) -> usize {
+        let mut dropped = 0usize;
         if is_keyframe {
+            dropped = dropped.saturating_add(self.video.len());
             self.video.clear();
             self.queued_video_bytes = 0;
         }
         for bytes in shards {
             if self.video.len() >= self.max_video_packets {
-                break;
+                dropped = dropped.saturating_add(1);
+                continue;
             }
             self.queued_video_bytes = self.queued_video_bytes.saturating_add(bytes.len());
             self.video.push_back(bytes);
         }
+        dropped
     }
 
     pub fn clear_video(&mut self) {
@@ -177,6 +192,40 @@ impl MediaPacer {
             self.last_refill = now;
             self.burst_budget_bytes =
                 (self.burst_budget_bytes + dt * self.target_bytes_per_sec).min(self.max_burst_bytes);
+        }
+    }
+
+    /// Pop up to `max_packets` packets eligible for transmission at `now` with their priority tier.
+    pub fn pop_due_batch_prioritized(
+        &mut self,
+        now: Instant,
+        max_packets: usize,
+        out: &mut Vec<(PacerPriority, Vec<u8>)>,
+    ) {
+        out.clear();
+        self.refill(now);
+        while out.len() < max_packets {
+            if let Some(pkt) = self.urgent.pop_front() {
+                out.push((PacerPriority::Urgent, pkt));
+                continue;
+            }
+            if let Some(pkt) = self.retransmit.pop_front() {
+                self.burst_budget_bytes =
+                    (self.burst_budget_bytes - pkt.len() as f64).max(-self.max_burst_bytes);
+                out.push((PacerPriority::Retransmit, pkt));
+                continue;
+            }
+            if self.bypass_pacing || self.burst_budget_bytes >= 0.0 {
+                if let Some(bytes) = self.video.pop_front() {
+                    self.queued_video_bytes = self.queued_video_bytes.saturating_sub(bytes.len());
+                    if !self.bypass_pacing {
+                        self.burst_budget_bytes -= bytes.len() as f64;
+                    }
+                    out.push((PacerPriority::Video, bytes));
+                    continue;
+                }
+            }
+            break;
         }
     }
 
@@ -326,5 +375,24 @@ mod tests {
         }
         assert!(emitted_at_t1 >= 60 && emitted_at_t1 < 100);
         assert!(pacer.video_queue_len() > 350);
+    }
+
+    #[test]
+    fn pacer_reports_dropped_packets_and_tags_prioritized_batch() {
+        let t0 = Instant::now();
+        let mut pacer = MediaPacer::new(20_000, t0);
+        assert_eq!(pacer.push_video_frame(1, false, vec![vec![1u8; 1000]; 4]), 0);
+        // Keyframe evicts the 4 queued stale P-frame packets.
+        assert_eq!(pacer.push_video_frame(2, true, vec![vec![2u8; 1000]; 2]), 4);
+        pacer.push_retransmit(vec![7u8; 1000]);
+        pacer.push_urgent(vec![9u8; 64]);
+
+        let mut batch = Vec::new();
+        pacer.pop_due_batch_prioritized(t0, 8, &mut batch);
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0].0, PacerPriority::Urgent);
+        assert_eq!(batch[1].0, PacerPriority::Retransmit);
+        assert_eq!(batch[2].0, PacerPriority::Video);
+        assert_eq!(batch[3].0, PacerPriority::Video);
     }
 }

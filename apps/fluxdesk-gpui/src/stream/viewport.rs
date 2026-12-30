@@ -82,6 +82,7 @@ pub struct StreamViewport {
     game_mode: bool,
     scale_mode: VideoScaleMode,
     sharpen: bool,
+    srgb_color_space: bool,
     match_client_resolution: bool,
     selected_native_res: bool,
     active_display_id: Option<String>,
@@ -472,6 +473,7 @@ impl StreamViewport {
         let game_mode = meta.game_mode;
         let scale_mode = meta.scale_mode;
         let sharpen = meta.sharpen;
+        let srgb_color_space = meta.srgb_color_space;
         let audio_muted = meta.audio_muted.load(Ordering::Relaxed);
         let clipboard_sync = meta.clipboard_enabled.load(Ordering::Relaxed);
         let manual_pointer_lock = bridge.pointer_lock_manual.load(Ordering::Relaxed);
@@ -534,6 +536,7 @@ impl StreamViewport {
             game_mode,
             scale_mode,
             sharpen,
+            srgb_color_space,
             match_client_resolution,
             selected_native_res,
             active_display_id,
@@ -985,6 +988,13 @@ impl StreamViewport {
         self.persist_device_preset();
     }
 
+    #[cfg(target_os = "macos")]
+    fn toggle_srgb_color_space(&mut self) {
+        self.srgb_color_space = !self.srgb_color_space;
+        self.bridge.set_srgb_color_space(self.srgb_color_space);
+        self.persist_device_preset();
+    }
+
     fn send_ctrl_alt_del(&self) {
         self.bridge.flush_mouse_before_action();
         self.bridge.send_control_cmd(ControlMessage::SendSas);
@@ -1021,6 +1031,7 @@ impl StreamViewport {
         preset.swap_cmd_ctrl = !self.game_mode;
         preset.scale_mode = self.scale_mode;
         preset.sharpen = self.sharpen;
+        preset.srgb_color_space = self.srgb_color_space;
         preset.fullscreen = self.is_fullscreen;
         preset.clipboard_sync = self.clipboard_sync;
         preset.match_client_resolution = self.match_client_resolution;
@@ -1161,7 +1172,11 @@ impl StreamViewport {
         self.bridge.flush_mouse_before_action();
         let (dx, dy) = match event.delta {
             ScrollDelta::Lines(pt) => (pt.x * 120.0, pt.y * 120.0),
-            ScrollDelta::Pixels(pt) => (f32::from(pt.x) * 4.0, f32::from(pt.y) * 4.0),
+            // 120 WHEEL_DELTA ~= 3 lines ~= 48 logical pixels on macOS trackpad/mouse.
+            ScrollDelta::Pixels(pt) => (
+                (f32::from(pt.x) * 2.5).clamp(-600.0, 600.0),
+                (f32::from(pt.y) * 2.5).clamp(-600.0, 600.0),
+            ),
         };
         if dx != 0.0 || dy != 0.0 {
             self.bridge.push_wheel_delta(dx, dy);
@@ -2231,7 +2246,7 @@ impl StreamViewport {
                 }),
             ));
         }
-        col.child(pop_toggle_row(
+        let col = col.child(pop_toggle_row(
             "文字锐利增强",
             "pop-sharpen",
             self.sharpen,
@@ -2239,7 +2254,18 @@ impl StreamViewport {
                 this.toggle_sharpen();
                 cx.notify();
             }),
-        ))
+        ));
+        #[cfg(target_os = "macos")]
+        let col = col.child(pop_toggle_row(
+            "标准 sRGB 色域",
+            "pop-srgb-color",
+            self.srgb_color_space,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_srgb_color_space();
+                cx.notify();
+            }),
+        ));
+        col
     }
 
     fn render_input_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {

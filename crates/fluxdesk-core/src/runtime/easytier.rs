@@ -128,6 +128,31 @@ impl EasyTierSupervisor {
             &format!("tcp://0.0.0.0:{}", cfg.listener_port),
         ]);
 
+        let proxy_tun_active = fluxdesk_platform::is_proxy_tun_active();
+        if proxy_tun_active {
+            cmd.args(["--bind-device", "true"]);
+            if fluxdesk_platform::local_global_ipv6_addresses().is_empty() {
+                // Ignore fake proxy TUN IPv6 interfaces (e.g. fd00:1234:ffff::10) when no real
+                // global IPv6 connectivity exists.
+                cmd.args(["--disable-ipv6", "true"]);
+            }
+            let domestic_stun = crate::mux::stun::resolve_domestic_stun_servers_physical_v4_sync(
+                std::time::Duration::from_millis(500),
+            );
+            if !domestic_stun.is_empty() {
+                cmd.arg("--stun-servers");
+                for sa in &domestic_stun {
+                    cmd.arg(sa.to_string());
+                }
+                info!(
+                    "proxy TUN detected; launching easytier-core with --bind-device true and {} physical-DNS domestic STUN server(s)",
+                    domestic_stun.len()
+                );
+            } else {
+                info!("proxy TUN detected; launching easytier-core with --bind-device true");
+            }
+        }
+
         if let Some(ip) = cfg
             .static_ipv4
             .as_deref()
@@ -140,9 +165,16 @@ impl EasyTierSupervisor {
         }
 
         for peer in cfg.effective_peers() {
-            if !peer.trim().is_empty() {
-                cmd.args(["-p", peer.trim()]);
+            let trimmed = peer.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            let effective_peer = if proxy_tun_active {
+                resolve_peer_uri_via_physical_dns(trimmed)
+            } else {
+                trimmed.to_string()
+            };
+            cmd.args(["-p", &effective_peer]);
         }
 
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
@@ -326,6 +358,33 @@ impl PortForwardBackend for EasyTierSupervisor {
         EasyTierSupervisor::add_port_forward(self, protocol, &bind, dst_addr)?;
         self.active_forwards.insert(key, bind.clone());
         Ok(bind)
+    }
+}
+
+/// If a peer URI (e.g. `tcp://public.easytier.top:11010`) uses a domain name while a proxy TUN
+/// with Fake-IP DNS is active, resolve its real IPv4 directly over the physical interface so
+/// `easytier-core --bind-device true` never attempts to connect to `198.18.0.0/15`.
+fn resolve_peer_uri_via_physical_dns(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_string();
+    };
+    if rest.starts_with('[') {
+        return uri.to_string();
+    }
+    let Some((host, port_str)) = rest.rsplit_once(':') else {
+        return uri.to_string();
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return uri.to_string();
+    }
+    let resolved = fluxdesk_platform::resolve_ipv4_direct_via_physical_if(
+        host,
+        std::time::Duration::from_millis(600),
+    );
+    if let Some(ip) = resolved.first() {
+        format!("{scheme}://{ip}:{port_str}")
+    } else {
+        uri.to_string()
     }
 }
 

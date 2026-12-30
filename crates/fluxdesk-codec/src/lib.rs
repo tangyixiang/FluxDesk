@@ -164,6 +164,9 @@ impl Drop for DecodedVideoFrame {
 
 pub trait VideoEncoder: Send {
     fn backend(&self) -> MediaBackend;
+    fn implementation_name(&self) -> &'static str {
+        backend_cli_name(self.backend())
+    }
     fn codec(&self) -> VideoCodec;
     fn encode(
         &mut self,
@@ -193,6 +196,53 @@ pub trait VideoDecoder: Send {
 pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn VideoEncoder>, MediaError> {
     #[cfg(target_os = "windows")]
     {
+        if config.backend == MediaBackend::FfmpegNvenc
+            && matches!(config.codec, VideoCodec::Hevc | VideoCodec::H264)
+        {
+            match windows::NativeNvencEncoder::new(config.clone()) {
+                Ok(native) => return Ok(Box::new(native)),
+                Err(err) => {
+                    tracing::warn!(
+                        "native NVENC encoder unavailable for {:?} {}x{} ({err}); falling back to FFmpeg NVENC",
+                        config.codec,
+                        config.width,
+                        config.height
+                    );
+                }
+            }
+        }
+        if config.backend == MediaBackend::FfmpegAmf
+            && matches!(config.codec, VideoCodec::Hevc | VideoCodec::H264)
+            && !config.yuv444
+        {
+            match windows::NativeAmfEncoder::new(config.clone()) {
+                Ok(native) => return Ok(Box::new(native)),
+                Err(err) => {
+                    tracing::warn!(
+                        "native AMF encoder unavailable for {:?} {}x{} ({err}); falling back to FFmpeg AMF",
+                        config.codec,
+                        config.width,
+                        config.height
+                    );
+                }
+            }
+        }
+        if config.backend == MediaBackend::FfmpegQsv
+            && matches!(config.codec, VideoCodec::Hevc | VideoCodec::H264)
+            && !config.yuv444
+        {
+            match windows::NativeQsvEncoder::new(config.clone()) {
+                Ok(native) => return Ok(Box::new(native)),
+                Err(err) => {
+                    tracing::warn!(
+                        "native QSV encoder unavailable for {:?} {}x{} ({err}); falling back to FFmpeg QSV",
+                        config.codec,
+                        config.width,
+                        config.height
+                    );
+                }
+            }
+        }
         Ok(Box::new(windows::FfmpegEncoder::new(config)?))
     }
     #[cfg(target_os = "macos")]

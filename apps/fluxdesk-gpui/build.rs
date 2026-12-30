@@ -1,6 +1,9 @@
 use std::env;
 use std::path::PathBuf;
-use std::process::Command;
+
+mod rc_helper {
+    include!("../../packaging/windows/rc_helper.rs");
+}
 
 const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -80,11 +83,11 @@ fn main() {
     let ico_path = manifest_dir.join("../../assets/icons/fluxdesk.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../packaging/windows/rc_helper.rs");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_path = out_dir.join("fluxdesk.manifest");
     let rc_path = out_dir.join("fluxdesk_resources.rc");
-    let res_path = out_dir.join("fluxdesk_resources.res");
 
     std::fs::write(&manifest_path, WINDOWS_MANIFEST).expect("failed to write fluxdesk.manifest");
 
@@ -100,37 +103,5 @@ fn main() {
     rc_content.push_str(VERSION_INFO_RC);
     std::fs::write(&rc_path, rc_content).expect("failed to write fluxdesk_resources.rc");
 
-    let llvm_rc_candidates = [
-        "llvm-rc",
-        "/opt/homebrew/opt/llvm/bin/llvm-rc",
-        "/usr/local/opt/llvm/bin/llvm-rc",
-    ];
-    for compiler in llvm_rc_candidates {
-        let status = Command::new(compiler)
-            .current_dir(&out_dir)
-            .arg("/no-preprocess")
-            .arg("/FO")
-            .arg("fluxdesk_resources.res")
-            .arg("fluxdesk_resources.rc")
-            .status();
-        if matches!(status, Ok(s) if s.success()) && res_path.exists() {
-            println!("cargo:rustc-link-arg-bins={}", res_path.display());
-            return;
-        }
-    }
-
-    for compiler in ["rc.exe", "rc"] {
-        let status = Command::new(compiler)
-            .current_dir(&out_dir)
-            .arg("/fo")
-            .arg("fluxdesk_resources.res")
-            .arg("fluxdesk_resources.rc")
-            .status();
-        if matches!(status, Ok(s) if s.success()) && res_path.exists() {
-            println!("cargo:rustc-link-arg-bins={}", res_path.display());
-            return;
-        }
-    }
-
-    println!("cargo:warning=No Windows resource compiler (llvm-rc/rc.exe) found; skipped embedding Windows resources");
+    rc_helper::compile_windows_resource(&out_dir, "fluxdesk_resources.rc", "fluxdesk_resources.res");
 }

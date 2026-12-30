@@ -224,6 +224,9 @@ fn read_clipboard_payload(
             if prev_file_meta_sig.as_deref() == Some(meta_sig.as_str()) {
                 return (None, Some(meta_sig));
             }
+            if is_recently_applied_staged_batch(&regular_files, prev_hash.as_deref()) {
+                return (None, Some(meta_sig));
+            }
             if let Some((files, batch_hash)) = load_clipboard_files(&regular_files) {
                 if prev_hash.as_deref() != Some(batch_hash.as_str()) {
                     return (
@@ -299,19 +302,14 @@ fn sanitize_file_name(raw: &str) -> String {
         .unwrap_or_else(|| "clipboard_file.bin".to_string())
 }
 
+/// Hash only the clipboard file path list (never live disk size/mtime) so actively growing
+/// files left on the clipboard (such as FluxDesk's own log file) do not trigger an infinite
+/// self-feeding re-sync loop over the TCP control plane.
 fn compute_file_list_meta_sig(paths: &[PathBuf]) -> String {
     let mut hasher = Sha256::new();
     for p in paths {
         hasher.update(p.to_string_lossy().as_bytes());
         hasher.update([0]);
-        if let Ok(meta) = std::fs::metadata(p) {
-            hasher.update(meta.len().to_le_bytes());
-            if let Ok(modified) = meta.modified() {
-                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
-                    hasher.update(dur.as_nanos().to_le_bytes());
-                }
-            }
-        }
     }
     hex::encode(hasher.finalize())
 }
@@ -411,18 +409,39 @@ fn clipboard_staging_root() -> PathBuf {
     std::env::temp_dir().join("fluxdesk_clipboard")
 }
 
-fn stage_clipboard_files(files: &[ClipboardFileEntry], batch_hash: &str) -> std::io::Result<Vec<PathBuf>> {
-    let root = clipboard_staging_root();
+fn staged_batch_dir_name(batch_hash: &str) -> String {
     let short_hash: String = batch_hash
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
         .take(16)
         .collect();
-    let batch_dir_name = if short_hash.is_empty() {
+    if short_hash.is_empty() {
         "batch".to_string()
     } else {
         short_hash
+    }
+}
+
+fn is_recently_applied_staged_batch(paths: &[PathBuf], prev_hash: Option<&str>) -> bool {
+    let Some(hash) = prev_hash else {
+        return false;
     };
+    if paths.is_empty() {
+        return false;
+    }
+    let expected_dir = clipboard_staging_root().join(staged_batch_dir_name(hash));
+    let canonical_expected = std::fs::canonicalize(&expected_dir).unwrap_or(expected_dir);
+    paths.iter().all(|p| {
+        let canonical_p = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        canonical_p
+            .parent()
+            .is_some_and(|parent| parent == canonical_expected)
+    })
+}
+
+fn stage_clipboard_files(files: &[ClipboardFileEntry], batch_hash: &str) -> std::io::Result<Vec<PathBuf>> {
+    let root = clipboard_staging_root();
+    let batch_dir_name = staged_batch_dir_name(batch_hash);
     let batch_dir = root.join(&batch_dir_name);
     std::fs::create_dir_all(&batch_dir)?;
 
@@ -535,6 +554,9 @@ mod tests {
 
         let (_, roundtrip_hash) = load_clipboard_files(&staged).expect("reload staged");
         assert_eq!(roundtrip_hash, batch_hash);
+        assert!(is_recently_applied_staged_batch(&staged, Some(&batch_hash)));
+        assert!(!is_recently_applied_staged_batch(&staged, Some("0000000000000000")));
+        assert!(!is_recently_applied_staged_batch(&[src], Some(&batch_hash)));
 
         let _ = std::fs::remove_dir_all(&tmp);
         if let Some(parent) = staged[0].parent() {

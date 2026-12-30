@@ -103,6 +103,7 @@ impl MouseCoalescer {
 #[derive(Debug)]
 pub struct ScrollCoalescer {
     idle_reset: Duration,
+    min_step: i16,
     accum_x: f32,
     accum_y: f32,
     last_event_at: Option<Instant>,
@@ -110,8 +111,13 @@ pub struct ScrollCoalescer {
 
 impl ScrollCoalescer {
     pub fn new(idle_reset: Duration) -> Self {
+        Self::with_min_step(idle_reset, 1)
+    }
+
+    pub fn with_min_step(idle_reset: Duration, min_step: i16) -> Self {
         Self {
             idle_reset,
+            min_step: min_step.max(1),
             accum_x: 0.0,
             accum_y: 0.0,
             last_event_at: None,
@@ -148,14 +154,16 @@ impl ScrollCoalescer {
         self.accum_y += dy;
         self.last_event_at = Some(now);
 
-        let out_x = self
+        let raw_x = self
             .accum_x
             .trunc()
             .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        let out_y = self
+        let raw_y = self
             .accum_y
             .trunc()
             .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        let out_x = if raw_x.abs() >= self.min_step { raw_x } else { 0 };
+        let out_y = if raw_y.abs() >= self.min_step { raw_y } else { 0 };
         if out_x == 0 && out_y == 0 {
             return None;
         }

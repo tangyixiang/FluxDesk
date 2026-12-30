@@ -21,7 +21,13 @@ pub use desktop::{
     is_secure_desktop_active, send_pipe_json_request, send_pipe_json_request_to, send_sas_native,
 };
 pub use display::{DisplayManager, DisplaySessionGuard, VirtualDisplayHandle};
-pub use network::{is_usable_lan_ipv4, local_ipv4_addresses};
+pub use network::{
+    PhysicalInterfaceInfo, bind_std_udp_to_physical_if, is_proxy_tun_active, is_proxy_tun_ipv4,
+    is_usable_global_ipv6, is_usable_lan_ipv4, is_virtual_interface_name,
+    local_global_ipv6_addresses, local_ipv4_addresses, primary_physical_interface_v4,
+    primary_physical_interface_v6, resolve_ipv4_direct_via_physical_if,
+    resolve_ipv6_direct_via_physical_if,
+};
 pub use paths::{FluxDeskPaths, open_file, reveal_in_file_manager};
 pub use permissions::{
     PermissionCheck, PermissionState, check_permissions, check_permissions_cached,

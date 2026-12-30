@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use fluxdesk_capture::{CapturePixelFormat, CaptureRotation};
+use fluxdesk_capture::{CapturePixelFormat, CaptureRotation, CapturedFrame};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
     D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA,
     D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
     D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
@@ -30,7 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex, IDXGIResource,
 };
 use windows::core::{HRESULT, Interface, PCSTR};
 
@@ -76,7 +77,7 @@ pub struct GpuAdapterInfo {
 /// Target GPU texture layout produced by the single-pass D3D11 Compute Shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreprocessFormat {
-    /// 8-bit 4:2:0 BT.709 Full Range (`DXGI_FORMAT_NV12`).
+    /// 8-bit 4:2:0 BT.709 Limited Range (`16..235`, `DXGI_FORMAT_NV12`).
     #[default]
     Nv12,
     /// 10-bit 4:2:0 HDR ST.2084 PQ (`DXGI_FORMAT_P010`).
@@ -121,16 +122,17 @@ float3 SampleRgb(uint2 outCoord)
     return (isHdr != 0) ? ToneMapReinhard(c.rgb) : c.rgb;
 }
 
-float RgbToYFull709(float3 rgb)
+float RgbToYLimited709(float3 rgb)
 {
-    return saturate(0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
+    float y = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+    return saturate((16.0 / 255.0) + (219.0 / 255.0) * y);
 }
 
-float2 RgbToUvFull709(float3 rgb)
+float2 RgbToUvLimited709(float3 rgb)
 {
-    float u = -0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b + 0.5;
-    float v =  0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b + 0.5;
-    return saturate(float2(u, v));
+    float u = -0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b;
+    float v =  0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b;
+    return saturate(float2(128.0 / 255.0, 128.0 / 255.0) + (224.0 / 255.0) * float2(u, v));
 }
 
 [numthreads(8, 8, 1)]
@@ -145,16 +147,16 @@ void main(uint3 tid : SV_DispatchThreadID)
     float3 rgb01 = SampleRgb(uint2(base.x, min(base.y + 1, outHeight - 1)));
     float3 rgb11 = SampleRgb(uint2(min(base.x + 1, outWidth - 1), min(base.y + 1, outHeight - 1)));
 
-    OutY[base] = RgbToYFull709(rgb00);
+    OutY[base] = RgbToYLimited709(rgb00);
     if (base.x + 1 < outWidth)
-        OutY[uint2(base.x + 1, base.y)] = RgbToYFull709(rgb10);
+        OutY[uint2(base.x + 1, base.y)] = RgbToYLimited709(rgb10);
     if (base.y + 1 < outHeight)
-        OutY[uint2(base.x, base.y + 1)] = RgbToYFull709(rgb01);
+        OutY[uint2(base.x, base.y + 1)] = RgbToYLimited709(rgb01);
     if (base.x + 1 < outWidth && base.y + 1 < outHeight)
-        OutY[uint2(base.x + 1, base.y + 1)] = RgbToYFull709(rgb11);
+        OutY[uint2(base.x + 1, base.y + 1)] = RgbToYLimited709(rgb11);
 
     float3 avg = 0.25 * (rgb00 + rgb10 + rgb01 + rgb11);
-    OutUV[tid.xy] = RgbToUvFull709(avg);
+    OutUV[tid.xy] = RgbToUvLimited709(avg);
 }
 "#;
 
@@ -956,7 +958,7 @@ fn readback_d3d11_nv12_with_staging(
     }
 }
 
-/// CPU BT.709 Full-Range BGRA8 -> tight NV12 converter for software encoders (`OpenH264`/`VP9`).
+/// CPU BT.709 Limited-Range (16..235) BGRA8 -> tight NV12 converter for software encoders (`OpenH264`/`VP9`).
 pub fn bgra_to_nv12_cpu(
     width: u32,
     height: u32,
@@ -982,7 +984,8 @@ pub fn bgra_to_nv12_cpu(
             let b = p[0] as f32;
             let g = p[1] as f32;
             let r = p[2] as f32;
-            let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 255.0);
+            let y_full = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let y = (16.0 + (219.0 / 255.0) * y_full).clamp(16.0, 235.0);
             dst_y[col] = y.round() as u8;
         }
     }
@@ -999,8 +1002,10 @@ pub fn bgra_to_nv12_cpu(
                 * (r0[i0 + 1] as f32 + r0[i1 + 1] as f32 + r1[i0 + 1] as f32 + r1[i1 + 1] as f32);
             let r = 0.25
                 * (r0[i0 + 2] as f32 + r0[i1 + 2] as f32 + r1[i0 + 2] as f32 + r1[i1 + 2] as f32);
-            let u = (-0.114572 * r - 0.385428 * g + 0.5 * b + 128.0).clamp(0.0, 255.0);
-            let v = (0.5 * r - 0.454153 * g - 0.045847 * b + 128.0).clamp(0.0, 255.0);
+            let u_full = -0.114572 * r - 0.385428 * g + 0.5 * b;
+            let v_full = 0.5 * r - 0.454153 * g - 0.045847 * b;
+            let u = (128.0 + (224.0 / 255.0) * u_full).clamp(16.0, 240.0);
+            let v = (128.0 + (224.0 / 255.0) * v_full).clamp(16.0, 240.0);
             dst_uv[ccol * 2] = u.round() as u8;
             dst_uv[ccol * 2 + 1] = v.round() as u8;
         }
@@ -1181,6 +1186,178 @@ fn create_target_slot(
         uav_y: uav_y.context("missing Y UAV")?,
         uav_uv,
     })
+}
+
+/// Shared GPU capture-to-encoder input pipeline reused by Native AMF, Native NVENC, and FFmpeg
+/// hardware encoders. Owns the vendor-pinned `ID3D11Device`, 8-slot `D3D11Preprocessor` ring,
+/// opened DXGI shared-texture cache, and hybrid-GPU `CrossAdapterBridge`.
+pub struct D3D11EncodeInput {
+    device: ID3D11Device,
+    context: Option<ID3D11DeviceContext>,
+    preprocess: Option<D3D11Preprocessor>,
+    cached_shared_src: [Option<(usize, ID3D11Texture2D)>; 3],
+    cached_shared_next: usize,
+    cross_adapter_bridge: Option<CrossAdapterBridge>,
+    width: u32,
+    height: u32,
+    allow_direct_bgra: bool,
+}
+
+impl D3D11EncodeInput {
+    pub fn new(
+        preferred_vendor: Option<u32>,
+        width: u32,
+        height: u32,
+        format: PreprocessFormat,
+        allow_direct_bgra: bool,
+    ) -> Result<Self> {
+        let aligned_w = (width.max(2) + 1) & !1;
+        let aligned_h = (height.max(2) + 1) & !1;
+        let (device, context) = create_video_d3d11_device_for_vendor(preferred_vendor)?;
+        let preprocess = D3D11Preprocessor::new(
+            device.clone(),
+            context.clone(),
+            aligned_w,
+            aligned_h,
+            format,
+        )
+        .context("D3D11Preprocessor init failed")?;
+        Ok(Self {
+            device,
+            context: Some(context),
+            preprocess: Some(preprocess),
+            cached_shared_src: [None, None, None],
+            cached_shared_next: 0,
+            cross_adapter_bridge: None,
+            width: aligned_w,
+            height: aligned_h,
+            allow_direct_bgra,
+        })
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// Convert a captured frame into an encoder-ready D3D11 texture on this device, returning
+    /// `(texture, convert_us, optional_keyed_mutex_guard)`.
+    pub fn prepare(
+        &mut self,
+        frame: &CapturedFrame,
+    ) -> Result<(ID3D11Texture2D, u32, Option<KeyedMutexGuard>)> {
+        let (gpu_tex, format, rotation) = match frame {
+            CapturedFrame::D3D11(d3d) => {
+                let shared_tex =
+                    self.open_or_reuse_shared_texture(&d3d.texture, &d3d.device, &d3d.context)?;
+                (shared_tex, d3d.format, d3d.rotation)
+            }
+            CapturedFrame::CpuBuffer {
+                width,
+                height,
+                stride,
+                format: CapturePixelFormat::Bgra8Unorm,
+                rotation,
+                data,
+                ..
+            } => {
+                let tex = upload_bgra_texture(&self.device, *width, *height, *stride, data)?;
+                (tex, CapturePixelFormat::Bgra8Unorm, *rotation)
+            }
+            CapturedFrame::CpuBuffer { .. } | CapturedFrame::GpuHandle { .. } => {
+                bail!("hardware encoder expects D3D11 or BGRA8 CpuBuffer frame");
+            }
+        };
+
+        if self.allow_direct_bgra
+            && format == CapturePixelFormat::Bgra8Unorm
+            && rotation == CaptureRotation::Identity
+        {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { gpu_tex.GetDesc(&mut desc) };
+            if desc.Width == self.width && desc.Height == self.height {
+                let km = lock_shared_texture(&gpu_tex, 100)
+                    .context("shared texture sync failed")?;
+                return Ok((gpu_tex, 0, Some(km)));
+            }
+        }
+
+        let pre = self
+            .preprocess
+            .as_mut()
+            .context("missing D3D11Preprocessor")?;
+        let (enc_tex, convert_us) = pre
+            .process(&gpu_tex, format, rotation)
+            .context("D3D11 preprocess failed")?;
+        Ok((enc_tex, convert_us, None))
+    }
+
+    fn open_or_reuse_shared_texture(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        src_dev: &ID3D11Device,
+        src_ctx: &ID3D11DeviceContext,
+    ) -> Result<ID3D11Texture2D> {
+        let enc_ctx = self
+            .context
+            .as_ref()
+            .context("missing encoder D3D11DeviceContext")?;
+        if src_dev.as_raw() == self.device.as_raw() {
+            return Ok(src_tex.clone());
+        }
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut desc) };
+        let share_mask =
+            (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
+        if (desc.MiscFlags & share_mask) != 0 {
+            let raw_key = src_tex.as_raw() as usize;
+            for entry in self.cached_shared_src.iter().flatten() {
+                if entry.0 == raw_key {
+                    return Ok(entry.1.clone());
+                }
+            }
+
+            if let Ok(dxgi_res) = src_tex.cast::<IDXGIResource>() {
+                if let Ok(shared_handle) = unsafe { dxgi_res.GetSharedHandle() } {
+                    let mut opened: Option<ID3D11Texture2D> = None;
+                    if unsafe { self.device.OpenSharedResource(shared_handle, &mut opened) }.is_ok()
+                    {
+                        if let Some(tex) = opened {
+                            let slot = self.cached_shared_next % self.cached_shared_src.len();
+                            self.cached_shared_next = self.cached_shared_next.wrapping_add(1);
+                            self.cached_shared_src[slot] = Some((raw_key, tex.clone()));
+                            return Ok(tex);
+                        }
+                    }
+                }
+            }
+        }
+
+        CrossAdapterBridge::transfer(
+            &mut self.cross_adapter_bridge,
+            src_dev,
+            src_ctx,
+            src_tex,
+            &self.device,
+            enc_ctx,
+        )
+        .context("cross-adapter texture transfer failed")
+    }
+}
+
+impl Drop for D3D11EncodeInput {
+    fn drop(&mut self) {
+        self.cached_shared_src = [None, None, None];
+        self.cached_shared_next = 0;
+        self.cross_adapter_bridge = None;
+        self.preprocess = None;
+        if let Some(ctx) = self.context.take() {
+            unsafe {
+                ctx.Flush();
+            }
+            drop(ctx);
+        }
+    }
 }
 
 #[cfg(test)]

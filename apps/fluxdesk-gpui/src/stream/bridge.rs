@@ -30,6 +30,7 @@ pub struct ActiveStreamMeta {
     pub game_mode: bool,
     pub scale_mode: VideoScaleMode,
     pub sharpen: bool,
+    pub srgb_color_space: bool,
     pub route_label: String,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -70,6 +71,8 @@ pub struct StreamBridge {
     cached_client_h: AtomicU32,
     scale_mode: AtomicU8,
     sharpen: AtomicBool,
+    srgb_color_space: AtomicBool,
+    gamma_22_to_srgb: AtomicBool,
     screenshot_pending: AtomicBool,
     screenshot_target: Mutex<Option<PathBuf>>,
     screenshot_result: Mutex<Option<Result<PathBuf, String>>>,
@@ -88,9 +91,10 @@ impl StreamBridge {
             renderer_init_error: Mutex::new(None),
             cursor_shape: Mutex::new(None),
             coalescer: Mutex::new(MouseCoalescer::new(std::time::Duration::from_millis(3))),
-            scroll_coalescer: Mutex::new(ScrollCoalescer::new(std::time::Duration::from_millis(
-                150,
-            ))),
+            scroll_coalescer: Mutex::new(ScrollCoalescer::with_min_step(
+                std::time::Duration::from_millis(150),
+                15,
+            )),
             meta: Mutex::new(None),
             overlay_rects: Mutex::new(Vec::new()),
             cursor_seq: AtomicU64::new(0),
@@ -114,6 +118,8 @@ impl StreamBridge {
             cached_client_h: AtomicU32::new(0),
             scale_mode: AtomicU8::new(VideoScaleMode::Contain.to_u8()),
             sharpen: AtomicBool::new(true),
+            srgb_color_space: AtomicBool::new(false),
+            gamma_22_to_srgb: AtomicBool::new(false),
             screenshot_pending: AtomicBool::new(false),
             screenshot_target: Mutex::new(None),
             screenshot_result: Mutex::new(None),
@@ -131,6 +137,17 @@ impl StreamBridge {
             self.game_mode.store(m.game_mode, Ordering::Relaxed);
             self.scale_mode.store(m.scale_mode.to_u8(), Ordering::Relaxed);
             self.sharpen.store(m.sharpen, Ordering::Relaxed);
+            self.srgb_color_space
+                .store(m.srgb_color_space, Ordering::Relaxed);
+            let apply_gamma_22 = m.remote_os != OsKind::MacOs;
+            self.gamma_22_to_srgb
+                .store(apply_gamma_22, Ordering::Relaxed);
+            if let Ok(mut g) = self.video_renderer.lock() {
+                if let Some(r) = g.as_mut() {
+                    r.set_srgb_color_space(m.srgb_color_space);
+                    r.set_gamma_22_to_srgb(apply_gamma_22);
+                }
+            }
             self.remote_cursor_hidden.store(false, Ordering::Relaxed);
             self.pointer_lock_manual.store(false, Ordering::Relaxed);
             self.native_host_w.store(m.negotiated.capture_width, Ordering::Relaxed);
@@ -176,6 +193,8 @@ impl StreamBridge {
     pub fn attach_renderer(&self, mut renderer: NativeVideoRenderer) {
         renderer.set_scale_mode(self.scale_mode());
         renderer.set_sharpen(self.sharpen());
+        renderer.set_srgb_color_space(self.srgb_color_space());
+        renderer.set_gamma_22_to_srgb(self.gamma_22_to_srgb());
         if let Ok(mut g) = self.renderer_init_error.lock() {
             *g = None;
         }
@@ -195,6 +214,24 @@ impl StreamBridge {
                 r.set_sharpen(enabled);
             }
         }
+    }
+
+    pub fn srgb_color_space(&self) -> bool {
+        self.srgb_color_space.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_srgb_color_space(&self, enabled: bool) {
+        self.srgb_color_space.store(enabled, Ordering::Relaxed);
+        if let Ok(mut g) = self.video_renderer.lock() {
+            if let Some(r) = g.as_mut() {
+                r.set_srgb_color_space(enabled);
+            }
+        }
+    }
+
+    pub fn gamma_22_to_srgb(&self) -> bool {
+        self.gamma_22_to_srgb.load(Ordering::Relaxed)
     }
 
     pub fn scale_mode(&self) -> VideoScaleMode {
@@ -314,6 +351,20 @@ impl StreamBridge {
         self.screenshot_result.lock().ok().and_then(|mut g| g.take())
     }
 
+    fn sync_render_latency_to_hud(&self, render_us: u32) {
+        self.render_us_ema.store(render_us, Ordering::Relaxed);
+        if render_us == 0 {
+            return;
+        }
+        if let Ok(meta_guard) = self.meta.try_lock() {
+            if let Some(meta) = meta_guard.as_ref() {
+                if let Ok(mut hud) = meta.hud_stats.try_lock() {
+                    hud.local_render_us = render_us;
+                }
+            }
+        }
+    }
+
     /// Directly render decoded video frames onto the native video swapchain/layer.
     pub fn emit_frame(&self, frame: &DecodedVideoFrame) -> anyhow::Result<()> {
         if self.screenshot_pending.swap(false, Ordering::AcqRel) {
@@ -335,8 +386,7 @@ impl StreamBridge {
                     self.cached_video_w.store(vw, Ordering::Relaxed);
                     self.cached_video_h.store(vh, Ordering::Relaxed);
                 }
-                self.render_us_ema
-                    .store(renderer.render_p50_us(), Ordering::Relaxed);
+                self.sync_render_latency_to_hud(renderer.render_p50_us());
                 return Ok(());
             }
         }
@@ -521,5 +571,75 @@ mod tests {
         };
         let err = bridge.emit_frame(&frame).expect_err("expected render error");
         assert!(err.to_string().contains("simulated swapchain init failure"));
+    }
+
+    #[test]
+    fn sync_render_latency_updates_live_hud_stats() {
+        let bridge = StreamBridge::new();
+        let hud_stats = Arc::new(Mutex::new(LiveStreamHudStats::default()));
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let (ctrl_cmd_tx, _ctrl_cmd_rx) = mpsc::unbounded_channel();
+        let profile = StreamProfile {
+            codec: fluxdesk_proto::VideoCodec::Hevc,
+            host_backend: fluxdesk_proto::MediaBackend::FfmpegNvenc,
+            client_backend: fluxdesk_proto::MediaBackend::MacosVt,
+            capture_width: 1920,
+            capture_height: 1080,
+            encode_width: 1920,
+            encode_height: 1080,
+            fps: 60,
+            bitrate_kbps: 15_000,
+            tier_index: 0,
+            host_dpi_scale_pct: 100,
+            hdr: false,
+            yuv444: false,
+            audio_opus_frame_ms: 5,
+            mtu: 1320,
+        };
+        let (_ui_tx, ui_state) = watch::channel(StreamUiState::initial(
+            fluxdesk_core::StreamPhase::Streaming,
+            1,
+            1,
+            &profile,
+        ));
+        let device = DeviceSnapshot {
+            device_id: "peer-1".to_string(),
+            hostname: "host".to_string(),
+            os: OsKind::Windows,
+            device_kind: fluxdesk_proto::DeviceKind::Desktop,
+            route: fluxdesk_core::RouteKind::LanDirect,
+            lan_ipv4: Some("192.168.1.2".to_string()),
+            virtual_ipv4: None,
+            lat_ms: Some(1.0),
+            loss_rate: None,
+            service_port: 17900,
+            host_enabled: true,
+        };
+        bridge.set_active_meta(Some(ActiveStreamMeta {
+            session_id: "sess-1".to_string(),
+            device,
+            negotiated: profile,
+            remote_os: OsKind::Windows,
+            remote_displays: Vec::new(),
+            remote_virtual_display_supported: false,
+            remote_privacy_supported: false,
+            remote_display_match_supported: false,
+            supports_yuv444: false,
+            game_mode: false,
+            scale_mode: VideoScaleMode::Contain,
+            sharpen: true,
+            srgb_color_space: false,
+            route_label: "LAN".to_string(),
+            input_tx,
+            ctrl_cmd_tx,
+            hud_stats: Arc::clone(&hud_stats),
+            ui_state,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            clipboard_enabled: Arc::new(AtomicBool::new(true)),
+        }));
+
+        bridge.sync_render_latency_to_hud(2_450);
+        assert_eq!(bridge.render_us_ema.load(Ordering::Relaxed), 2_450);
+        assert_eq!(hud_stats.lock().unwrap().local_render_us, 2_450);
     }
 }

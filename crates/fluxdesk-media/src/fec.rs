@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use reed_solomon_turbo::ReedSolomon;
 
 /// Compute dynamic FEC parity shard count `m` for `k` data shards in a single RS block.
-/// - Keyframes always attach at least 25% parity (`m >= 2` when `k >= 2`).
+/// - Keyframes always attach parity (`>= 25%` default, or `15%` on clean low-RTT direct P2P).
 /// - WAN paths (`is_wan == true`) always attach at least 1 parity shard even on 1-3 shard P-frames
 ///   so single random UDP packet drops recover in 0 ms without triggering an IDR storm.
 /// - Clean LAN (`!is_wan && loss_rate < 0.2% && k < 24`) skips FEC on small P-frames for 0% overhead.
@@ -14,6 +14,19 @@ pub fn compute_parity_shards(
     loss_rate: f32,
     is_wan: bool,
 ) -> u16 {
+    compute_parity_shards_for_rtt(data_shards, is_keyframe, loss_rate, is_wan, 0.0)
+}
+
+/// RTT-aware variant of [`compute_parity_shards`] that trims baseline WAN FEC overhead on
+/// clean low-RTT direct P2P paths (`0 < rtt_ms <= 30`, `loss < 0.5%`) where selective NACK
+/// recovers rare bursts in ~15 ms, reducing large-keyframe shard bursts and uplink overhead.
+pub fn compute_parity_shards_for_rtt(
+    data_shards: u16,
+    is_keyframe: bool,
+    loss_rate: f32,
+    is_wan: bool,
+    rtt_ms: f32,
+) -> u16 {
     if data_shards == 0 {
         return 0;
     }
@@ -22,10 +35,19 @@ pub fn compute_parity_shards(
         return 0;
     }
 
-    let base_overhead = if is_wan { 0.12 } else { 0.05 };
+    let clean_low_rtt_wan =
+        is_wan && rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms <= 30.0 && clean_loss < 0.005;
+    let base_overhead = if clean_low_rtt_wan {
+        0.06
+    } else if is_wan {
+        0.12
+    } else {
+        0.05
+    };
     let mut ratio = (clean_loss * 2.2 + base_overhead).min(0.50);
     if is_keyframe {
-        ratio = ratio.max(0.25);
+        let idr_floor = if clean_low_rtt_wan { 0.15 } else { 0.25 };
+        ratio = ratio.max(idr_floor);
     }
 
     let mut desired = (f32::from(data_shards) * ratio).ceil() as u16;
@@ -130,6 +152,19 @@ mod tests {
         assert!(compute_parity_shards(2, false, 0.0, true) >= 1);
         assert!(compute_parity_shards(20, true, 0.0, false) >= 5);
         assert!(compute_parity_shards(20, false, 0.05, true) >= 5);
+
+        // Clean low-RTT direct P2P trims steady-state WAN overhead while keeping single-drop parity.
+        let clean_p = compute_parity_shards_for_rtt(96, false, 0.0, true, 14.0);
+        let default_p = compute_parity_shards(96, false, 0.0, true);
+        assert!(clean_p >= 1 && clean_p < default_p);
+        let clean_idr = compute_parity_shards_for_rtt(96, true, 0.0, true, 14.0);
+        let default_idr = compute_parity_shards(96, true, 0.0, true);
+        assert!(clean_idr >= 12 && clean_idr < default_idr);
+        // Any real loss immediately restores full WAN protection.
+        assert_eq!(
+            compute_parity_shards_for_rtt(96, false, 0.02, true, 14.0),
+            compute_parity_shards(96, false, 0.02, true)
+        );
     }
 
     #[test]

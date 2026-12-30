@@ -112,8 +112,16 @@ pub fn build_profile_ladder(
     let req_fps = u16::try_from(spec.fps.unwrap_or(60))
         .unwrap_or(60)
         .clamp(15, 240);
+    let wan_start_cap = if u64::from(capture_width) * u64::from(capture_height) >= 2560 * 1440 {
+        16_000
+    } else {
+        12_000
+    };
     let bitrate_kbps = match route {
         RouteKind::EasyTierRelay => spec.bitrate_kbps.clamp(1_000, 12_000),
+        RouteKind::EasyTierP2p | RouteKind::DirectUdpP2p => {
+            spec.bitrate_kbps.clamp(1_000, wan_start_cap)
+        }
         _ => spec.bitrate_kbps.clamp(1_000, 150_000),
     };
     let hdr_supported = spec.hdr && host_caps.media.hdr_supported && client_caps.media.hdr_supported;

@@ -1,6 +1,9 @@
 use std::env;
 use std::path::PathBuf;
-use std::process::Command;
+
+mod rc_helper {
+    include!("../../packaging/windows/rc_helper.rs");
+}
 
 const CLI_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -58,44 +61,15 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../packaging/windows/rc_helper.rs");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_path = out_dir.join("fluxdesk_cli.manifest");
     let rc_path = out_dir.join("fluxdesk_cli.rc");
-    let res_path = out_dir.join("fluxdesk_cli.res");
 
     std::fs::write(&manifest_path, CLI_MANIFEST).expect("failed to write fluxdesk_cli.manifest");
     let rc_content = format!("1 24 \"fluxdesk_cli.manifest\"\n{CLI_VERSION_INFO_RC}");
     std::fs::write(&rc_path, rc_content).expect("failed to write fluxdesk_cli.rc");
 
-    for compiler in [
-        "llvm-rc",
-        "/opt/homebrew/opt/llvm/bin/llvm-rc",
-        "/usr/local/opt/llvm/bin/llvm-rc",
-    ] {
-        let status = Command::new(compiler)
-            .current_dir(&out_dir)
-            .arg("/no-preprocess")
-            .arg("/FO")
-            .arg("fluxdesk_cli.res")
-            .arg("fluxdesk_cli.rc")
-            .status();
-        if matches!(status, Ok(s) if s.success()) && res_path.exists() {
-            println!("cargo:rustc-link-arg-bins={}", res_path.display());
-            return;
-        }
-    }
-
-    for compiler in ["rc.exe", "rc"] {
-        let status = Command::new(compiler)
-            .current_dir(&out_dir)
-            .arg("/fo")
-            .arg("fluxdesk_cli.res")
-            .arg("fluxdesk_cli.rc")
-            .status();
-        if matches!(status, Ok(s) if s.success()) && res_path.exists() {
-            println!("cargo:rustc-link-arg-bins={}", res_path.display());
-            return;
-        }
-    }
+    rc_helper::compile_windows_resource(&out_dir, "fluxdesk_cli.rc", "fluxdesk_cli.res");
 }

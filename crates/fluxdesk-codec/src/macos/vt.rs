@@ -127,6 +127,9 @@ unsafe extern "C" {
 unsafe extern "C" {
     static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
     static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
     static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
@@ -879,6 +882,22 @@ fn create_vt_compression_session(
                 kVTCompressionPropertyKey_YCbCrMatrix,
                 kCVImageBufferYCbCrMatrix_ITU_R_2020 as CFTypeRef,
             );
+        } else {
+            let _ = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_709_2 as CFTypeRef,
+            );
+            let _ = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_TransferFunction,
+                kCVImageBufferTransferFunction_ITU_R_709_2 as CFTypeRef,
+            );
+            let _ = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2 as CFTypeRef,
+            );
         }
 
         apply_vt_rate_control(session, config.bitrate_kbps, config.fps);
@@ -923,9 +942,10 @@ fn apply_vt_rate_control(session: VTCompressionSessionRef, bitrate_kbps: u32, fp
         );
         CFRelease(cf_fps);
 
-        // Allow 2.0x short-term burst headroom over AverageBitRate so rapid desktop scrolling
-        // does not trip VideoToolbox's hard 1s DataRateLimits frame-drop ceiling.
-        let bytes_cap: f64 = (f64::from(bitrate_kbps) * 1000.0 / 8.0) * 2.0;
+        // Keep 1.5x short-term burst headroom over AverageBitRate so 4K/5K desktop scrolling
+        // does not trip VideoToolbox's hard 1s DataRateLimits frame-drop ceiling while still
+        // bounding IDR / motion UDP burst spikes for Windows and mobile receivers.
+        let bytes_cap: f64 = (f64::from(bitrate_kbps) * 1000.0 / 8.0) * 1.5;
         let window_sec: f64 = 1.0;
         let cf_bytes = CFNumberCreate(
             std::ptr::null(),

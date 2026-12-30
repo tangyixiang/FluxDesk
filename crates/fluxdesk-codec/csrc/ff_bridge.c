@@ -260,16 +260,19 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     ctx->framerate = (AVRational){ fps, 1 };
     ctx->bit_rate = (int64_t)cfg->bitrate_bps;
     ctx->rc_max_rate = (cfg->backend == FF_BACKEND_AMF)
-        ? ((int64_t)cfg->bitrate_bps * 115) / 100
+        ? ((int64_t)cfg->bitrate_bps * 110) / 100
         : ((int64_t)cfg->bitrate_bps * 125) / 100;
     {
-        /* Keep VBV tight (100ms on NVENC, 166ms on AMF, 250ms elsewhere) so 4K keyframes
-           stay bounded and do not spike into 600KB+ UDP bursts. */
-        int64_t vbv_bits = (cfg->backend == FF_BACKEND_NVENC)
-            ? (int64_t)cfg->bitrate_bps / 10
-            : (cfg->backend == FF_BACKEND_AMF)
-                ? (int64_t)cfg->bitrate_bps / 6
-                : (int64_t)cfg->bitrate_bps / 4;
+        /* Keep VBV tight (71ms on AMF, 100ms on NVENC, 125ms on QSV/MF, 250ms on SW) so
+           keyframes stay bounded and do not spike into huge UDP bursts on residential uplinks. */
+        int64_t vbv_bits =
+            (cfg->backend == FF_BACKEND_AMF)
+                ? (int64_t)cfg->bitrate_bps / 14
+                : (cfg->backend == FF_BACKEND_NVENC)
+                    ? (int64_t)cfg->bitrate_bps / 10
+                    : (cfg->backend == FF_BACKEND_QSV || cfg->backend == FF_BACKEND_MF)
+                        ? (int64_t)cfg->bitrate_bps / 8
+                        : (int64_t)cfg->bitrate_bps / 4;
         if (vbv_bits < 262144) {
             vbv_bits = 262144;
         }
@@ -288,7 +291,10 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         ctx->color_primaries = AVCOL_PRI_BT2020;
         ctx->color_trc = AVCOL_TRC_SMPTE2084;
     } else {
-        ctx->color_range = AVCOL_RANGE_JPEG;
+        /* Use BT.709 Limited Range (AVCOL_RANGE_MPEG) for 8-bit 4:2:0 so AMD AMF, NVENC,
+           QSV, MediaFoundation, and Apple VideoToolbox match without driver range mismatches;
+           preserve Full Range only for native NVENC YUV444 BGRA input. */
+        ctx->color_range = cfg->is_yuv444 ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
         ctx->colorspace = AVCOL_SPC_BT709;
         ctx->color_primaries = AVCOL_PRI_BT709;
         ctx->color_trc = AVCOL_TRC_BT709;
@@ -296,11 +302,11 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
 
     double pixels_per_sec = (double)cfg->width * (double)cfg->height * (double)fps;
     double bpp = pixels_per_sec > 0.0 ? ((double)cfg->bitrate_bps / pixels_per_sec) : 0.10;
+    int high_throughput = (pixels_per_sec >= 240000000.0);
 
     switch (cfg->backend) {
     case FF_BACKEND_NVENC:
         if (backend_variant == 0) {
-            int high_throughput = (pixels_per_sec >= 240000000.0);
             int init_qp = (bpp >= 0.22) ? 15 : (bpp >= 0.14) ? 18 : (bpp >= 0.08) ? 22 : 25;
             int max_qp  = (bpp >= 0.22) ? 24 : (bpp >= 0.14) ? 28 : (bpp >= 0.08) ? 32 : 36;
             /* Use single-pass ultra-low-latency tuning to stay strictly within the 16.67ms
@@ -339,7 +345,8 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
     case FF_BACKEND_AMF:
         if (backend_variant == 0) {
             av_opt_set(ctx->priv_data, "usage", "lowlatency", 0);
-            av_opt_set(ctx->priv_data, "quality", (bpp >= 0.14) ? "quality" : "balanced", 0);
+            av_opt_set(ctx->priv_data, "quality",
+                high_throughput ? "speed" : ((bpp >= 0.14) ? "quality" : "balanced"), 0);
             av_opt_set(ctx->priv_data, "rc", "vbr_peak", 0);
         } else {
             av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);
@@ -646,7 +653,7 @@ int ff_enc_encode_d3d11(
 
     enc->frame->pts = alloc_encoder_pts(enc, pts_us);
     enc->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-    enc->frame->color_range = enc->is_p010 ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
+    enc->frame->color_range = (!enc->is_p010 && enc->is_yuv444) ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
     enc->frame->colorspace = enc->is_p010 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
 
     rc = avcodec_send_frame(enc->ctx, enc->frame);
@@ -729,7 +736,7 @@ int ff_enc_encode_nv12(
 
     enc->frame->pts = alloc_encoder_pts(enc, pts_us);
     enc->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-    enc->frame->color_range = AVCOL_RANGE_JPEG;
+    enc->frame->color_range = AVCOL_RANGE_MPEG;
     enc->frame->colorspace = AVCOL_SPC_BT709;
 
     rc = avcodec_send_frame(enc->ctx, enc->frame);
@@ -996,11 +1003,11 @@ int ff_dec_decode(
     out_frame->width = (uint32_t)dec->frame->width;
     out_frame->height = (uint32_t)dec->frame->height;
     out_frame->pts_us = (dec->frame->pts != AV_NOPTS_VALUE) ? dec->frame->pts : pts_us;
-    /* FluxDesk SDR pipelines always encode BT.709 Full Range; encoders like OpenH264/QSV/MF
-       may omit the VUI full_range flag (yielding AVCOL_RANGE_UNSPECIFIED), so only treat
-       frames as limited range when explicitly tagged AVCOL_RANGE_MPEG. */
+    /* Follow H.264/HEVC VUI standard: treat streams as full range only when explicitly tagged
+       AVCOL_RANGE_JPEG (e.g. macOS VT full-range or NVENC YUV444); default to limited range
+       for AVCOL_RANGE_MPEG and AVCOL_RANGE_UNSPECIFIED. */
     out_frame->is_full_range =
-        (dec->frame->color_range != AVCOL_RANGE_MPEG) ? 1 : 0;
+        (dec->frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
 
 #ifdef _WIN32
     if (dec->frame->format == AV_PIX_FMT_D3D11) {

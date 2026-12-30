@@ -200,6 +200,10 @@ pub struct StreamPreset {
     pub fullscreen: bool,
     #[serde(default = "default_true")]
     pub sharpen: bool,
+    /// When true on macOS, clamp the video Metal layer to kCGColorSpaceSRGB instead of passing
+    /// through to the display's native color space (e.g. Display P3).
+    #[serde(default)]
+    pub srgb_color_space: bool,
     /// When true, request the host to match its display resolution to the client viewport for crisp 1:1 pixels.
     #[serde(default = "default_true")]
     pub match_client_resolution: bool,
@@ -222,6 +226,7 @@ impl Default for StreamPreset {
             scale_mode: VideoScaleMode::Contain,
             fullscreen: false,
             sharpen: true,
+            srgb_color_space: false,
             match_client_resolution: true,
         }
     }

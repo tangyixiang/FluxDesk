@@ -86,6 +86,8 @@ unsafe extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    static kCGColorSpaceSRGB: CFStringRef;
+    static kCGDisplayStreamYCbCrMatrix_ITU_R_709_2: CFStringRef;
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
@@ -575,16 +577,12 @@ fn start_sc_stream(
                     (phys_width, phys_height)
                 }
             };
-            let fps = config.target_fps.clamp(15, 240) as i32;
-            let min_interval = CmTime {
-                value: 1,
-                timescale: fps,
-                flags: 1,
-                epoch: 0,
-            };
+            let min_interval = sck_min_frame_interval(config.target_fps);
             let _: () = msg_send![&*sc_cfg, setWidth: actual_w as usize];
             let _: () = msg_send![&*sc_cfg, setHeight: actual_h as usize];
             let _: () = msg_send![&*sc_cfg, setPixelFormat: K_CV_PIXEL_FORMAT_420F];
+            let _: () = msg_send![&*sc_cfg, setColorSpaceName: kCGColorSpaceSRGB];
+            let _: () = msg_send![&*sc_cfg, setColorMatrix: kCGDisplayStreamYCbCrMatrix_ITU_R_709_2];
             let _: () = msg_send![&*sc_cfg, setShowsCursor: Bool::new(!config.capture_cursor_separately)];
             let _: () = msg_send![&*sc_cfg, setQueueDepth: 3isize];
             let _: () = msg_send![&*sc_cfg, setMinimumFrameInterval: min_interval];
@@ -661,6 +659,22 @@ fn start_sc_stream(
     })
 }
 
+/// Compute `SCStreamConfiguration.minimumFrameInterval` with a ~2 ms phase-aliasing slack
+/// (capped at 20% of frame period) so WindowServer VSync callbacks landing slightly early
+/// (e.g. 16.4 ms on a 60 Hz display) are never dropped by ScreenCaptureKit's strict threshold.
+fn sck_min_frame_interval(target_fps: u32) -> CmTime {
+    let fps = u64::from(target_fps.clamp(15, 240));
+    let period_us = 1_000_000 / fps;
+    let slack_us = 2_000u64.min(period_us / 5);
+    let interval_us = period_us.saturating_sub(slack_us).max(1_000);
+    CmTime {
+        value: interval_us as i64,
+        timescale: 1_000_000,
+        flags: 1,
+        epoch: 0,
+    }
+}
+
 fn update_sc_stream_configuration(
     stream: &AnyObject,
     phys_width: u32,
@@ -677,16 +691,12 @@ fn update_sc_stream_configuration(
             let Some(sc_cfg) = sc_cfg else {
                 bail!("failed to initialize SCStreamConfiguration");
             };
-            let fps = config.target_fps.clamp(15, 240) as i32;
-            let min_interval = CmTime {
-                value: 1,
-                timescale: fps,
-                flags: 1,
-                epoch: 0,
-            };
+            let min_interval = sck_min_frame_interval(config.target_fps);
             let _: () = msg_send![&*sc_cfg, setWidth: phys_width as usize];
             let _: () = msg_send![&*sc_cfg, setHeight: phys_height as usize];
             let _: () = msg_send![&*sc_cfg, setPixelFormat: K_CV_PIXEL_FORMAT_420F];
+            let _: () = msg_send![&*sc_cfg, setColorSpaceName: kCGColorSpaceSRGB];
+            let _: () = msg_send![&*sc_cfg, setColorMatrix: kCGDisplayStreamYCbCrMatrix_ITU_R_709_2];
             let _: () = msg_send![&*sc_cfg, setShowsCursor: Bool::new(!config.capture_cursor_separately)];
             let _: () = msg_send![&*sc_cfg, setQueueDepth: 3isize];
             let _: () = msg_send![&*sc_cfg, setMinimumFrameInterval: min_interval];

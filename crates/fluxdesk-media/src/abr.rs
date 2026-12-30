@@ -140,6 +140,11 @@ pub struct AbrController {
     current: AbrDecision,
     zero_loss_since: Option<Instant>,
     last_step_change: Instant,
+    soft_ceiling_kbps: Option<u32>,
+    congestion_hold_until: Option<Instant>,
+    last_probe_at: Option<Instant>,
+    last_backoff_at: Option<Instant>,
+    in_congestion_episode: bool,
     kalman: KalmanDelayFilter,
 }
 
@@ -170,6 +175,11 @@ impl AbrController {
             },
             zero_loss_since: None,
             last_step_change: Instant::now() - Duration::from_secs(10),
+            soft_ceiling_kbps: None,
+            congestion_hold_until: None,
+            last_probe_at: None,
+            last_backoff_at: None,
+            in_congestion_episode: false,
             kalman: KalmanDelayFilter::new(),
         }
     }
@@ -182,11 +192,51 @@ impl AbrController {
         self.max_bitrate_kbps
     }
 
+    pub fn soft_ceiling_kbps(&self) -> Option<u32> {
+        self.soft_ceiling_kbps
+    }
+
     pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
+        let prev_max = self.max_bitrate_kbps;
         self.max_bitrate_kbps = max_kbps.max(self.min_bitrate_kbps);
+        if self.max_bitrate_kbps > prev_max {
+            self.soft_ceiling_kbps = None;
+            self.congestion_hold_until = None;
+        }
         if self.current.bitrate_kbps > self.max_bitrate_kbps {
             self.current.bitrate_kbps = self.max_bitrate_kbps;
         }
+    }
+
+    /// Clear congestion memory learned on a constrained path (e.g. EasyTier Relay) and restore
+    /// live bitrate and floor when the transport hot-upgrades to direct UDP P2P/LAN.
+    pub fn on_path_upgraded(&mut self, target_kbps: u32, min_bitrate_kbps: u32) {
+        self.min_bitrate_kbps = min_bitrate_kbps.clamp(1_500, self.max_bitrate_kbps);
+        self.soft_ceiling_kbps = None;
+        self.congestion_hold_until = None;
+        self.last_probe_at = None;
+        self.last_backoff_at = None;
+        self.zero_loss_since = None;
+        self.in_congestion_episode = false;
+        self.current.bitrate_kbps = target_kbps.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+        self.current.fps = self.base_fps;
+        self.current.resolution_scale_pct = 100;
+    }
+
+    /// Synchronize ABR state after an external congestion backoff (such as a WAN PLI storm)
+    /// and anchor a soft ceiling so ABR does not immediately ramp back into the same uplink wall.
+    pub fn force_backoff_bitrate(&mut self, target_kbps: u32, now: Instant) {
+        let clamped = target_kbps.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+        self.current.bitrate_kbps = clamped;
+        self.soft_ceiling_kbps = Some(
+            self.soft_ceiling_kbps
+                .map_or(clamped, |prev| prev.min(clamped)),
+        );
+        self.congestion_hold_until = Some(now + Duration::from_secs(6));
+        self.last_probe_at = Some(now);
+        self.last_backoff_at = Some(now);
+        self.zero_loss_since = None;
+        self.in_congestion_episode = true;
     }
 
     pub fn estimated_delay_gradient_us(&self) -> f64 {
@@ -224,9 +274,34 @@ impl AbrController {
             } else {
                 0.92
             };
-            let base = self.current.bitrate_kbps.min(headroom_cap);
-            let next_kbps = ((base as f32) * reduction) as u32;
-            self.current.bitrate_kbps = next_kbps.clamp(self.min_bitrate_kbps, headroom_cap);
+            // Prevent Kalman delay-gradient tailing from stacking 8-10 back-to-back -8% cuts
+            // during a single transient jitter spike while preserving rapid response on real loss.
+            let backoff_cooldown = if loss_rate >= 0.04 {
+                Duration::from_millis(280)
+            } else {
+                Duration::from_millis(800)
+            };
+            let cooldown_elapsed = self
+                .last_backoff_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= backoff_cooldown);
+            if cooldown_elapsed {
+                let base = self.current.bitrate_kbps.min(headroom_cap);
+                let next_kbps = ((base as f32) * reduction) as u32;
+                self.current.bitrate_kbps = next_kbps.clamp(self.min_bitrate_kbps, headroom_cap);
+                self.last_backoff_at = Some(now);
+            } else if self.current.bitrate_kbps > headroom_cap {
+                self.current.bitrate_kbps = headroom_cap.max(self.min_bitrate_kbps);
+            }
+            if !self.in_congestion_episode || estimated_link_kbps.is_some() {
+                let anchor = self.current.bitrate_kbps.max(self.min_bitrate_kbps);
+                self.soft_ceiling_kbps = Some(
+                    self.soft_ceiling_kbps
+                        .map_or(anchor, |prev| prev.min(anchor)),
+                );
+            }
+            self.in_congestion_episode = true;
+            self.congestion_hold_until = Some(now + Duration::from_secs(6));
+            self.last_probe_at = Some(now);
 
             let step_cooldown = Duration::from_secs(2);
             if self.current.bitrate_kbps <= self.min_bitrate_kbps + 1_500
@@ -254,11 +329,61 @@ impl AbrController {
         }
 
         if loss_rate < 0.01 && bw_state != BandwidthState::Overusing && self.kalman.estimate_us() < 3_500.0 {
+            self.in_congestion_episode = false;
             let start = *self.zero_loss_since.get_or_insert(now);
             if now.duration_since(start) >= Duration::from_millis(600) {
-                let next_kbps = ((self.current.bitrate_kbps as f32) * 1.15) as u32;
-                self.current.bitrate_kbps = next_kbps.min(headroom_cap);
-                self.zero_loss_since = Some(now);
+                let fast_cap = self
+                    .soft_ceiling_kbps
+                    .map(|c| c.min(headroom_cap))
+                    .unwrap_or(headroom_cap);
+                let hold_clear = self
+                    .congestion_hold_until
+                    .is_none_or(|until| now >= until);
+                let probe_ready = self
+                    .last_probe_at
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(3));
+
+                if self.current.bitrate_kbps < fast_cap {
+                    let raw_next = ((self.current.bitrate_kbps as f32) * 1.15) as u32;
+                    if raw_next >= fast_cap
+                        && self.soft_ceiling_kbps.is_some()
+                        && hold_clear
+                        && probe_ready
+                        && fast_cap < headroom_cap
+                    {
+                        let probed = (((fast_cap as f32) * 1.08).round() as u32)
+                            .max(fast_cap.saturating_add(500))
+                            .min(headroom_cap);
+                        self.current.bitrate_kbps = probed;
+                        self.soft_ceiling_kbps = if probed >= self.max_bitrate_kbps {
+                            None
+                        } else {
+                            Some(probed)
+                        };
+                        self.last_probe_at = Some(now);
+                    } else {
+                        self.current.bitrate_kbps = raw_next.min(fast_cap);
+                    }
+                    self.zero_loss_since = Some(now);
+                } else if let Some(ceiling) = self.soft_ceiling_kbps {
+                    if hold_clear && probe_ready && ceiling < headroom_cap {
+                        let probed = (((ceiling as f32) * 1.08).round() as u32)
+                            .max(ceiling.saturating_add(500))
+                            .min(headroom_cap);
+                        self.current.bitrate_kbps = probed;
+                        self.soft_ceiling_kbps = if probed >= self.max_bitrate_kbps {
+                            None
+                        } else {
+                            Some(probed)
+                        };
+                        self.last_probe_at = Some(now);
+                        self.zero_loss_since = Some(now);
+                    }
+                } else {
+                    let next_kbps = ((self.current.bitrate_kbps as f32) * 1.15) as u32;
+                    self.current.bitrate_kbps = next_kbps.min(headroom_cap);
+                    self.zero_loss_since = Some(now);
+                }
 
                 if now.duration_since(self.last_step_change) >= Duration::from_millis(1_500) {
                     if self.current.resolution_scale_pct < 100 {
@@ -327,5 +452,62 @@ mod tests {
         }
         assert_eq!(decision.fps, 120);
         assert!(decision.bitrate_kbps >= 20_000);
+    }
+
+    #[test]
+    fn pli_backoff_anchors_soft_ceiling_and_probes_gently_without_sawtooth() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::with_floor(25_000, 25_000, 60, 2_000, false);
+        abr.force_backoff_bitrate(16_000, t0);
+        assert_eq!(abr.current().bitrate_kbps, 16_000);
+        assert_eq!(abr.soft_ceiling_kbps(), Some(16_000));
+
+        // During the 6s post-congestion settle window, clean feedback must not slam back to 25 Mbps.
+        let mut t = t0;
+        for _ in 0..10 {
+            t += Duration::from_millis(500);
+            let d = abr.on_feedback(0.0, 0.0, t);
+            assert_eq!(d.bitrate_kbps, 16_000);
+        }
+
+        // After the settle window clears, ABR probes gently (+8% step) rather than jumping to 25 Mbps.
+        t = t0 + Duration::from_secs(7);
+        let d1 = abr.on_feedback(0.0, 0.0, t);
+        assert!(d1.bitrate_kbps > 16_000 && d1.bitrate_kbps <= 18_000, "got {}", d1.bitrate_kbps);
+    }
+
+    #[test]
+    fn delay_only_overusing_applies_backoff_cooldown_instead_of_slashing_every_tick() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::with_floor(16_000, 16_000, 60, 4_000, false);
+
+        // Drive 10 consecutive 200ms ticks (2.0s) of delay-gradient Overusing with 0% loss.
+        // Without a backoff cooldown this multiplied by 0.92 ten times (16000 -> ~6900 kbps).
+        // With an 800ms delay-only cooldown it must make at most 2-3 gentle steps (>= 12 Mbps).
+        let mut decision = abr.current();
+        for step in 1..=10 {
+            decision = abr.on_feedback(0.0, 18_000.0, t0 + Duration::from_millis(step * 200));
+        }
+        assert!(
+            decision.bitrate_kbps < 16_000 && decision.bitrate_kbps >= 12_000,
+            "expected gentle cooled-down backoff on 0% loss delay spike, got {} kbps",
+            decision.bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn on_path_upgraded_clears_relay_soft_ceiling_and_restores_bitrate_and_floor() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::with_floor(4_500, 16_000, 60, 4_500, false);
+        abr.force_backoff_bitrate(4_500, t0);
+        assert_eq!(abr.soft_ceiling_kbps(), Some(4_500));
+
+        abr.on_path_upgraded(16_000, 6_000);
+        assert_eq!(abr.current().bitrate_kbps, 16_000);
+        assert_eq!(abr.soft_ceiling_kbps(), None);
+
+        // New 6 Mbps floor is enforced on subsequent direct P2P backoff.
+        abr.force_backoff_bitrate(3_000, t0 + Duration::from_secs(1));
+        assert_eq!(abr.current().bitrate_kbps, 6_000);
     }
 }

@@ -55,7 +55,7 @@ impl MediaDatagramType {
 /// - `packet_idx`: u16 (`0..k-1` data shards, `k..k+m-1` parity shards within this block)
 /// - `data_shards`: u16 (`k` in this block)
 /// - `parity_shards`: u16 (`m` in this block)
-/// - `reserved2`: u16 (0)
+/// - `reserved2`: u16 (wire-departure timestamp in 100 us ticks, `1..=65535`; `0` = unset/legacy)
 /// - `capture_ts_us`: u32 (sender monotonic capture timestamp in microseconds)
 /// - `transport_seq`: u32 (monotonic per-connection UDP transport sequence number for TWCC)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +163,11 @@ impl MediaDatagramHeader {
         (self.magic_flags & (1 << 5)) != 0
     }
 
+    /// Wire-departure timestamp encoded in `reserved2` (`1..=65535` in 100 us ticks; `0` = unset).
+    pub fn wire_send_ts(&self) -> u16 {
+        self.reserved2
+    }
+
     pub fn encode_into(&self, out: &mut [u8; MEDIA_DATAGRAM_HEADER_LEN]) {
         out[0] = self.magic_flags;
         out[1] = self.block_idx;
@@ -204,6 +209,62 @@ impl MediaDatagramHeader {
             capture_ts_us: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
             transport_seq: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
         })
+    }
+}
+
+/// Tick granularity (microseconds) for the 16-bit wire-departure timestamp stored in `reserved2`.
+pub const WIRE_SEND_TS_TICK_US: u64 = 100;
+const WIRE_SEND_TS_MODULUS: u32 = 65_535;
+
+/// Encode sender monotonic elapsed microseconds into a non-zero 16-bit wire-departure timestamp
+/// (`1..=65535`, 100 us ticks, wrapping cleanly every 6.5535 s; `0` is reserved for unset/legacy).
+pub fn encode_wire_send_ts(elapsed_us: u64) -> u16 {
+    ((elapsed_us / WIRE_SEND_TS_TICK_US) % u64::from(WIRE_SEND_TS_MODULUS)) as u16 + 1
+}
+
+/// Compute forward elapsed microseconds between two non-zero wire-departure timestamps.
+/// Returns `None` if either value is unset (`0`) or the delta appears backwards (> 3.27 s).
+pub fn wire_send_ts_delta_us(prev: u16, cur: u16) -> Option<u32> {
+    if prev == 0 || cur == 0 {
+        return None;
+    }
+    let p = u32::from(prev - 1);
+    let c = u32::from(cur - 1);
+    let diff_ticks = if c >= p {
+        c - p
+    } else {
+        WIRE_SEND_TS_MODULUS - p + c
+    };
+    if diff_ticks > WIRE_SEND_TS_MODULUS / 2 {
+        return None;
+    }
+    Some(diff_ticks * (WIRE_SEND_TS_TICK_US as u32))
+}
+
+/// Stamp a non-zero wire-departure timestamp into bytes `22..24` (`reserved2`) of an encoded
+/// `VideoData` or `VideoFec` datagram right before socket transmission.
+pub fn stamp_wire_send_ts(datagram: &mut [u8], wire_ts: u16) {
+    if datagram.len() >= MEDIA_DATAGRAM_HEADER_LEN
+        && matches!(
+            MediaDatagramType::from_u8(datagram[0]),
+            Some(MediaDatagramType::VideoData | MediaDatagramType::VideoFec)
+        )
+    {
+        datagram[22..24].copy_from_slice(&wire_ts.to_le_bytes());
+    }
+}
+
+/// Stamp a wire-order transport sequence number into bytes `28..32` (`transport_seq`) of an
+/// encoded `VideoData` or `VideoFec` datagram right before socket transmission (`0` marks a
+/// retransmit/untracked packet that `SeqLossTracker` ignores).
+pub fn stamp_transport_seq(datagram: &mut [u8], transport_seq: u32) {
+    if datagram.len() >= MEDIA_DATAGRAM_HEADER_LEN
+        && matches!(
+            MediaDatagramType::from_u8(datagram[0]),
+            Some(MediaDatagramType::VideoData | MediaDatagramType::VideoFec)
+        )
+    {
+        datagram[28..32].copy_from_slice(&transport_seq.to_le_bytes());
     }
 }
 
@@ -672,5 +733,47 @@ mod tests {
             decode_twcc_feedback_datagram(&encode_twcc_feedback_datagram(fb)),
             Some(fb)
         );
+    }
+
+    #[test]
+    fn wire_send_ts_wraps_cleanly_and_stamps_video_datagrams_only() {
+        assert_eq!(encode_wire_send_ts(0), 1);
+        let before_wrap = encode_wire_send_ts(6_553_400);
+        let after_wrap = encode_wire_send_ts(6_553_500);
+        assert_eq!(before_wrap, 65_535);
+        assert_eq!(after_wrap, 1);
+        assert_eq!(wire_send_ts_delta_us(before_wrap, after_wrap), Some(100));
+        assert_eq!(wire_send_ts_delta_us(0, after_wrap), None);
+        assert_eq!(wire_send_ts_delta_us(200, 195), None);
+
+        let hdr = MediaDatagramHeader::new(
+            MediaDatagramType::VideoData,
+            false,
+            true,
+            1,
+            10,
+            0,
+            1,
+            1,
+            500,
+            4,
+            1,
+        );
+        let mut video_pkt = [0u8; MEDIA_DATAGRAM_HEADER_LEN + 4];
+        let hdr_slice: &mut [u8; MEDIA_DATAGRAM_HEADER_LEN] =
+            (&mut video_pkt[..MEDIA_DATAGRAM_HEADER_LEN]).try_into().unwrap();
+        hdr.encode_into(hdr_slice);
+        stamp_wire_send_ts(&mut video_pkt, 12_345);
+        stamp_transport_seq(&mut video_pkt, 77_889);
+        let decoded = MediaDatagramHeader::decode(&video_pkt).unwrap();
+        assert_eq!(decoded.wire_send_ts(), 12_345);
+        assert_eq!(decoded.transport_seq, 77_889);
+
+        let mut audio_pkt = encode_audio_datagram(1, 1, 100, 10, &[1, 2, 3]);
+        stamp_wire_send_ts(&mut audio_pkt, 12_345);
+        stamp_transport_seq(&mut audio_pkt, 77_889);
+        let decoded_audio = MediaDatagramHeader::decode(&audio_pkt).unwrap();
+        assert_eq!(decoded_audio.wire_send_ts(), 0);
+        assert_eq!(decoded_audio.transport_seq, 0);
     }
 }

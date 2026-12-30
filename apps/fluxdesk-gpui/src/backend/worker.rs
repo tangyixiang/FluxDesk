@@ -560,6 +560,7 @@ async fn dispatch_command(
                     let game_mode = !effective_preset.swap_cmd_ctrl;
                     let scale_mode = effective_preset.scale_mode;
                     let sharpen = effective_preset.sharpen;
+                    let srgb_color_space = effective_preset.srgb_color_space;
                     let r = match preset {
                         Some(ref p) => {
                             eng.connect_device_with_preset(&device, p, frame_sink, cursor_sink)
@@ -567,10 +568,10 @@ async fn dispatch_command(
                         }
                         None => eng.connect_device(&device, frame_sink, cursor_sink).await,
                     };
-                    r.map(|s| (s, game_mode, scale_mode, sharpen))
+                    r.map(|s| (s, game_mode, scale_mode, sharpen, srgb_color_space))
                 };
                 match res {
-                    Ok((session, game_mode, scale_mode, sharpen)) => {
+                    Ok((session, game_mode, scale_mode, sharpen, srgb_color_space)) => {
                         let codec = session.negotiated.codec;
                         let w = session.negotiated.encode_width;
                         let h = session.negotiated.encode_height;
@@ -591,6 +592,7 @@ async fn dispatch_command(
                             game_mode,
                             scale_mode,
                             sharpen,
+                            srgb_color_space,
                             route_label: route_label.clone(),
                             input_tx: session.input_tx.clone(),
                             ctrl_cmd_tx: session.ctrl_cmd_tx.clone(),
@@ -870,11 +872,22 @@ fn reconcile_active_stream_routes(
                 continue;
             };
 
-            if matches!(dev.route, RouteKind::EasyTierP2p | RouteKind::EasyTierRelay)
-                && dev.route != sess.endpoint.route
+            let live_media_route = sess
+                .hud_stats
+                .lock()
+                .ok()
+                .and_then(|h| h.route);
+            let effective_route = match live_media_route {
+                Some(RouteKind::DirectUdpP2p) => RouteKind::DirectUdpP2p,
+                _ => dev.route,
+            };
+            if matches!(
+                effective_route,
+                RouteKind::DirectUdpP2p | RouteKind::EasyTierP2p | RouteKind::EasyTierRelay
+            ) && effective_route != sess.endpoint.route
             {
-                sess.update_observed_route(dev.route);
-                updated_route_labels.push((sid.clone(), route_kind_label(dev.route)));
+                sess.update_observed_route(effective_route);
+                updated_route_labels.push((sid.clone(), route_kind_label(effective_route)));
             }
 
             if allow_lan {
@@ -961,6 +974,7 @@ fn reconcile_active_stream_routes(
                     game_mode: prev_game_mode,
                     scale_mode: bridge.scale_mode(),
                     sharpen: bridge.sharpen(),
+                    srgb_color_space: bridge.srgb_color_space(),
                     route_label: new_route_label.clone(),
                     input_tx: new_session.input_tx.clone(),
                     ctrl_cmd_tx: new_session.ctrl_cmd_tx.clone(),
