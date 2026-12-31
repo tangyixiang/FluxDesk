@@ -14,6 +14,7 @@ pub enum ServiceIpcRequest {
     QueryStatus,
     SendSas,
     RestorePhysicalDisplays,
+    StopService,
 }
 
 /// Response returned by Session 0 `FluxDeskService` over the local Named Pipe.
@@ -47,6 +48,7 @@ pub enum HostWorkerIpcRequest {
     DisconnectIncomingHost,
     DisconnectEasyTier,
     ReconnectEasyTier,
+    Shutdown,
 }
 
 /// Response returned by `FluxDeskHostWorker` over `HOST_WORKER_IPC_PIPE_NAME`.
@@ -283,10 +285,20 @@ mod tests {
         let parsed: ServiceIpcRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, req);
 
+        let stop_req = ServiceIpcRequest::StopService;
+        let stop_json = serde_json::to_string(&stop_req).unwrap();
+        let stop_parsed: ServiceIpcRequest = serde_json::from_str(&stop_json).unwrap();
+        assert_eq!(stop_parsed, stop_req);
+
         let worker_req = HostWorkerIpcRequest::ToggleHost { enabled: true };
         let worker_json = serde_json::to_string(&worker_req).unwrap();
         let worker_parsed: HostWorkerIpcRequest = serde_json::from_str(&worker_json).unwrap();
         assert_eq!(worker_parsed, worker_req);
+
+        let shutdown_req = HostWorkerIpcRequest::Shutdown;
+        let shutdown_json = serde_json::to_string(&shutdown_req).unwrap();
+        let shutdown_parsed: HostWorkerIpcRequest = serde_json::from_str(&shutdown_json).unwrap();
+        assert_eq!(shutdown_parsed, shutdown_req);
 
         let worker_resp = HostWorkerIpcResponse {
             ok: true,

@@ -220,23 +220,33 @@ fn main() {
         if let Some(tray) = tray {
             let backend_tray = backend.clone();
             cx.spawn(async move |cx| {
-                // Keep TrayController alive for the full lifetime of the app.
-                let tray_guard = tray;
+                // Keep TrayController alive for the full lifetime of the app until quit.
+                let tray_guard = Some(tray);
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(250))
                         .await;
-                    if let Some(action) = tray_guard.poll_action() {
-                        let backend_for_action = backend_tray.clone();
-                        let _ = cx.update(move |cx| match action {
+                    let action = tray_guard.as_ref().and_then(|t| t.poll_action());
+                    if let Some(action) = action {
+                        match action {
                             TrayAction::ShowWindow => {
-                                open_or_focus_main_window(backend_for_action, true, cx);
+                                let backend_for_action = backend_tray.clone();
+                                let _ = cx.update(move |cx| {
+                                    open_or_focus_main_window(backend_for_action, true, cx);
+                                });
                             }
                             TrayAction::RefreshDevices => {
-                                backend_for_action.send(BackendCommand::Refresh);
+                                backend_tray.send(BackendCommand::Refresh);
                             }
-                            TrayAction::Quit => cx.quit(),
-                        });
+                            TrayAction::Quit => {
+                                drop(tray_guard);
+                                // Complete backend & Windows service shutdown before cx.quit() so
+                                // GPUI's 100ms on_app_quit timeout cannot truncate service teardown.
+                                backend_tray.shutdown().await;
+                                let _ = cx.update(|cx| cx.quit());
+                                break;
+                            }
+                        }
                     }
                 }
             })

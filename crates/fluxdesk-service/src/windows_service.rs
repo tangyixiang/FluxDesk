@@ -13,12 +13,17 @@ use fluxdesk_platform::{
 };
 use tracing::{error, info, warn};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, GetLastError, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityIdentification, SetTokenInformation,
-    TOKEN_ALL_ACCESS, TOKEN_STATISTICS, TokenPrimary, TokenSessionId, TokenStatistics,
+    DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetTokenInformation, PSECURITY_DESCRIPTOR,
+    SecurityIdentification, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_STATISTICS, TokenPrimary,
+    TokenSessionId, TokenStatistics,
 };
+use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -29,14 +34,14 @@ use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WT
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
     CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    RegisterServiceCtrlHandlerExW, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
     SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
     SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_INTERROGATE,
     SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
     SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
-    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-    StartServiceCtrlDispatcherW, StartServiceW,
+    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SetServiceObjectSecurity, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
@@ -49,6 +54,12 @@ pub const WINDOWS_SERVICE_NAME: &str = "FluxDeskService";
 pub const WINDOWS_SERVICE_DISPLAY: &str = "FluxDesk Remote Desktop Host Service";
 pub const WINDOWS_SERVICE_DESC: &str =
     "Runs FluxDesk Session 0 host broker for unattended lock-screen, UAC penetration, and SendSAS.";
+
+/// Service DACL granting SYSTEM/Administrators full control and local Interactive Users (`IU`)
+/// permission to query, start, and stop `FluxDeskService` without UAC prompts when opening or
+/// quitting the desktop application. Configuration modification and deletion remain restricted
+/// to Administrators.
+const SERVICE_DACL_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 
 const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
 
@@ -75,7 +86,15 @@ impl ProjectedWorker {
         unsafe { WaitForSingleObject(self.process, 0) != WAIT_OBJECT_0 }
     }
 
+    fn wait_exit(&self, timeout: Duration) -> bool {
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        unsafe { WaitForSingleObject(self.process, ms) == WAIT_OBJECT_0 }
+    }
+
     fn terminate(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
         unsafe {
             let _ = TerminateProcess(self.process, 0);
             let _ = WaitForSingleObject(self.process, 1_500);
@@ -182,6 +201,7 @@ pub fn install_windows_service(binary_path: &Path) -> Result<()> {
             SERVICE_CONFIG_DESCRIPTION,
             &mut desc as *mut _ as *const c_void,
         );
+        apply_service_dacl(svc);
         if StartServiceW(svc, 0, std::ptr::null()) == 0 {
             let err = GetLastError();
             if err != ERROR_SERVICE_ALREADY_RUNNING {
@@ -230,6 +250,130 @@ pub fn uninstall_windows_service() -> Result<()> {
     }
     info!("uninstalled Windows service {WINDOWS_SERVICE_NAME}");
     Ok(())
+}
+
+/// Start an already-installed `FluxDeskService` instance via Windows SCM.
+/// Works for standard interactive users once the service DACL grants `IU` start permission.
+pub fn start_windows_service() -> Result<()> {
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        bail!(
+            "OpenSCManagerW failed when starting {WINDOWS_SERVICE_NAME} (win32 error {})",
+            unsafe { GetLastError() }
+        );
+    }
+    let svc_name = to_wide(WINDOWS_SERVICE_NAME);
+    let svc = unsafe { OpenServiceW(scm, svc_name.as_ptr(), SERVICE_START | SERVICE_QUERY_STATUS) };
+    if svc.is_null() {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseServiceHandle(scm);
+        }
+        bail!("OpenServiceW(SERVICE_START) failed for {WINDOWS_SERVICE_NAME} (win32 error {err})");
+    }
+    let ok = unsafe { StartServiceW(svc, 0, std::ptr::null()) };
+    let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    if ok == 0 && err != ERROR_SERVICE_ALREADY_RUNNING {
+        bail!("StartServiceW failed for {WINDOWS_SERVICE_NAME} (win32 error {err})");
+    }
+    info!("started Windows service {WINDOWS_SERVICE_NAME}");
+    Ok(())
+}
+
+/// Request Windows SCM to stop `FluxDeskService`.
+pub fn stop_windows_service() -> Result<()> {
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        bail!(
+            "OpenSCManagerW failed when stopping {WINDOWS_SERVICE_NAME} (win32 error {})",
+            unsafe { GetLastError() }
+        );
+    }
+    let svc_name = to_wide(WINDOWS_SERVICE_NAME);
+    let svc = unsafe { OpenServiceW(scm, svc_name.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS) };
+    if svc.is_null() {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseServiceHandle(scm);
+        }
+        bail!("OpenServiceW(SERVICE_STOP) failed for {WINDOWS_SERVICE_NAME} (win32 error {err})");
+    }
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    let query_ok = unsafe { QueryServiceStatus(svc, &mut status) };
+    if query_ok != 0 && status.dwCurrentState == SERVICE_STOPPED {
+        unsafe {
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+        }
+        return Ok(());
+    }
+    let ctrl_ok = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
+    let err = if ctrl_ok == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    if ctrl_ok == 0 {
+        bail!("ControlService(STOP) failed for {WINDOWS_SERVICE_NAME} (win32 error {err})");
+    }
+    info!("requested stop for Windows service {WINDOWS_SERVICE_NAME}");
+    Ok(())
+}
+
+unsafe fn apply_service_dacl(svc: SC_HANDLE) {
+    let sddl_w = to_wide(SERVICE_DACL_SDDL);
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        warn!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for {WINDOWS_SERVICE_NAME} (win32 error {})",
+            unsafe { GetLastError() }
+        );
+        return;
+    }
+    if unsafe { SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd) } == 0 {
+        warn!(
+            "SetServiceObjectSecurity failed for {WINDOWS_SERVICE_NAME} (win32 error {})",
+            unsafe { GetLastError() }
+        );
+    }
+    unsafe {
+        let _ = LocalFree(sd);
+    }
+}
+
+/// Upgrade existing installations' service DACL automatically on service startup under LocalSystem.
+fn ensure_installed_service_dacl() {
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return;
+    }
+    let svc_name = to_wide(WINDOWS_SERVICE_NAME);
+    let svc = unsafe { OpenServiceW(scm, svc_name.as_ptr(), WRITE_DAC) };
+    if !svc.is_null() {
+        unsafe {
+            apply_service_dacl(svc);
+            let _ = CloseServiceHandle(svc);
+        }
+    }
+    unsafe {
+        let _ = CloseServiceHandle(scm);
+    }
 }
 
 /// Query current Windows SCM installation & run state of `FluxDeskService`.
@@ -327,7 +471,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     });
     let _ = SERVICE_STATE.set(Arc::clone(&state));
 
-    // Startup self-check: restore physical monitors if a previous run died during privacy screen.
+    // Startup self-check: ensure service DACL allows interactive start/stop without UAC, and
+    // restore physical monitors if a previous run died during privacy screen.
+    ensure_installed_service_dacl();
     if let Ok(paths) = FluxDeskPaths::discover() {
         let _ = recover_displays_if_sentinel_present(&paths.config_dir);
     }
@@ -374,6 +520,22 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 worker_pid: None,
             },
         },
+        ServiceIpcRequest::StopService => {
+            info!("received trusted IPC StopService request; stopping {WINDOWS_SERVICE_NAME}");
+            report_service_status(
+                state_ipc.status_handle as SERVICE_STATUS_HANDLE,
+                SERVICE_STOP_PENDING,
+                0,
+                5_000,
+            );
+            state_ipc.stop.store(true, Ordering::Relaxed);
+            ServiceIpcResponse {
+                ok: true,
+                message: format!("stopping {WINDOWS_SERVICE_NAME}"),
+                active_session_id: valid_session_opt(state_ipc.active_session_id.load(Ordering::Relaxed)),
+                worker_pid: nonzero_opt(state_ipc.worker_pid.load(Ordering::Relaxed)),
+            }
+        }
     });
 
     report_service_status(handle, SERVICE_RUNNING, 0, 0);
@@ -492,18 +654,30 @@ fn supervise_interactive_worker(state: &Arc<ServiceRuntimeState>) {
             }
         }
 
-        // 400 ms poll interval guarantees worker respawn well within the 3-second acceptance SLA.
-        std::thread::sleep(Duration::from_millis(400));
+        // 400 ms poll interval guarantees worker respawn well within the 3-second acceptance SLA,
+        // while slicing into 100 ms steps keeps STOP response latency crisp.
+        for _ in 0..4 {
+            if state.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     if let Ok(mut guard) = clipboard_agent_slot.lock() {
         guard.take();
     }
-    let _ = crate::ipc::send_host_worker_ipc_request(
-        &crate::ipc::HostWorkerIpcRequest::DisconnectIncomingHost,
-    );
-    std::thread::sleep(Duration::from_millis(80));
+    if crate::ipc::send_host_worker_ipc_request(&crate::ipc::HostWorkerIpcRequest::Shutdown)
+        .is_err()
+    {
+        let _ = crate::ipc::send_host_worker_ipc_request(
+            &crate::ipc::HostWorkerIpcRequest::DisconnectIncomingHost,
+        );
+    }
     if let Ok(mut guard) = worker_slot.lock() {
+        if let Some(worker) = guard.as_ref() {
+            let _ = worker.wait_exit(Duration::from_millis(1_500));
+        }
         guard.take();
     }
     state.worker_pid.store(0, Ordering::Relaxed);

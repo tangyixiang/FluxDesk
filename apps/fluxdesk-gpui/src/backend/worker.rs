@@ -18,7 +18,7 @@ use fluxdesk_platform::ManagedChild;
 #[cfg(target_os = "windows")]
 use fluxdesk_service::{
     HostWorkerIpcRequest, HostWorkerState, query_system_service_status,
-    send_host_worker_ipc_request,
+    send_host_worker_ipc_request, start_system_service, stop_system_service,
 };
 use tokio::sync::{Notify, RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -48,6 +48,7 @@ pub struct BackendHandle {
     pub tx: mpsc::UnboundedSender<BackendCommand>,
     pub stream_bridges: Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
     easytier_slot: EasyTierSlot,
+    shutdown_state: Arc<(AtomicBool, watch::Sender<bool>)>,
 }
 
 impl BackendHandle {
@@ -267,15 +268,53 @@ impl BackendHandle {
                                         stop_easytier_slot(&slot);
                                     }
                                     #[cfg(target_os = "windows")]
-                                    if let Some(mut worker) = _portable_worker.take() {
-                                        let _ = tokio::task::spawn_blocking(|| {
-                                            let _ = send_host_worker_ipc_request(
-                                                &HostWorkerIpcRequest::DisconnectIncomingHost,
-                                            );
-                                        })
-                                        .await;
-                                        tokio::time::sleep(Duration::from_millis(80)).await;
-                                        worker.stop();
+                                    {
+                                        if let Some(mut worker) = _portable_worker.take() {
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                if send_host_worker_ipc_request(
+                                                    &HostWorkerIpcRequest::Shutdown,
+                                                )
+                                                .is_err()
+                                                {
+                                                    let _ = send_host_worker_ipc_request(
+                                                        &HostWorkerIpcRequest::DisconnectIncomingHost,
+                                                    );
+                                                }
+                                                let _ = worker.wait_with_timeout(
+                                                    Duration::from_millis(1_200),
+                                                );
+                                                worker.stop();
+                                            })
+                                            .await;
+                                        } else {
+                                            let _ = tokio::task::spawn_blocking(|| {
+                                                let svc = query_system_service_status();
+                                                if svc == "running"
+                                                    || svc == "starting"
+                                                    || svc == "stopping"
+                                                {
+                                                    if let Err(err) = stop_system_service() {
+                                                        warn!(
+                                                            target: LOG_SYSTEM,
+                                                            "failed to stop FluxDeskService on quit: {err:#}"
+                                                        );
+                                                        let _ = send_host_worker_ipc_request(
+                                                            &HostWorkerIpcRequest::Shutdown,
+                                                        );
+                                                    }
+                                                } else if send_host_worker_ipc_request(
+                                                    &HostWorkerIpcRequest::Ping,
+                                                )
+                                                .map(|r| r.ok)
+                                                .unwrap_or(false)
+                                                {
+                                                    let _ = send_host_worker_ipc_request(
+                                                        &HostWorkerIpcRequest::Shutdown,
+                                                    );
+                                                }
+                                            })
+                                            .await;
+                                        }
                                     }
                                     let _ = done_tx.send(());
                                     break;
@@ -311,11 +350,14 @@ impl BackendHandle {
             .take()
             .ok_or_else(|| anyhow::anyhow!("missing backend easytier slot"))?;
 
+        let (shutdown_done_tx, _) = watch::channel(false);
+
         Ok(Self {
             snapshot,
             tx,
             stream_bridges,
             easytier_slot,
+            shutdown_state: Arc::new((AtomicBool::new(false), shutdown_done_tx)),
         })
     }
 
@@ -334,6 +376,14 @@ impl BackendHandle {
     }
 
     pub async fn shutdown(&self) {
+        if self.shutdown_state.0.swap(true, Ordering::AcqRel) {
+            let mut rx = self.shutdown_state.1.subscribe();
+            if !*rx.borrow() {
+                let _ = rx.changed().await;
+            }
+            return;
+        }
+
         let (cmd_tx, cmd_rx) = tokio::sync::oneshot::channel();
         let _ = self.tx.send(BackendCommand::Shutdown(cmd_tx));
 
@@ -350,6 +400,7 @@ impl BackendHandle {
             let _ = et_rx.await;
         }
         let _ = cmd_rx.await;
+        let _ = self.shutdown_state.1.send(true);
     }
 
     pub fn send(&self, cmd: BackendCommand) {
@@ -1567,9 +1618,35 @@ fn ensure_windows_host_worker_daemon() -> Option<ManagedChild> {
         return None;
     }
 
-    let svc = query_system_service_status();
-    if svc == "running" || svc == "starting" {
+    let mut svc = query_system_service_status();
+    if svc == "stopping" {
         for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(200));
+            svc = query_system_service_status();
+            if svc != "stopping" {
+                break;
+            }
+        }
+    }
+    if svc == "stopped" {
+        match start_system_service() {
+            Ok(()) => {
+                info!(
+                    target: LOG_SYSTEM,
+                    "started FluxDeskService on GUI launch"
+                );
+                svc = "starting".to_string();
+            }
+            Err(err) => {
+                warn!(
+                    target: LOG_SYSTEM,
+                    "failed to start stopped FluxDeskService ({err:#}); falling back to user-mode worker"
+                );
+            }
+        }
+    }
+    if svc == "running" || svc == "starting" {
+        for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(200));
             if send_host_worker_ipc_request(&HostWorkerIpcRequest::Ping)
                 .map(|r| r.ok)

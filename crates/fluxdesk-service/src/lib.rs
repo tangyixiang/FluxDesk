@@ -94,6 +94,54 @@ pub fn query_system_service_status() -> String {
     }
 }
 
+/// Start an already-installed platform background daemon (`FluxDeskService` on Windows).
+pub fn start_system_service() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_service::start_windows_service()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("system service start is only implemented on Windows")
+    }
+}
+
+/// Stop the running platform background daemon (`FluxDeskService` on Windows), preferring the
+/// hardened Named Pipe IPC (`StopService`) and falling back to SCM `ControlService(STOP)`, then
+/// waiting briefly until SCM reports `stopped`.
+pub fn stop_system_service() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let status = windows_service::query_windows_service_status();
+        if status == "stopped" || status == "not_installed" {
+            return Ok(());
+        }
+        let ipc_res = send_ipc_request(&ServiceIpcRequest::StopService);
+        let ipc_ok = ipc_res.as_ref().map(|r| r.ok).unwrap_or(false);
+        if !ipc_ok {
+            if let Err(scm_err) = windows_service::stop_windows_service() {
+                if let Err(ipc_err) = ipc_res {
+                    anyhow::bail!(
+                        "failed to stop FluxDeskService via IPC ({ipc_err:#}) and SCM ({scm_err:#})"
+                    );
+                }
+                return Err(scm_err);
+            }
+        }
+        for _ in 0..30 {
+            if windows_service::query_windows_service_status() == "stopped" {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("system service stop is only implemented on Windows")
+    }
+}
+
 /// Run the Windows Session 0 SCM Service dispatcher (blocks until SCM sends STOP).
 pub fn run_system_service() -> Result<()> {
     #[cfg(target_os = "windows")]
@@ -165,10 +213,13 @@ pub async fn run_host_worker() -> Result<()> {
     });
 
     let engine = Arc::new(tokio::sync::RwLock::new(engine));
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
     #[cfg(target_os = "windows")]
     let (ipc_stop, _ipc_thread) = {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_handler = Arc::clone(&stop);
+        let shutdown_notify_ipc = Arc::clone(&shutdown_notify);
         let engine_ipc = Arc::clone(&engine);
         let live_ipc = Arc::clone(&live_state);
         let rt_handle = tokio::runtime::Handle::current();
@@ -339,16 +390,31 @@ pub async fn run_host_worker() -> Result<()> {
                             },
                         }
                     }),
+                    HostWorkerIpcRequest::Shutdown => {
+                        info!("FluxDeskHostWorker received IPC Shutdown request");
+                        stop_for_handler.store(true, std::sync::atomic::Ordering::Relaxed);
+                        shutdown_notify_ipc.notify_one();
+                        HostWorkerIpcResponse {
+                            ok: true,
+                            message: "正在关闭本机被控服务".to_string(),
+                            state: None,
+                        }
+                    }
                 }
             },
         );
         (stop, thread)
     };
 
-    if tokio::signal::ctrl_c().await.is_err() {
-        // Detached Windows GUI-subsystem workers spawned with CREATE_NO_WINDOW have no console;
-        // stay alive until terminated cleanly by the parent Service or GUI Job Object.
-        std::future::pending::<()>().await;
+    tokio::select! {
+        _ = shutdown_notify.notified() => {}
+        res = tokio::signal::ctrl_c() => {
+            if res.is_err() {
+                // Detached Windows GUI-subsystem workers spawned with CREATE_NO_WINDOW have no
+                // console; wait for IPC Shutdown or termination by parent Service / Job Object.
+                shutdown_notify.notified().await;
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]
