@@ -78,6 +78,7 @@ int amf_enc_drain(
 
 void amf_enc_packet_free(AmfEncPacket *pkt);
 int  amf_enc_is_zero_copy(const AmfEncoder *enc);
+const char *amf_enc_color_diag(const AmfEncoder *enc);
 void amf_enc_destroy(AmfEncoder *enc);
 
 #ifdef __cplusplus

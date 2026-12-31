@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use fluxdesk_platform::{attach_thread_to_active_input_desktop, is_running_as_system};
 use fluxdesk_proto::{CursorShapeUpdate, InputEvent, OsKind, SystemCursorKind};
 use tracing::warn;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{GetLastError, LPARAM, RECT};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -83,10 +84,7 @@ impl WindowsInputInjector {
                 },
             },
         };
-        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            log_send_input_uipi_warning();
-        }
+        dispatch_send_input(&[input]);
     }
 
     fn send_key(&mut self, scan: WinScancode, pressed: bool) {
@@ -113,10 +111,7 @@ impl WindowsInputInjector {
                 },
             },
         };
-        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            log_send_input_uipi_warning();
-        }
+        dispatch_send_input(&[input]);
     }
 
     fn send_mouse(&self, mi: MOUSEINPUT) {
@@ -132,10 +127,7 @@ impl WindowsInputInjector {
                 Anonymous: INPUT_0 { mi },
             })
             .collect();
-        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            log_send_input_uipi_warning();
-        }
+        dispatch_send_input(&inputs);
     }
 
     fn track_mouse_button(&mut self, button: u8, pressed: bool) {
@@ -415,11 +407,47 @@ fn enumerate_monitor_rects() -> Vec<(String, RECT)> {
     rects
 }
 
-fn log_send_input_uipi_warning() {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
+fn dispatch_send_input(inputs: &[INPUT]) {
+    let expected = inputs.len() as u32;
+    if expected == 0 {
+        return;
+    }
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent == expected {
+        return;
+    }
+    let first_err = unsafe { GetLastError().0 };
+    // Immediately re-bind the input thread to the active input desktop and retry once so
+    // transient Default <-> Winlogon / UAC desktop switches do not drop keystrokes or clicks.
+    if attach_thread_to_active_input_desktop().is_ok() {
+        let retry_sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+        if retry_sent == expected {
+            return;
+        }
+    }
+    let final_err = unsafe { GetLastError().0 };
+    log_send_input_failure(first_err, final_err);
+}
+
+fn log_send_input_failure(first_err: u32, final_err: u32) {
+    static LAST_WARN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let lock = LAST_WARN.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        let should_log = guard
+            .map(|t| t.elapsed() >= Duration::from_secs(10))
+            .unwrap_or(true);
+        if !should_log {
+            return;
+        }
+        *guard = Some(Instant::now());
+    }
+    if is_running_as_system() {
         warn!(
-            "SendInput returned 0 (likely blocked by Windows UIPI: foreground window on host may be elevated/Admin while FluxDesk is non-elevated)"
+            "SendInput failed even after active input desktop re-attach under LocalSystem (first_err={first_err}, retry_err={final_err})"
+        );
+    } else {
+        warn!(
+            "SendInput failed (first_err={first_err}, retry_err={final_err}; likely blocked by Windows UIPI or secure desktop while FluxDesk is non-elevated)"
         );
     }
 }

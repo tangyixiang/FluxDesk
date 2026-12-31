@@ -1,3 +1,4 @@
+pub mod clipboard_win;
 pub mod desktop;
 pub mod display;
 pub mod logging;
@@ -15,10 +16,21 @@ pub use logging::{
     init_daily_file_logging, log_category_tag, prune_expired_logs,
 };
 
+#[cfg(target_os = "windows")]
+pub use clipboard_win::WindowsClipboardStaRunner;
+pub use clipboard_win::{
+    normalize_windows_clipboard_path, read_windows_clipboard_files, set_windows_clipboard_files,
+    windows_clipboard_format_summary, windows_clipboard_sequence_number,
+};
+#[cfg(target_os = "windows")]
+pub use desktop::{verify_named_pipe_peer, with_ipc_pipe_security_attributes};
 pub use desktop::{
-    HOST_WORKER_IPC_PIPE_NAME, SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop,
-    dispatch_sas_native_or_ipc, is_foreground_window_uipi_blocked, is_running_as_system,
-    is_secure_desktop_active, send_pipe_json_request, send_pipe_json_request_to, send_sas_native,
+    AuthenticodeStatus, CLIPBOARD_AGENT_IPC_PIPE_NAME, HOST_WORKER_IPC_PIPE_NAME, IPC_PIPE_SDDL,
+    SERVICE_IPC_PIPE_NAME, attach_thread_to_active_input_desktop, attach_thread_to_default_desktop,
+    dispatch_sas_native_or_ipc, is_foreground_window_uipi_blocked, is_peer_binary_trusted,
+    is_running_as_system, is_secure_desktop_active, send_pipe_json_request,
+    send_pipe_json_request_to, send_sas_native, verify_pe_authenticode, verify_peer_binary_strict,
+    with_active_console_user_impersonation,
 };
 pub use display::{DisplayManager, DisplaySessionGuard, VirtualDisplayHandle};
 pub use network::{

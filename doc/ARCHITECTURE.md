@@ -39,7 +39,7 @@
 默认端口 `17900`（TCP 控制面 + UDP 媒体面）：
 
 1. **TCP mTLS 控制面（`control_tcp.rs`）**：Ed25519 双向 mTLS 认证与 `device_id` 证书钉扎，承载会话建连、能力协商与降级、键盘/鼠标点击滚动、关键帧/NACK/RPSI 控制信令、剪贴板（文本 / PNG）、文件传输及遥测统计。
-2. **UDP AEAD 媒体面（`media_udp.rs`）**：传输视频分片（`VideoData`）与 Reed-Solomon 冗余片（`VideoFec`，携带 `session_epoch` 隔离）、Opus 音频包（局域网 5 ms / 公网 10 ms）以及高频相对鼠标增量（`MouseMoveRel`）。
+2. **UDP AEAD 媒体面（`media_udp.rs`）**：传输视频分片（`VideoData`）与 Reed-Solomon 冗余片（`VideoFec`，携带 `session_epoch` 隔离）、Opus 音频包（局域网 5 ms / 公网 10 ms）以及高频鼠标移动（`MouseMoveRel` / `MouseMoveAbs`）。
 
 ---
 

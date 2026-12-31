@@ -95,6 +95,23 @@ fn maybe_run_cli_or_service_mode() -> Option<i32> {
             }
         });
     }
+    if args.iter().any(|a| a == "--clipboard-agent") {
+        let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to create tokio runtime for FluxDeskClipboardAgent");
+        return Some(
+            match rt.block_on(fluxdesk_service::run_windows_clipboard_agent()) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("FluxDeskClipboardAgent failed: {err:#}");
+                    1
+                }
+            },
+        );
+    }
     if args.iter().any(|a| a == "--service-install") {
         let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
         let res = std::env::current_exe()

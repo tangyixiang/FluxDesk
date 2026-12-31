@@ -1,7 +1,11 @@
 pub mod clipboard;
+pub mod clipboard_ipc;
+pub mod clipboard_tree;
 pub mod tls;
 pub mod transfer;
 
+pub use clipboard_ipc::{WindowsClipboardBridge, run_windows_clipboard_agent};
+pub use clipboard_tree::ClipboardOutbound;
 pub use transfer::{TransferDirection, TransferRecord, TransferStatus};
 
 #[cfg(test)]

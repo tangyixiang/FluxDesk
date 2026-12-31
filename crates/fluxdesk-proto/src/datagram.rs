@@ -433,6 +433,12 @@ pub fn encode_mouse_abs_datagram(
 }
 
 pub fn decode_mouse_abs_datagram(buf: &[u8]) -> Option<(u32, u16, u16)> {
+    let (_, display_id, x, y, _) = decode_mouse_abs_datagram_stamped(buf)?;
+    Some((display_id, x, y))
+}
+
+/// Decode an absolute mouse move datagram along with its `session_epoch` and sender `capture_ts_us`.
+pub fn decode_mouse_abs_datagram_stamped(buf: &[u8]) -> Option<(u32, u32, u16, u16, u32)> {
     if buf.len() < MEDIA_DATAGRAM_HEADER_LEN + 8 {
         return None;
     }
@@ -444,7 +450,7 @@ pub fn decode_mouse_abs_datagram(buf: &[u8]) -> Option<(u32, u16, u16)> {
     let display_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let x = u16::from_le_bytes([b[4], b[5]]);
     let y = u16::from_le_bytes([b[6], b[7]]);
-    Some((display_id, x, y))
+    Some((hdr.session_epoch, display_id, x, y, hdr.capture_ts_us))
 }
 
 pub fn encode_media_hello(session_epoch: u32, nonce: u32) -> [u8; MEDIA_DATAGRAM_HEADER_LEN] {
@@ -707,6 +713,10 @@ mod tests {
 
         let mouse_abs = encode_mouse_abs_datagram(512, 2, 12345, 54321, 999);
         assert_eq!(decode_mouse_abs_datagram(&mouse_abs), Some((2, 12345, 54321)));
+        assert_eq!(
+            decode_mouse_abs_datagram_stamped(&mouse_abs),
+            Some((512, 2, 12345, 54321, 999))
+        );
 
         let nack = FastNackDatagram {
             session_epoch: 7,

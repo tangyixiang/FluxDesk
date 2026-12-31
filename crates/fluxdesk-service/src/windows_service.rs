@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use fluxdesk_platform::{
@@ -16,15 +16,16 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, GetLastError, HANDLE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SecurityIdentification, TOKEN_ALL_ACCESS, TokenPrimary, TokenSessionId,
-    SetTokenInformation,
+    DuplicateTokenEx, GetTokenInformation, SecurityIdentification, SetTokenInformation,
+    TOKEN_ALL_ACCESS, TOKEN_STATISTICS, TokenPrimary, TokenSessionId, TokenStatistics,
 };
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
-use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
     CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -38,8 +39,8 @@ use windows_sys::Win32::System::Services::{
     StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
-    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
+    OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 use crate::ipc::{ServiceIpcRequest, ServiceIpcResponse, windows_ipc::spawn_ipc_server};
@@ -66,6 +67,7 @@ struct ProjectedWorker {
     job: HANDLE,
     pid: u32,
     session_id: u32,
+    auth_luid: Option<(u32, i32)>,
 }
 
 impl ProjectedWorker {
@@ -101,6 +103,10 @@ fn service_run_cmdline(binary_path: &Path) -> String {
 
 fn service_worker_cmdline(binary_path: &Path) -> String {
     format!("\"{}\" --service-worker", binary_path.display())
+}
+
+fn clipboard_agent_cmdline(binary_path: &Path) -> String {
+    format!("\"{}\" --clipboard-agent", binary_path.display())
 }
 
 /// Register `FluxDeskService` in Windows SCM running as `LocalSystem` with `SERVICE_AUTO_START`.
@@ -378,6 +384,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 /// Core Session 0 supervisor loop:
 /// - Tracks `WTSGetActiveConsoleSessionId()` across boot, login, lock, and user switch;
 /// - Projects LocalSystem primary token into Session `N` (`CreateProcessAsUserW` + `winsta0\\default`);
+/// - Supervises a companion interactive user-token `FluxDeskClipboardAgent` (`--clipboard-agent`)
+///   so OLE / `CF_HDROP` clipboard operations execute natively under the logged-in user's token;
 /// - Auto-respawns killed workers within <= 1s (well inside the 3s SLA) and restores physical displays
 ///   if the worker died abnormally with an active privacy screen sentinel.
 fn supervise_interactive_worker(state: &Arc<ServiceRuntimeState>) {
@@ -389,6 +397,8 @@ fn supervise_interactive_worker(state: &Arc<ServiceRuntimeState>) {
         }
     };
     let worker_slot: Mutex<Option<ProjectedWorker>> = Mutex::new(None);
+    let clipboard_agent_slot: Mutex<Option<ProjectedWorker>> = Mutex::new(None);
+    let mut last_agent_spawn_err = Instant::now() - Duration::from_secs(10);
 
     while !state.stop.load(Ordering::Relaxed) {
         let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
@@ -430,14 +440,181 @@ fn supervise_interactive_worker(state: &Arc<ServiceRuntimeState>) {
             }
         }
 
+        // Supervise the companion interactive user-token clipboard agent across login/logout/switch.
+        if let Ok(mut agent_guard) = clipboard_agent_slot.lock() {
+            if console_sid == INVALID_SESSION_ID {
+                agent_guard.take();
+            } else if let Some((user_token, auth_luid)) = query_console_user_token(console_sid) {
+                let agent_ok = agent_guard.as_ref().is_some_and(|a| {
+                    a.session_id == console_sid
+                        && a.auth_luid == Some(auth_luid)
+                        && a.is_alive()
+                });
+                if agent_ok {
+                    unsafe {
+                        let _ = CloseHandle(user_token);
+                    }
+                } else {
+                    if let Some(old) = agent_guard.take() {
+                        if !old.is_alive() {
+                            warn!(
+                                "FluxDeskClipboardAgent pid={} exited; respawning for Session {}",
+                                old.pid, console_sid
+                            );
+                        }
+                    }
+                    match spawn_user_token_clipboard_agent(
+                        &exe_path,
+                        console_sid,
+                        user_token,
+                        auth_luid,
+                    ) {
+                        Ok(agent) => {
+                            info!(
+                                "spawned user-token FluxDeskClipboardAgent pid={} in Session {}",
+                                agent.pid, agent.session_id
+                            );
+                            *agent_guard = Some(agent);
+                        }
+                        Err(err) => {
+                            if last_agent_spawn_err.elapsed() >= Duration::from_secs(5) {
+                                last_agent_spawn_err = Instant::now();
+                                warn!(
+                                    "failed to spawn user-token FluxDeskClipboardAgent in Session {console_sid}: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                // No user is currently logged into the active console session (e.g., login screen).
+                agent_guard.take();
+            }
+        }
+
         // 400 ms poll interval guarantees worker respawn well within the 3-second acceptance SLA.
         std::thread::sleep(Duration::from_millis(400));
     }
 
+    if let Ok(mut guard) = clipboard_agent_slot.lock() {
+        guard.take();
+    }
+    let _ = crate::ipc::send_host_worker_ipc_request(
+        &crate::ipc::HostWorkerIpcRequest::DisconnectIncomingHost,
+    );
+    std::thread::sleep(Duration::from_millis(80));
     if let Ok(mut guard) = worker_slot.lock() {
         guard.take();
     }
     state.worker_pid.store(0, Ordering::Relaxed);
+}
+
+unsafe fn bind_kill_on_close_job(process: HANDLE) -> HANDLE {
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if !job.is_null() {
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            let _ = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let _ = AssignProcessToJobObject(job, process);
+        }
+    }
+    job
+}
+
+/// Query the logged-on interactive console user's primary token and logon `AuthenticationId` LUID
+/// so user logout/login/fast-switch on the same Session ID is detected cleanly.
+fn query_console_user_token(session_id: u32) -> Option<(HANDLE, (u32, i32))> {
+    unsafe {
+        let mut user_token: HANDLE = std::ptr::null_mut();
+        if WTSQueryUserToken(session_id, &mut user_token) == 0 || user_token.is_null() {
+            return None;
+        }
+        let mut stats: TOKEN_STATISTICS = std::mem::zeroed();
+        let mut needed: u32 = 0;
+        let ok = GetTokenInformation(
+            user_token,
+            TokenStatistics,
+            &mut stats as *mut TOKEN_STATISTICS as *mut c_void,
+            std::mem::size_of::<TOKEN_STATISTICS>() as u32,
+            &mut needed,
+        );
+        if ok == 0 {
+            let _ = CloseHandle(user_token);
+            return None;
+        }
+        Some((
+            user_token,
+            (stats.AuthenticationId.LowPart, stats.AuthenticationId.HighPart),
+        ))
+    }
+}
+
+/// Launch `--clipboard-agent` inside Session `N` under the interactive user's own primary token
+/// and user environment block (`%LOCALAPPDATA%`, `%USERPROFILE%`), bound to `KILL_ON_JOB_CLOSE`.
+/// Takes ownership of `user_token` and always closes it before returning.
+fn spawn_user_token_clipboard_agent(
+    exe_path: &Path,
+    session_id: u32,
+    user_token: HANDLE,
+    auth_luid: (u32, i32),
+) -> Result<ProjectedWorker> {
+    unsafe {
+        let mut env_block: *mut c_void = std::ptr::null_mut();
+        let has_env = CreateEnvironmentBlock(&mut env_block, user_token, 0) != 0
+            && !env_block.is_null();
+        let creation_flags = if has_env {
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+        } else {
+            CREATE_NO_WINDOW
+        };
+
+        let mut desktop = to_wide("winsta0\\default");
+        let mut cmdline = to_wide(&clipboard_agent_cmdline(exe_path));
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = desktop.as_mut_ptr();
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        let created = CreateProcessAsUserW(
+            user_token,
+            std::ptr::null(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            creation_flags,
+            if has_env { env_block } else { std::ptr::null() },
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        let create_err = GetLastError();
+        if has_env {
+            let _ = DestroyEnvironmentBlock(env_block);
+        }
+        let _ = CloseHandle(user_token);
+        if created == 0 {
+            bail!(
+                "CreateProcessAsUserW(--clipboard-agent) failed for Session {session_id} (win32 error {create_err})"
+            );
+        }
+        let _ = CloseHandle(pi.hThread);
+        let job = bind_kill_on_close_job(pi.hProcess);
+
+        Ok(ProjectedWorker {
+            process: pi.hProcess,
+            job,
+            pid: pi.dwProcessId,
+            session_id,
+            auth_luid: Some(auth_luid),
+        })
+    }
 }
 
 /// Project Session 0 `LocalSystem` primary token into active console Session `N` (NOT
@@ -501,26 +678,14 @@ fn spawn_system_token_projected_worker(exe_path: &Path, session_id: u32) -> Resu
             bail!("CreateProcessAsUserW failed for Session {session_id}");
         }
         let _ = CloseHandle(pi.hThread);
-
-        // Bind worker to Job Object with KILL_ON_JOB_CLOSE so stopping service kills worker cleanly.
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if !job.is_null() {
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let _ = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            let _ = AssignProcessToJobObject(job, pi.hProcess);
-        }
+        let job = bind_kill_on_close_job(pi.hProcess);
 
         Ok(ProjectedWorker {
             process: pi.hProcess,
             job,
             pid: pi.dwProcessId,
             session_id,
+            auth_luid: None,
         })
     }
 }

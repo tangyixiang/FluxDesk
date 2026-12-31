@@ -444,14 +444,22 @@ impl HidBitmap {
     }
 
     fn set(&self, hid: u16, active: bool) {
+        let _ = self.try_set(hid, active);
+    }
+
+    /// Atomically updates the bit for `hid` and returns `true` iff its state changed.
+    fn try_set(&self, hid: u16, active: bool) -> bool {
         if hid < 256 {
             let word = (hid / 64) as usize;
             let bit = 1u64 << (hid % 64);
-            if active {
-                self.words[word].fetch_or(bit, Ordering::Relaxed);
+            let prev = if active {
+                self.words[word].fetch_or(bit, Ordering::AcqRel)
             } else {
-                self.words[word].fetch_and(!bit, Ordering::Relaxed);
-            }
+                self.words[word].fetch_and(!bit, Ordering::AcqRel)
+            };
+            ((prev & bit) != 0) != active
+        } else {
+            false
         }
     }
 
@@ -663,12 +671,81 @@ fn dispatch_flags_changed(
     }
 
     if let Some((hid, pressed)) = modifier_pressed_from_flags(keycode, flags) {
-        if kb.pressed_hids.contains(hid) != pressed {
-            kb.pressed_hids.set(hid, pressed);
+        if kb.pressed_hids.try_set(hid, pressed) {
             bridge.flush_mouse_before_action();
             bridge.send_input(InputEvent::Key {
                 hid_usage: hid,
                 pressed,
+                modifiers,
+            });
+        }
+    }
+}
+
+/// Collect modifier HID usages currently held according to `CGEventFlags`, preserving
+/// exact left/right distinctions when device-dependent modifier masks are present.
+fn active_modifier_hids_from_flags(flags: u64, already_pressed: &HidBitmap) -> Vec<u16> {
+    let specs = [
+        (
+            K_CG_EVENT_FLAG_CONTROL,
+            NX_DEVICELCTLKEYMASK,
+            NX_DEVICERCTLKEYMASK,
+            0xE0u16,
+            0xE4u16,
+        ),
+        (
+            K_CG_EVENT_FLAG_SHIFT,
+            NX_DEVICELSHIFTKEYMASK,
+            NX_DEVICERSHIFTKEYMASK,
+            0xE1u16,
+            0xE5u16,
+        ),
+        (
+            K_CG_EVENT_FLAG_ALTERNATE,
+            NX_DEVICELALTKEYMASK,
+            NX_DEVICERALTKEYMASK,
+            0xE2u16,
+            0xE6u16,
+        ),
+        (
+            K_CG_EVENT_FLAG_COMMAND,
+            NX_DEVICELCMDKEYMASK,
+            NX_DEVICERCMDKEYMASK,
+            0xE3u16,
+            0xE7u16,
+        ),
+    ];
+    let mut hids = Vec::with_capacity(4);
+    for (generic_mask, left_mask, right_mask, left_hid, right_hid) in specs {
+        if (flags & generic_mask) == 0 {
+            continue;
+        }
+        let left_down = (flags & left_mask) != 0;
+        let right_down = (flags & right_mask) != 0;
+        if left_down || right_down {
+            if left_down {
+                hids.push(left_hid);
+            }
+            if right_down {
+                hids.push(right_hid);
+            }
+        } else if !already_pressed.contains(left_hid) && !already_pressed.contains(right_hid) {
+            hids.push(left_hid);
+        }
+    }
+    hids
+}
+
+/// Ensure modifiers reported in `flags` are emitted ahead of an intercepted `CGEventTap` key-down
+/// even if the main-thread `NSEvent` `NSFlagsChanged` delivery lags behind the background tap thread.
+fn sync_pressed_modifiers_from_flags(bridge: &StreamBridge, kb: &MacKeyboardState, flags: u64) {
+    let modifiers = cg_flags_to_modifiers(flags);
+    for hid in active_modifier_hids_from_flags(flags, &kb.pressed_hids) {
+        if kb.pressed_hids.try_set(hid, true) {
+            bridge.flush_mouse_before_action();
+            bridge.send_input(InputEvent::Key {
+                hid_usage: hid,
+                pressed: true,
                 modifiers,
             });
         }
@@ -761,6 +838,7 @@ extern "C" fn macos_event_tap_cb(
             | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
             | K_CG_EVENT_OTHER_MOUSE_DRAGGED
     ) && ctx.bridge.is_pointer_locked()
+        && ctx.bridge.window_active.load(Ordering::Relaxed)
     {
         let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) as i32 };
         let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) as i32 };
@@ -792,6 +870,9 @@ extern "C" fn macos_event_tap_cb(
         // even if the user released Cmd/Ctrl before releasing the key.
         let paired_up = !pressed && ctx.kb.tap_intercepted.contains(hid);
         if should_intercept_macos_tap_key(kc_u16, hid, flags) || paired_up {
+            if pressed {
+                sync_pressed_modifiers_from_flags(&ctx.bridge, &ctx.kb, flags);
+            }
             ctx.kb.tap_intercepted.set(hid, pressed);
             ctx.kb.pressed_hids.set(hid, pressed);
             ctx.bridge.flush_mouse_before_action();
@@ -853,6 +934,7 @@ fn install_local_key_monitor(
             if !kb.local_hotkeys.contains(hid) {
                 kb.local_hotkeys.set(hid, true);
                 kb.pressed_hids.clear();
+                kb.tap_intercepted.clear();
                 bridge.send_input(InputEvent::ReleaseAllKeys);
             }
             return event;
@@ -1083,9 +1165,11 @@ impl MacOsInputAttachment {
             suppress_view_ime(hwnd);
         }
         // Never disassociate or hide cursor when CGEventTap is unavailable (no Accessibility
-        // permission), otherwise relative deltas cannot be read and the user's cursor freezes.
+        // permission) or the stream window is inactive, otherwise relative deltas cannot be read
+        // or the local pointer stays trapped after focus loss.
         let tap_ready = self.tap_thread.is_some();
-        let should_lock = tap_ready && self.bridge.is_pointer_locked();
+        let active = self.bridge.window_active.load(Ordering::Relaxed);
+        let should_lock = tap_ready && active && self.bridge.is_pointer_locked();
         if should_lock != self.pointer_disassociated {
             unsafe {
                 let _ = CGAssociateMouseAndMouseCursorPosition(!should_lock);
@@ -1205,5 +1289,34 @@ mod tests {
         assert!((lh - 32.0).abs() < 0.01);
         assert!((hx - 8.0).abs() < 0.01);
         assert!((hy - 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn hid_bitmap_try_set_is_edge_triggered() {
+        let bm = HidBitmap::new();
+        assert!(bm.try_set(0xE3, true));
+        assert!(!bm.try_set(0xE3, true));
+        assert!(bm.contains(0xE3));
+        assert!(bm.try_set(0xE3, false));
+        assert!(!bm.try_set(0xE3, false));
+        assert!(!bm.contains(0xE3));
+    }
+
+    #[test]
+    fn active_modifier_hids_respects_left_right_and_generic_fallback() {
+        let bm = HidBitmap::new();
+        let rcmd_lshift = K_CG_EVENT_FLAG_COMMAND
+            | NX_DEVICERCMDKEYMASK
+            | K_CG_EVENT_FLAG_SHIFT
+            | NX_DEVICELSHIFTKEYMASK;
+        assert_eq!(active_modifier_hids_from_flags(rcmd_lshift, &bm), vec![0xE1, 0xE7]);
+
+        // Synthetic flag without device mask falls back to left modifier only when neither side is held.
+        assert_eq!(
+            active_modifier_hids_from_flags(K_CG_EVENT_FLAG_COMMAND, &bm),
+            vec![0xE3]
+        );
+        bm.set(0xE7, true);
+        assert!(active_modifier_hids_from_flags(K_CG_EVENT_FLAG_COMMAND, &bm).is_empty());
     }
 }

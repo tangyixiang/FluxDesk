@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 
 use fluxdesk_capture::CapturedFrame;
 use fluxdesk_proto::{MediaBackend, VideoCodec};
@@ -96,6 +96,7 @@ unsafe extern "C" {
 
     fn amf_enc_packet_free(pkt: *mut AmfEncPacket);
     fn amf_enc_is_zero_copy(enc: *const AmfEncoder) -> i32;
+    fn amf_enc_color_diag(enc: *const AmfEncoder) -> *const c_char;
     fn amf_enc_destroy(enc: *mut AmfEncoder);
 }
 
@@ -227,15 +228,25 @@ impl NativeAmfEncoder {
         normalized.width = width;
         normalized.height = height;
 
+        let color_diag = unsafe {
+            let ptr = amf_enc_color_diag(enc_ptr);
+            if ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+
         info!(
-            "native AMD AMF encoder ready: {:?} {}x{}@{}fps {}kbps (amfrt {}, p010={})",
+            "native AMD AMF encoder ready: {:?} {}x{}@{}fps {}kbps (amfrt {}, p010={}, {})",
             normalized.codec,
             width,
             height,
             normalized.fps,
             normalized.bitrate_kbps,
             format_amf_version(runtime_version),
-            is_p010
+            is_p010,
+            color_diag
         );
 
         Ok(Self {

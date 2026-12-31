@@ -335,6 +335,7 @@ static int configure_encoder_options(AVCodecContext *ctx, const FfEncConfig *cfg
         av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
         if (cfg->is_yuv444) {
             av_opt_set(ctx->priv_data, "rgb_mode", "yuv444", 0);
+            ctx->slices = (cfg->width >= 2560) ? 8 : 4;
             if (cfg->codec == FF_CODEC_H264) {
                 av_opt_set(ctx->priv_data, "profile", "high444p", 0);
             } else if (cfg->codec == FF_CODEC_HEVC) {
@@ -926,7 +927,7 @@ int ff_dec_create(
 #endif
     } else {
         int cpus = av_cpu_count();
-        int threads = cpus / 2;
+        int threads = cpus;
         if (threads < 4) threads = 4;
         if (threads > 8) threads = 8;
         dec->ctx->thread_count = threads;
@@ -1003,11 +1004,21 @@ int ff_dec_decode(
     out_frame->width = (uint32_t)dec->frame->width;
     out_frame->height = (uint32_t)dec->frame->height;
     out_frame->pts_us = (dec->frame->pts != AV_NOPTS_VALUE) ? dec->frame->pts : pts_us;
+    out_frame->color_range = (int32_t)dec->frame->color_range;
+    out_frame->ctx_color_range = (int32_t)dec->ctx->color_range;
+    out_frame->colorspace = (int32_t)dec->frame->colorspace;
+    out_frame->color_primaries = (int32_t)dec->frame->color_primaries;
+    out_frame->color_trc = (int32_t)dec->frame->color_trc;
+    out_frame->av_pix_fmt = (int32_t)dec->frame->format;
     /* Follow H.264/HEVC VUI standard: treat streams as full range only when explicitly tagged
-       AVCOL_RANGE_JPEG (e.g. macOS VT full-range or NVENC YUV444); default to limited range
-       for AVCOL_RANGE_MPEG and AVCOL_RANGE_UNSPECIFIED. */
-    out_frame->is_full_range =
-        (dec->frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+       AVCOL_RANGE_JPEG (e.g. macOS VT full-range or NVENC YUV444); fall back to codec context
+       range if the hardware frame leaves color_range unspecified, otherwise default to limited. */
+    {
+        enum AVColorRange eff_range = (dec->frame->color_range != AVCOL_RANGE_UNSPECIFIED)
+            ? dec->frame->color_range
+            : dec->ctx->color_range;
+        out_frame->is_full_range = (eff_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    }
 
 #ifdef _WIN32
     if (dec->frame->format == AV_PIX_FMT_D3D11) {

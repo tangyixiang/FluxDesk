@@ -25,6 +25,19 @@ use crate::control::transfer::{TransferDirection, TransferRecord, TransferStatus
 /// Maximum share of stream bandwidth budget permitted for background file transfers (20%).
 pub const FILE_TRANSFER_BANDWIDTH_RATIO: f64 = 0.20;
 
+const CONTROL_TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(10);
+const CONTROL_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Enable TCP_NODELAY and OS TCP keepalive so silent peer power-off or link blackholes
+/// are surfaced promptly instead of leaving half-open sockets wedged for hours.
+fn configure_control_tcp_socket(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(CONTROL_TCP_KEEPALIVE_TIME)
+        .with_interval(CONTROL_TCP_KEEPALIVE_INTERVAL);
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+}
+
 /// Authenticated mTLS-TCP v4 control session (`TCP_NODELAY = true`).
 /// Carries signaling, reliable keyboard/mouse clicks, cursor shapes, clipboard sync, and telemetry.
 pub struct ControlSession {
@@ -106,7 +119,7 @@ impl ControlServer {
                         let Ok((tcp, peer_addr)) = res else {
                             continue;
                         };
-                        let _ = tcp.set_nodelay(true);
+                        configure_control_tcp_socket(&tcp);
                         let is_wan = peer_addr.ip().is_loopback();
                         let acceptor = acceptor.clone();
                         let net_name = network_name.clone();
@@ -276,7 +289,7 @@ pub async fn connect_control_session(
     let tcp = TcpStream::connect(remote_addr)
         .await
         .with_context(|| format!("TCP connect to {remote_addr} failed"))?;
-    let _ = tcp.set_nodelay(true);
+    configure_control_tcp_socket(&tcp);
     let server_name = ServerName::try_from("fluxdesk.local".to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI: {e}"))?;
     let tls_stream = tokio::time::timeout(

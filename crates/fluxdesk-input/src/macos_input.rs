@@ -29,9 +29,10 @@ const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
-const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
+const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
@@ -272,8 +273,8 @@ impl MacOsInputInjector {
             (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
         } else if self.pressed_buttons.contains(&1) {
             (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-        } else if self.pressed_buttons.contains(&2) {
-            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+        } else if let Some(&other_btn) = self.pressed_buttons.iter().min() {
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, u32::from(other_btn))
         } else {
             (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
         }
@@ -281,10 +282,7 @@ impl MacOsInputInjector {
 
     fn move_abs_pos(&mut self, display_id: u32, x: u16, y: u16) {
         let bounds = self.display_bounds(display_id);
-        let pt = CGPoint {
-            x: bounds.origin.x + (f64::from(x) / 65535.0) * bounds.size.width,
-            y: bounds.origin.y + (f64::from(y) / 65535.0) * bounds.size.height,
-        };
+        let pt = normalized_abs_to_cg_point(bounds, x, y);
         self.last_pos = pt;
         let (ev_type, btn) = self.drag_or_move_event_type();
         unsafe {
@@ -394,24 +392,12 @@ impl InputInjector for MacOsInputInjector {
                 self.post_mouse_button(button, pressed);
             }
             InputEvent::MouseWheel { dx, dy } => unsafe {
-                // Convert Windows WHEEL_DELTA (120 per notch) to smooth macOS pixel scroll deltas,
-                // preserving fine non-zero trackpad/wheel increments instead of truncating to 0.
-                let mut px_y = (i32::from(dy) * 32) / 120;
-                let mut px_x = (i32::from(dx) * 32) / 120;
-                if dy != 0 && px_y == 0 {
-                    px_y = i32::from(dy.signum());
-                }
-                if dx != 0 && px_x == 0 {
-                    px_x = i32::from(dx.signum());
-                }
-                let ev = CGEventCreateScrollWheelEvent(
-                    self.source,
-                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
-                    2,
-                    px_y,
-                    px_x,
-                );
+                let (unit, wheel_y, wheel_x, is_continuous) = map_wheel_delta_for_macos(dx, dy);
+                let ev = CGEventCreateScrollWheelEvent(self.source, unit, 2, wheel_y, wheel_x);
                 if !ev.is_null() {
+                    if is_continuous {
+                        CGEventSetIntegerValueField(ev, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS, 1);
+                    }
                     CGEventSetFlags(ev, self.active_flags);
                     CGEventPost(K_CG_HID_EVENT_TAP, ev);
                     CFRelease(ev);
@@ -519,6 +505,15 @@ fn toggle_macos_caps_lock_state() -> Option<bool> {
     })
 }
 
+fn normalized_abs_to_cg_point(bounds: CGRect, x: u16, y: u16) -> CGPoint {
+    let span_w = (bounds.size.width - 1.0).max(0.0);
+    let span_h = (bounds.size.height - 1.0).max(0.0);
+    CGPoint {
+        x: bounds.origin.x + (f64::from(x) / 65535.0) * span_w,
+        y: bounds.origin.y + (f64::from(y) / 65535.0) * span_h,
+    }
+}
+
 fn modifier_flags_from_pressed_keys(pressed_keys: &HashSet<u16>, caps_lock_enabled: bool) -> u64 {
     let mut flags = 0u64;
     if caps_lock_enabled {
@@ -537,6 +532,32 @@ fn modifier_flags_from_pressed_keys(pressed_keys: &HashSet<u16>, caps_lock_enabl
         flags |= K_CG_EVENT_FLAG_COMMAND;
     }
     flags
+}
+
+/// Map wire `MouseWheel` deltas (120 units = 1 discrete mouse notch ~= 3 lines ~= 48 logical px)
+/// to native macOS scroll units:
+/// - Exact 120-unit multiples (discrete mouse wheel notches) use `K_CG_SCROLL_EVENT_UNIT_LINE`
+///   at 3 lines/notch so AppKit/WebKit/Chromium apply native acceleration and smooth scrolling.
+/// - Sub-notch/continuous deltas (precision touchpad / macOS trackpad) use pixel units scaled at
+///   48px per 120 units with `kCGScrollWheelEventIsContinuous = 1`.
+fn map_wheel_delta_for_macos(dx: i16, dy: i16) -> (u32, i32, i32, bool) {
+    let x_discrete = dx == 0 || dx % 120 == 0;
+    let y_discrete = dy == 0 || dy % 120 == 0;
+    if (dx != 0 || dy != 0) && x_discrete && y_discrete {
+        let lines_y = (i32::from(dy) / 120) * 3;
+        let lines_x = (i32::from(dx) / 120) * 3;
+        return (K_CG_SCROLL_EVENT_UNIT_LINE, lines_y, lines_x, false);
+    }
+
+    let mut px_y = (i32::from(dy) * 48) / 120;
+    let mut px_x = (i32::from(dx) * 48) / 120;
+    if dy != 0 && px_y == 0 {
+        px_y = i32::from(dy.signum());
+    }
+    if dx != 0 && px_x == 0 {
+        px_x = i32::from(dx.signum());
+    }
+    (K_CG_SCROLL_EVENT_UNIT_PIXEL, px_y, px_x, true)
 }
 
 #[cfg(test)]
@@ -585,5 +606,71 @@ mod tests {
         // Moving far away resets click chain to 1.
         inj.last_pos = CGPoint { x: 140.0, y: 200.0 };
         assert_eq!(inj.next_click_state(0, true, t0 + Duration::from_millis(300)), 1);
+    }
+
+    #[test]
+    fn maps_discrete_mouse_notches_to_lines_and_trackpad_to_continuous_pixels() {
+        // Discrete Windows mouse wheel notches (multiples of 120) -> 3 lines/notch, non-continuous.
+        assert_eq!(
+            map_wheel_delta_for_macos(0, 120),
+            (K_CG_SCROLL_EVENT_UNIT_LINE, 3, 0, false)
+        );
+        assert_eq!(
+            map_wheel_delta_for_macos(0, -240),
+            (K_CG_SCROLL_EVENT_UNIT_LINE, -6, 0, false)
+        );
+        assert_eq!(
+            map_wheel_delta_for_macos(120, 0),
+            (K_CG_SCROLL_EVENT_UNIT_LINE, 0, 3, false)
+        );
+
+        // High-res touchpad / continuous trackpad deltas -> 48px/120 continuous pixels.
+        assert_eq!(
+            map_wheel_delta_for_macos(0, 25),
+            (K_CG_SCROLL_EVENT_UNIT_PIXEL, 10, 0, true)
+        );
+        assert_eq!(
+            map_wheel_delta_for_macos(-10, -2),
+            (K_CG_SCROLL_EVENT_UNIT_PIXEL, -1, -4, true)
+        );
+        // Tiny non-zero increments never truncate to 0.
+        assert_eq!(
+            map_wheel_delta_for_macos(1, -1),
+            (K_CG_SCROLL_EVENT_UNIT_PIXEL, -1, 1, true)
+        );
+    }
+
+    #[test]
+    fn abs_coords_stay_within_display_bounds_at_max_edges() {
+        let bounds = CGRect {
+            origin: CGPoint { x: 1920.0, y: 0.0 },
+            size: CGSize {
+                width: 2560.0,
+                height: 1440.0,
+            },
+        };
+        let tl = normalized_abs_to_cg_point(bounds, 0, 0);
+        assert_eq!((tl.x, tl.y), (1920.0, 0.0));
+        let br = normalized_abs_to_cg_point(bounds, u16::MAX, u16::MAX);
+        assert_eq!((br.x, br.y), (1920.0 + 2559.0, 1439.0));
+    }
+
+    #[test]
+    fn drag_event_type_handles_side_buttons() {
+        let mut inj = MacOsInputInjector::new(OsKind::Windows, KeyMappingMode::OfficeIntuitive);
+        assert_eq!(
+            inj.drag_or_move_event_type(),
+            (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+        );
+        inj.pressed_buttons.insert(3);
+        assert_eq!(
+            inj.drag_or_move_event_type(),
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 3)
+        );
+        inj.pressed_buttons.insert(0);
+        assert_eq!(
+            inj.drag_or_move_event_type(),
+            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+        );
     }
 }

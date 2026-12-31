@@ -375,8 +375,15 @@ static NVENCSTATUS build_and_init_session_config(
         hevc->chromaFormatIDC = cfg->is_yuv444 ? 3u : 1u;
         hevc->pixelBitDepthMinus8 = cfg->is_p010 ? 2u : 0u;
         hevc->maxNumRefFramesInDPB = 1;
-        hevc->sliceMode = 0;
-        hevc->sliceModeData = 0;
+        /* Split YUV 4:4:4 frames into independent slices so FFmpeg FF_THREAD_SLICE software
+           decoders can parallelize across CPU cores with zero added frame-buffering latency. */
+        if (cfg->is_yuv444 && variant == 0) {
+            hevc->sliceMode = 3;
+            hevc->sliceModeData = (cfg->width >= 2560) ? 8u : 4u;
+        } else {
+            hevc->sliceMode = 0;
+            hevc->sliceModeData = 0;
+        }
         apply_vui_parameters(&hevc->hevcVUIParameters, cfg->is_p010, cfg->is_yuv444);
     } else {
         NV_ENC_CONFIG_H264 *h264 = &enc->enc_cfg.encodeCodecConfig.h264Config;
@@ -394,8 +401,13 @@ static NVENCSTATUS build_and_init_session_config(
         h264->chromaFormatIDC = cfg->is_yuv444 ? 3u : 1u;
         h264->separateColourPlaneFlag = 0;
         h264->maxNumRefFrames = 1;
-        h264->sliceMode = 0;
-        h264->sliceModeData = 0;
+        if (cfg->is_yuv444 && variant == 0) {
+            h264->sliceMode = 3;
+            h264->sliceModeData = (cfg->width >= 2560) ? 8u : 4u;
+        } else {
+            h264->sliceMode = 0;
+            h264->sliceModeData = 0;
+        }
         h264->entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
         apply_vui_parameters(&h264->h264VUIParameters, 0, cfg->is_yuv444);
     }

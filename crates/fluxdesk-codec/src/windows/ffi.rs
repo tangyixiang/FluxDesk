@@ -102,6 +102,12 @@ pub struct FfDecFrame {
     pub height: u32,
     pub pts_us: i64,
     pub is_full_range: i32,
+    pub color_range: i32,
+    pub ctx_color_range: i32,
+    pub colorspace: i32,
+    pub color_primaries: i32,
+    pub color_trc: i32,
+    pub av_pix_fmt: i32,
 }
 
 impl Default for FfDecFrame {
@@ -124,6 +130,12 @@ impl Default for FfDecFrame {
             height: 0,
             pts_us: 0,
             is_full_range: 0,
+            color_range: 0,
+            ctx_color_range: 0,
+            colorspace: 0,
+            color_primaries: 0,
+            color_trc: 0,
+            av_pix_fmt: -1,
         }
     }
 }

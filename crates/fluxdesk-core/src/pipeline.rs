@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ use fluxdesk_proto::{
     FastNackDatagram, FastPliDatagram, InputEvent, MediaBackend, MediaDatagramHeader,
     MediaDatagramType, NodeCapabilities, OsKind, StreamProfile, StreamRequestSpec, TelemetryStats,
     TwccFeedbackDatagram, VideoCodec, decode_audio_datagram, decode_fast_nack_datagram,
-    decode_fast_pli_datagram, decode_mouse_abs_datagram, decode_mouse_rel_datagram,
+    decode_fast_pli_datagram, decode_mouse_abs_datagram_stamped, decode_mouse_rel_datagram,
     decode_twcc_feedback_datagram, encode_audio_datagram, encode_fast_nack_datagram,
     encode_fast_pli_datagram, encode_frame, encode_media_hello, encode_media_ping, encode_media_pong,
     encode_mouse_abs_datagram, encode_mouse_rel_datagram, encode_twcc_feedback_datagram,
@@ -41,7 +41,12 @@ use fluxdesk_proto::{
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use crate::control::clipboard::{ClipboardSink, spawn_clipboard_watcher_controlled};
+use crate::control::clipboard::{
+    ClipboardSink, set_clipboard_sync_enabled, spawn_clipboard_watcher_controlled,
+};
+use crate::control::clipboard_tree::{
+    ClipboardOutbound, ClipboardStreamDest, ClipboardTreeReceiver, stream_clipboard_tree,
+};
 use crate::control::transfer::TransferRecord;
 use crate::mux::{
     ClientMediaChannel, ControlSession, HostMediaChannel, HostMediaSender,
@@ -52,6 +57,14 @@ use crate::transport::RouteKind;
 pub const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_RECONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONSECUTIVE_ERROR_FALLBACK_THRESHOLD: u32 = 5;
+/// Application-level control-plane heartbeat interval.
+pub const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// Client-side silence threshold before declaring the remote connection lost (10 s Ping + 6 s grace).
+pub const CLIENT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(16);
+/// Client-side silence threshold before surfacing a transient unstable-network notice.
+pub const CLIENT_NETWORK_UNSTABLE_THRESHOLD: Duration = Duration::from_secs(4);
+/// Host-side silence threshold before releasing capture/encoder for a vanished client.
+pub const HOST_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 const ABR_EPOCH_WARMUP: Duration = Duration::from_secs(4);
 const NACK_RING_CAPACITY: usize = 48;
 const NACK_RING_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -70,7 +83,36 @@ pub enum StreamPhase {
     ProbingFirstFrame,
     Streaming,
     Reconfiguring,
+    Reconnecting,
+    Disconnected,
     Error,
+}
+
+/// Reason why the client streaming pipeline exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StreamExitReason {
+    Running = 0,
+    LocalClosed = 1,
+    PeerEnded = 2,
+    Preempted = 3,
+    NetworkLost = 4,
+}
+
+impl StreamExitReason {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::LocalClosed,
+            2 => Self::PeerEnded,
+            3 => Self::Preempted,
+            4 => Self::NetworkLost,
+            _ => Self::Running,
+        }
+    }
 }
 
 /// Real-time UI state snapshot pushed from `pipeline.rs` to GPUI via `watch::Receiver`.
@@ -97,6 +139,8 @@ pub struct StreamUiState {
     pub input_uipi_blocked: bool,
     pub status_notice: Option<String>,
     pub last_error: Option<String>,
+    pub reconnect_attempt: u8,
+    pub reconnect_max: u8,
 }
 
 impl StreamUiState {
@@ -128,6 +172,8 @@ impl StreamUiState {
             input_uipi_blocked: false,
             status_notice: None,
             last_error: None,
+            reconnect_attempt: 0,
+            reconnect_max: 0,
         }
     }
 }
@@ -171,7 +217,10 @@ pub struct HostPipelineParams {
     pub transfers_dir: PathBuf,
     pub stun_servers: Vec<String>,
     pub preempt_rx: oneshot::Receiver<String>,
+    pub graceful_end_rx: oneshot::Receiver<()>,
     pub shutdown: Arc<AtomicBool>,
+    pub client_idle_timeout: Duration,
+    pub clipboard_channel_rx: Option<mpsc::UnboundedReceiver<ControlSession>>,
     pub on_transfer: Arc<dyn Fn(TransferRecord) + Send + Sync>,
     pub on_exit: Box<dyn FnOnce(bool) + Send + Sync>,
     pub encoder_factory: EncoderFactory,
@@ -190,14 +239,18 @@ pub struct ClientPipelineParams {
     pub audio_muted: Arc<AtomicBool>,
     pub clipboard_enabled: Arc<AtomicBool>,
     pub clipboard_shared_hash: Arc<Mutex<Option<String>>>,
+    pub clipboard_channel_rx: Option<mpsc::UnboundedReceiver<ControlSession>>,
     pub initial_compat_mode: bool,
     pub stun_servers: Vec<String>,
     pub ended: Arc<AtomicBool>,
     pub preempted_flag: Arc<AtomicBool>,
+    pub exit_reason: Arc<AtomicU8>,
     pub ui_state_tx: watch::Sender<StreamUiState>,
     pub decoder_factory: DecoderFactory,
     pub first_frame_timeout: Duration,
     pub reconfig_timeout: Duration,
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
 }
 
 impl ClientPipelineParams {
@@ -228,14 +281,18 @@ impl ClientPipelineParams {
             audio_muted,
             clipboard_enabled: Arc::new(AtomicBool::new(true)),
             clipboard_shared_hash: Arc::new(Mutex::new(None)),
+            clipboard_channel_rx: None,
             initial_compat_mode: false,
             stun_servers: Vec::new(),
             ended,
             preempted_flag,
+            exit_reason: Arc::new(AtomicU8::new(StreamExitReason::Running.as_u8())),
             ui_state_tx,
             decoder_factory: Arc::new(create_decoder),
             first_frame_timeout: DEFAULT_FIRST_FRAME_TIMEOUT,
             reconfig_timeout: DEFAULT_RECONFIG_TIMEOUT,
+            heartbeat_interval: CONTROL_HEARTBEAT_INTERVAL,
+            heartbeat_timeout: CLIENT_HEARTBEAT_TIMEOUT,
         }
     }
 }
@@ -380,6 +437,220 @@ fn flush_pending_wheel(
         .is_ok()
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Bridge local outgoing and remote incoming clipboard payloads (legacy text/image/small files
+/// AND streamed folder/large-file trees) over a dedicated secondary mTLS-TCP `ControlSession`
+/// whenever attached, seamlessly falling back to the primary control channel (`fallback_ctrl_tx`)
+/// if the secondary channel is unavailable.
+fn spawn_dedicated_clipboard_channel_bridge(
+    session_id: String,
+    mut clip_rx: mpsc::UnboundedReceiver<ClipboardOutbound>,
+    fallback_ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
+    clip_sink: ClipboardSink,
+    mut channel_rx: Option<mpsc::UnboundedReceiver<ControlSession>>,
+    label: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let initial_attach_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut chan_closed = channel_rx.is_none();
+        let mut clip_rx_closed = false;
+        let mut dedicated_tx: Option<mpsc::Sender<ControlMessage>> = None;
+        let mut dedicated_reader = AbortOnDrop(None);
+        let mut dedicated_writer = AbortOnDrop(None);
+        let mut active_stream = AbortOnDrop(None);
+        let mut active_stream_abort_info: Option<(u64, ClipboardStreamDest)> = None;
+        let mut next_batch_id: u64 = 1;
+
+        let attach_session = |sess: ControlSession,
+                              dedicated_tx: &mut Option<mpsc::Sender<ControlMessage>>,
+                              dedicated_reader: &mut AbortOnDrop,
+                              dedicated_writer: &mut AbortOnDrop| {
+            let (mut rd, mut wr, _, _, _, _) = sess.into_split();
+            // Bounded capacity (16 x 256 KB = 4 MB max in-flight) enforces true TCP backpressure
+            // while streaming large folders over LAN or slow WAN links.
+            let (w_tx, mut w_rx) = mpsc::channel::<ControlMessage>(16);
+            let sink_rd = clip_sink.clone();
+            let sid_log = session_id.clone();
+            info!(
+                target: LOG_TRANSFER,
+                "{label} attached dedicated clipboard mTLS-TCP channel (session_id={sid_log})"
+            );
+            *dedicated_reader = AbortOnDrop(Some(tokio::spawn(async move {
+                let mut tree_rx = ClipboardTreeReceiver::new(sink_rd.clone());
+                loop {
+                    match read_frame(&mut rd).await {
+                        Ok(ControlMessage::ClipboardUpdate { payload, .. }) => {
+                            sink_rd.apply_in_background(payload);
+                        }
+                        Ok(other) => {
+                            let _ = tree_rx.handle_message(other).await;
+                        }
+                        Err(err) => {
+                            debug!(
+                                target: LOG_TRANSFER,
+                                "{label} dedicated clipboard channel read ended: {err:#}"
+                            );
+                            break;
+                        }
+                    }
+                }
+            })));
+            *dedicated_writer = AbortOnDrop(Some(tokio::spawn(async move {
+                while let Some(msg) = w_rx.recv().await {
+                    if let Err(err) = write_frame(&mut wr, &msg).await {
+                        warn!(
+                            target: LOG_TRANSFER,
+                            "{label} dedicated clipboard channel write failed: {err:#}"
+                        );
+                        break;
+                    }
+                }
+            })));
+            *dedicated_tx = Some(w_tx);
+        };
+
+        loop {
+            tokio::select! {
+                maybe_sess = async {
+                    match channel_rx.as_mut() {
+                        Some(rx) if !chan_closed => rx.recv().await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    match maybe_sess {
+                        Some(sess) => {
+                            attach_session(
+                                sess,
+                                &mut dedicated_tx,
+                                &mut dedicated_reader,
+                                &mut dedicated_writer,
+                            );
+                        }
+                        None => {
+                            chan_closed = true;
+                            if clip_rx_closed && dedicated_reader.0.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                maybe_outbound = async {
+                    if clip_rx_closed {
+                        std::future::pending().await
+                    } else {
+                        clip_rx.recv().await
+                    }
+                } => {
+                    let Some(outbound) = maybe_outbound else {
+                        clip_rx_closed = true;
+                        if chan_closed && dedicated_reader.0.is_none() {
+                            break;
+                        }
+                        continue;
+                    };
+
+                    // Cancel any stale in-flight folder stream so the newest clipboard copy wins.
+                    if let Some(handle) = active_stream.0.take() {
+                        let unfinished = !handle.is_finished();
+                        handle.abort();
+                        if unfinished {
+                            if let Some((old_id, old_dest)) = active_stream_abort_info.take() {
+                                old_dest.try_send_abort(old_id);
+                            }
+                        } else {
+                            active_stream_abort_info = None;
+                        }
+                    }
+
+                    // If a clipboard item fires immediately upon session start, wait briefly for
+                    // the secondary channel handshake so bulk payloads avoid the primary stream.
+                    if dedicated_tx.is_none() && !chan_closed {
+                        if let Some(rx) = channel_rx.as_mut() {
+                            if tokio::time::Instant::now() < initial_attach_deadline {
+                                if let Ok(res) =
+                                    tokio::time::timeout_at(initial_attach_deadline, rx.recv())
+                                        .await
+                                {
+                                    match res {
+                                        Some(sess) => attach_session(
+                                            sess,
+                                            &mut dedicated_tx,
+                                            &mut dedicated_reader,
+                                            &mut dedicated_writer,
+                                        ),
+                                        None => chan_closed = true,
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    match outbound {
+                        ClipboardOutbound::Legacy(payload) => {
+                            let msg = ControlMessage::ClipboardUpdate {
+                                session_id: session_id.clone(),
+                                payload,
+                            };
+                            if let Some(tx) = dedicated_tx.as_ref() {
+                                match tx.send(msg).await {
+                                    Ok(()) => continue,
+                                    Err(send_err) => {
+                                        dedicated_tx = None;
+                                        let _ = fallback_ctrl_tx.send(send_err.0);
+                                    }
+                                }
+                            } else {
+                                let _ = fallback_ctrl_tx.send(msg);
+                            }
+                        }
+                        ClipboardOutbound::Tree(tree) => {
+                            let batch_id = next_batch_id;
+                            next_batch_id = next_batch_id.wrapping_add(1).max(1);
+                            let dest = match dedicated_tx.as_ref() {
+                                Some(tx) if !tx.is_closed() => {
+                                    ClipboardStreamDest::Dedicated(tx.clone())
+                                }
+                                _ => {
+                                    dedicated_tx = None;
+                                    ClipboardStreamDest::Fallback(fallback_ctrl_tx.clone())
+                                }
+                            };
+                            let abort_dest = dest.clone();
+                            let sid = session_id.clone();
+                            let shared_hash = clip_sink.shared_hash();
+                            active_stream_abort_info = Some((batch_id, abort_dest));
+                            active_stream = AbortOnDrop(Some(tokio::spawn(async move {
+                                match stream_clipboard_tree(sid, batch_id, tree, dest).await {
+                                    Ok(batch_hash) => {
+                                        if let Ok(mut g) = shared_hash.lock() {
+                                            *g = Some(batch_hash);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            target: LOG_TRANSFER,
+                                            "{label} clipboard tree stream failed: {err:#}"
+                                        );
+                                    }
+                                }
+                            })));
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn is_discrete_input_event(ev: &InputEvent) -> bool {
     matches!(
         ev,
@@ -388,6 +659,33 @@ fn is_discrete_input_event(ev: &InputEvent) -> bool {
             | InputEvent::MouseButtonAbs { .. }
             | InputEvent::MouseWheel { .. }
     )
+}
+
+const MOUSE_ABS_REORDER_IDLE_RESET: Duration = Duration::from_secs(2);
+
+/// Drops stale out-of-order UDP `MouseMoveAbs` datagrams using the sender's `capture_ts_us`
+/// while preserving compatibility with legacy `ts_us == 0` senders and 71.5-minute u32 wrap.
+#[derive(Debug, Default)]
+struct MouseAbsReorderFilter {
+    last: Option<(u32, u32, Instant)>,
+}
+
+impl MouseAbsReorderFilter {
+    fn accept(&mut self, epoch: u32, ts_us: u32, now: Instant) -> bool {
+        if ts_us == 0 {
+            return true;
+        }
+        if let Some((last_epoch, last_ts, last_at)) = self.last {
+            if epoch == last_epoch
+                && now.saturating_duration_since(last_at) < MOUSE_ABS_REORDER_IDLE_RESET
+                && (ts_us.wrapping_sub(last_ts) as i32) < 0
+            {
+                return false;
+            }
+        }
+        self.last = Some((epoch, ts_us, now));
+        true
+    }
 }
 
 /// Host-side streaming pipeline driving Capture -> CSC -> Encode -> Smooth-Paced AEAD UDP
@@ -470,7 +768,7 @@ pub fn spawn_host_media_pipeline(
                 inj.set_active_display(init_display.as_deref());
             }
             let _ = attach_thread_to_active_input_desktop();
-            let mut last_secure_state = false;
+            let mut last_secure_state = is_secure_desktop_active();
             let mut last_sec_check = Instant::now() - Duration::from_secs(1);
             let mut last_uipi_check = Instant::now() - Duration::from_secs(1);
             let mut last_uipi_blocked = false;
@@ -567,6 +865,8 @@ pub fn spawn_host_media_pipeline(
     let session_id_preempt = params.session_id.clone();
     let mut preempt_rx = params.preempt_rx;
     let mut preempt_closed = false;
+    let mut graceful_end_rx = params.graceful_end_rx;
+    let mut graceful_end_closed = false;
     let clean_ended_preempt = Arc::clone(&clean_ended);
     let ctrl_write_task = tokio::spawn(async move {
         loop {
@@ -587,6 +887,21 @@ pub fn spawn_host_media_pipeline(
                         }
                     }
                 }
+                res = &mut graceful_end_rx, if !graceful_end_closed => {
+                    match res {
+                        Ok(()) => {
+                            clean_ended_preempt.store(true, Ordering::Relaxed);
+                            let _ = write_frame(&mut ctrl_send, &ControlMessage::EndStream {
+                                session_id: session_id_preempt.clone(),
+                            }).await;
+                            shutdown_tw.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(_) => {
+                            graceful_end_closed = true;
+                        }
+                    }
+                }
                 maybe_msg = ctrl_out_rx.recv() => {
                     let Some(msg) = maybe_msg else { break; };
                     if let Err(err) = write_frame(&mut ctrl_send, &msg).await {
@@ -599,32 +914,25 @@ pub fn spawn_host_media_pipeline(
         }
     });
 
-    // Task B: Host clipboard watcher -> mTLS-TCP writer.
+    // Task B: Host clipboard watcher -> dedicated mTLS-TCP clipboard channel (fallback: primary ctrl).
     let host_clip_enabled = Arc::new(AtomicBool::new(params.spec.enable_clipboard_sync));
     let host_clip_sink = ClipboardSink::with_enabled(Arc::clone(&host_clip_enabled));
     let host_clip_hash = host_clip_sink.shared_hash();
-    let (host_clip_tx, mut host_clip_rx) = mpsc::unbounded_channel::<ClipboardPayload>();
+    let (host_clip_tx, host_clip_rx) = mpsc::unbounded_channel::<ClipboardOutbound>();
     let host_clip_watcher = spawn_clipboard_watcher_controlled(
         "host".to_string(),
         host_clip_tx,
         host_clip_hash,
         Arc::clone(&host_clip_enabled),
     );
-    let ctrl_out_clip = ctrl_out_tx.clone();
-    let session_id_clip = params.session_id.clone();
-    let host_clip_fwd_task = tokio::spawn(async move {
-        while let Some(payload) = host_clip_rx.recv().await {
-            if ctrl_out_clip
-                .send(ControlMessage::ClipboardUpdate {
-                    session_id: session_id_clip.clone(),
-                    payload,
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    let host_clip_fwd_task = spawn_dedicated_clipboard_channel_bridge(
+        params.session_id.clone(),
+        host_clip_rx,
+        ctrl_out_tx.clone(),
+        host_clip_sink.clone(),
+        params.clipboard_channel_rx,
+        "host",
+    );
 
     // Task C: Unified mTLS-TCP reader (Input, RequestKeyFrame, Fallback, SwitchCompat/Display/Yuv444, DisplayMatch, Feedback, Clipboard, EndStream).
     let shutdown_tr = Arc::clone(&shutdown);
@@ -642,14 +950,65 @@ pub fn spawn_host_media_pipeline(
     let feedback_epoch_origin = Instant::now();
     let last_udp_twcc_ms = Arc::new(AtomicU64::new(0));
     let last_udp_twcc_tr = Arc::clone(&last_udp_twcc_ms);
+    let last_client_activity_ms = Arc::new(AtomicU64::new(0));
+    let last_client_activity_tr = Arc::clone(&last_client_activity_ms);
+    let client_idle_timeout = params.client_idle_timeout;
     let media_tx_punch_tr = media_tx.clone();
     let epoch_punch_tr = Arc::clone(&active_epoch);
     let stun_servers_tr = params.stun_servers.clone();
     let ctrl_read_task = tokio::spawn(async move {
         let clip_sink = host_clip_sink;
+        let mut clip_tree_rx = ClipboardTreeReceiver::new(clip_sink.clone());
         let mut last_idr_log_at = Instant::now() - Duration::from_secs(1);
+        let idle_check_period = client_idle_timeout
+            .checked_div(4)
+            .unwrap_or(Duration::from_millis(500))
+            .clamp(Duration::from_millis(50), Duration::from_secs(2));
+        let mut idle_tick = tokio::time::interval(idle_check_period);
+        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match read_frame(&mut ctrl_recv).await {
+            let frame_res = tokio::select! {
+                _ = idle_tick.tick() => {
+                    if shutdown_tr.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let now_ms = feedback_epoch_origin.elapsed().as_millis() as u64;
+                    let last_ms = last_client_activity_tr.load(Ordering::Relaxed);
+                    let idle_ms = now_ms.saturating_sub(last_ms);
+                    if idle_ms >= client_idle_timeout.as_millis() as u64 {
+                        warn!(
+                            target: LOG_SESSION,
+                            "host session timed out waiting for client heartbeat ({idle_ms}ms idle); releasing pipeline"
+                        );
+                        shutdown_tr.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    continue;
+                }
+                res = read_frame(&mut ctrl_recv) => res,
+            };
+            if frame_res.is_ok() {
+                last_client_activity_tr.store(
+                    feedback_epoch_origin.elapsed().as_millis() as u64,
+                    Ordering::Relaxed,
+                );
+            }
+            match frame_res {
+                Ok(ControlMessage::Ping { nonce, sent_at_ms }) => {
+                    if let Ok(g) = privacy_tr.lock() {
+                        if let Some(ref pg) = *g {
+                            pg.feed_heartbeat();
+                        }
+                    }
+                    let _ = ctrl_out_tr.send(ControlMessage::Pong { nonce, sent_at_ms });
+                }
+                Ok(ControlMessage::Pong { .. }) => {
+                    if let Ok(g) = privacy_tr.lock() {
+                        if let Some(ref pg) = *g {
+                            pg.feed_heartbeat();
+                        }
+                    }
+                }
                 Ok(ControlMessage::Input(ev)) => {
                     if let InputEvent::KeyMappingModeChanged { game_mode } = ev {
                         capture_game_mode_tr.store(game_mode, Ordering::Relaxed);
@@ -756,11 +1115,11 @@ pub fn spawn_host_media_pipeline(
                     }
                 }
                 Ok(ControlMessage::ClipboardUpdate { payload, .. }) => {
-                    clip_sink.apply(payload);
+                    clip_sink.apply_in_background(payload);
                 }
                 Ok(ControlMessage::ClipboardSyncToggle { enabled }) => {
                     info!(target: LOG_TRANSFER, "host received ClipboardSyncToggle: enabled={enabled}");
-                    host_clip_enabled_tr.store(enabled, Ordering::Relaxed);
+                    set_clipboard_sync_enabled(&host_clip_enabled_tr, enabled);
                 }
                 Ok(ControlMessage::SendSas) => {
                     let _ = input_tx_tr.send(HostInputCmd::ReleaseAll);
@@ -876,7 +1235,9 @@ pub fn spawn_host_media_pipeline(
                     shutdown_tr.store(true, Ordering::Relaxed);
                     break;
                 }
-                Ok(_) => {}
+                Ok(other) => {
+                    let _ = clip_tree_rx.handle_message(other).await;
+                }
                 Err(err) => {
                     warn!("host mTLS-TCP ctrl read ended: {err:#}");
                     shutdown_tr.store(true, Ordering::Relaxed);
@@ -898,23 +1259,33 @@ pub fn spawn_host_media_pipeline(
     let loss_udp = Arc::clone(&live_loss_bps);
     let rtt_udp = Arc::clone(&host_rtt_us);
     let last_udp_twcc_udp = Arc::clone(&last_udp_twcc_ms);
+    let last_client_activity_udp = Arc::clone(&last_client_activity_ms);
     let epoch_udp = Arc::clone(&active_epoch);
     let media_tx_pong = media_tx.clone();
     let udp_read_task = tokio::spawn(async move {
+        let mut mouse_abs_filter = MouseAbsReorderFilter::default();
         while !shutdown_udp.load(Ordering::Relaxed) {
             let Some(bytes) = media_channel.recv_datagram().await else {
                 break;
             };
+            last_client_activity_udp.store(
+                feedback_epoch_origin.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
             if let Some((dx, dy)) = decode_mouse_rel_datagram(&bytes) {
                 host_in_udp.fetch_add(1, Ordering::Relaxed);
                 let _ = input_tx_udp.send(HostInputCmd::Event(InputEvent::MouseMoveRel { dx, dy }));
-            } else if let Some((display_id, x, y)) = decode_mouse_abs_datagram(&bytes) {
-                host_in_udp.fetch_add(1, Ordering::Relaxed);
-                let _ = input_tx_udp.send(HostInputCmd::Event(InputEvent::MouseMoveAbs {
-                    display_id,
-                    x,
-                    y,
-                }));
+            } else if let Some((dg_epoch, display_id, x, y, ts_us)) =
+                decode_mouse_abs_datagram_stamped(&bytes)
+            {
+                if mouse_abs_filter.accept(dg_epoch, ts_us, Instant::now()) {
+                    host_in_udp.fetch_add(1, Ordering::Relaxed);
+                    let _ = input_tx_udp.send(HostInputCmd::Event(InputEvent::MouseMoveAbs {
+                        display_id,
+                        x,
+                        y,
+                    }));
+                }
             } else if let Some(nack) = decode_fast_nack_datagram(&bytes) {
                 if nack.session_epoch == epoch_udp.load(Ordering::Relaxed) {
                     resend_nack_shards(
@@ -2055,7 +2426,7 @@ fn run_host_capture_encode_loop(
     const IDLE_REFINE_FRAMES: u8 = 4;
     const IDLE_REFINE_INTERVAL: Duration = Duration::from_millis(35);
     let mut sent_pts_ring: VecDeque<(u32, u64)> = VecDeque::with_capacity(64);
-    let mut enc_submit_times: VecDeque<Instant> = VecDeque::with_capacity(8);
+    let mut enc_submit_times: VecDeque<(u64, Instant)> = VecDeque::with_capacity(16);
     let mut last_telemetry = Instant::now();
     let mut last_diag_log = Instant::now();
     let mut pli_storm_window: VecDeque<Instant> = VecDeque::with_capacity(8);
@@ -3177,10 +3548,10 @@ fn run_host_capture_encode_loop(
                 need_idr = false;
                 last_idr_sent_at = Some(Instant::now());
             }
-            if enc_submit_times.len() >= 8 {
+            if enc_submit_times.len() >= 16 {
                 enc_submit_times.pop_front();
             }
-            enc_submit_times.push_back(t_enc0);
+            enc_submit_times.push_back((frame.pts_us(), t_enc0));
             enc.encode(frame, submitted_idr)
         } else {
             enc.drain_pending()
@@ -3242,7 +3613,7 @@ fn run_host_capture_encode_loop(
         while let Some(pkt) = current {
             consecutive_encode_errors = 0;
             diag_enc = diag_enc.saturating_add(1);
-            let submit_t0 = enc_submit_times.pop_front().unwrap_or(t_enc0);
+            let submit_t0 = match_encode_submit_time(&mut enc_submit_times, pkt.pts_us, t_enc0);
             let total_enc_us = submit_t0.elapsed().as_micros() as u32;
             let pure_enc_us = total_enc_us.saturating_sub(pkt.convert_us);
             if pkt.convert_us > 0 {
@@ -3901,6 +4272,8 @@ fn push_ui_state(
             input_uipi_blocked,
             status_notice,
             last_error,
+            reconnect_attempt: 0,
+            reconnect_max: 0,
         };
         if *state == next {
             false
@@ -3911,6 +4284,48 @@ fn push_ui_state(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn mark_client_network_lost(
+    exit_reason: &AtomicU8,
+    ui_state_tx: &watch::Sender<StreamUiState>,
+    session_epoch: u32,
+    total_tiers: usize,
+    profile: &StreamProfile,
+    rx_fps: u16,
+    render_fps: u16,
+    last_frame_age_ms: u64,
+    input_uipi_blocked: bool,
+    compat_mode: bool,
+    privacy_screen_active: bool,
+    reason_text: &str,
+) {
+    if exit_reason
+        .compare_exchange(
+            StreamExitReason::Running.as_u8(),
+            StreamExitReason::NetworkLost.as_u8(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        push_ui_state(
+            ui_state_tx,
+            StreamPhase::Reconnecting,
+            session_epoch,
+            total_tiers,
+            profile,
+            rx_fps,
+            render_fps,
+            last_frame_age_ms,
+            input_uipi_blocked,
+            compat_mode,
+            privacy_screen_active,
+            None,
+            Some(reason_text.to_string()),
+        );
+    }
+}
+
 async fn run_batched_tcp_writer<W>(
     mut stream: W,
     mut rx: mpsc::UnboundedReceiver<ControlMessage>,
@@ -3918,34 +4333,114 @@ async fn run_batched_tcp_writer<W>(
 ) where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    use std::collections::VecDeque;
     use tokio::io::AsyncWriteExt;
-    while let Some(first) = rx.recv().await {
+
+    let mut deferred_bulk: VecDeque<ControlMessage> = VecDeque::new();
+    let mut rx_closed = false;
+
+    loop {
+        // Prioritize interactive input and small control messages ahead of bulk clipboard payloads.
         let mut batch = Vec::new();
-        if let Ok(bytes) = encode_frame(&first) {
-            batch.extend_from_slice(&bytes);
-        }
-        while batch.len() < 32 * 1024 {
-            match rx.try_recv() {
-                Ok(msg) => {
+        let mut got_priority = false;
+
+        if !rx_closed {
+            let first = if deferred_bulk.is_empty() {
+                match rx.recv().await {
+                    Some(msg) => Some(msg),
+                    None => {
+                        rx_closed = true;
+                        None
+                    }
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(msg) => Some(msg),
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        rx_closed = true;
+                        None
+                    }
+                }
+            };
+
+            if let Some(msg) = first {
+                if is_bulk_clipboard_ctrl_msg(&msg) {
+                    deferred_bulk.push_back(msg);
+                } else {
                     if let Ok(bytes) = encode_frame(&msg) {
                         batch.extend_from_slice(&bytes);
                     }
+                    got_priority = true;
                 }
-                Err(_) => break,
+            }
+
+            while batch.len() < 32 * 1024 {
+                match rx.try_recv() {
+                    Ok(msg) => {
+                        if is_bulk_clipboard_ctrl_msg(&msg) {
+                            deferred_bulk.push_back(msg);
+                        } else {
+                            if let Ok(bytes) = encode_frame(&msg) {
+                                batch.extend_from_slice(&bytes);
+                            }
+                            got_priority = true;
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        rx_closed = true;
+                        break;
+                    }
+                }
             }
         }
-        if batch.is_empty() {
+
+        if got_priority && !batch.is_empty() {
+            if let Err(err) = stream.write_all(&batch).await {
+                warn!("{label} write failed: {err:#}");
+                break;
+            }
+            if let Err(err) = stream.flush().await {
+                warn!("{label} flush failed: {err:#}");
+                break;
+            }
             continue;
         }
-        if let Err(err) = stream.write_all(&batch).await {
-            warn!("{label} write failed: {err:#}");
-            break;
+
+        if let Some(bulk_msg) = deferred_bulk.pop_front() {
+            if let Ok(bytes) = encode_frame(&bulk_msg) {
+                if let Err(err) = stream.write_all(&bytes).await {
+                    warn!("{label} write failed: {err:#}");
+                    break;
+                }
+                if let Err(err) = stream.flush().await {
+                    warn!("{label} flush failed: {err:#}");
+                    break;
+                }
+            }
+            continue;
         }
-        if let Err(err) = stream.flush().await {
-            warn!("{label} flush failed: {err:#}");
+
+        if rx_closed {
             break;
         }
     }
+}
+
+fn is_bulk_clipboard_ctrl_msg(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::ClipboardUpdate {
+            payload: ClipboardPayload::Files { .. } | ClipboardPayload::PngImage { .. },
+            ..
+        } | ControlMessage::ClipboardBatchBegin { .. }
+            | ControlMessage::ClipboardBatchFileStart { .. }
+            | ControlMessage::ClipboardBatchFileChunk { .. }
+            | ControlMessage::ClipboardBatchFileEnd { .. }
+            | ControlMessage::ClipboardBatchEnd { .. }
+            | ControlMessage::ClipboardBatchAbort { .. }
+    )
 }
 
 /// Client-side streaming pipeline implementing an explicit FSM (`Negotiating` -> `ProbingFirstFrame`
@@ -3957,7 +4452,7 @@ pub fn spawn_client_media_pipeline(
     params: ClientPipelineParams,
     mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
     mut ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMessage>,
-    mut clipboard_rx: mpsc::UnboundedReceiver<ClipboardPayload>,
+    clipboard_rx: mpsc::UnboundedReceiver<ClipboardOutbound>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Acquire 1 ms OS timer resolution on Windows client so 5 ms audio pacing ticks do not
@@ -4017,6 +4512,7 @@ pub fn spawn_client_media_pipeline(
             Arc::clone(&params.clipboard_shared_hash),
             Arc::clone(&params.clipboard_enabled),
         );
+        let mut client_clip_tree_rx = ClipboardTreeReceiver::new(clip_sink.clone());
         let mut reassembler = FrameReassembler::new(active_epoch);
         let mut recovery = RecoveryScheduler::new();
 
@@ -4030,6 +4526,12 @@ pub fn spawn_client_media_pipeline(
 
         let mut last_feedback_at = Instant::now();
         let mut last_ping_at = Instant::now() - Duration::from_millis(250);
+        let mut last_peer_activity = Instant::now();
+        let mut last_ctrl_rx_at = Instant::now();
+        let mut last_ctrl_ping_at = Instant::now();
+        let mut ctrl_ping_nonce: u64 = 1;
+        let mut network_unstable_active = false;
+        let mut network_lost_msg: Option<&'static str> = None;
         let mut last_pli_sent_at: Option<Instant> = None;
         let mut last_abs_mouse_sent = Instant::now() - Duration::from_millis(10);
         let mut pending_abs_mouse: Option<(u32, u16, u16)> = None;
@@ -4083,6 +4585,14 @@ pub fn spawn_client_media_pipeline(
             ctrl_out_rx,
             "client mTLS-TCP ctrl",
         ));
+        let client_clip_bridge_task = spawn_dedicated_clipboard_channel_bridge(
+            params.session_id.clone(),
+            clipboard_rx,
+            ctrl_out_tx.clone(),
+            clip_sink.clone(),
+            params.clipboard_channel_rx,
+            "client",
+        );
 
         let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(4096);
         let media_rx = media.clone();
@@ -4482,10 +4992,18 @@ pub fn spawn_client_media_pipeline(
                     let Some((bytes, src_addr)) = maybe_dg else {
                         warn!("client UDP media rx closed");
                         if phase != StreamPhase::Error {
+                            network_lost_msg = Some("媒体通道已断开");
                             break;
                         }
                         continue;
                     };
+                    last_peer_activity = Instant::now();
+                    if network_unstable_active {
+                        network_unstable_active = false;
+                        if status_notice.as_deref() == Some("网络不稳定") {
+                            status_notice = None;
+                        }
+                    }
                     if src_addr != media.fallback_addr() && !src_addr.ip().is_loopback() {
                         last_direct_rx_at = Instant::now();
                         if !media.is_using_direct_upgrade() {
@@ -4694,6 +5212,14 @@ pub fn spawn_client_media_pipeline(
                 }
                 Some(cmd) = ctrl_cmd_rx.recv() => {
                     let is_end = matches!(cmd, ControlMessage::EndStream { .. });
+                    if is_end {
+                        let _ = params.exit_reason.compare_exchange(
+                            StreamExitReason::Running.as_u8(),
+                            StreamExitReason::LocalClosed.as_u8(),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
                     if let ControlMessage::SwitchCompatMode { enable } = cmd {
                         compat_mode = enable;
                     }
@@ -4733,14 +5259,37 @@ pub fn spawn_client_media_pipeline(
                         );
                     }
                 }
-                Some(payload) = clipboard_rx.recv() => {
-                    let _ = ctrl_out_tx.send(ControlMessage::ClipboardUpdate {
-                        session_id: params.session_id.clone(),
-                        payload,
-                    });
-                }
-                Some(ctrl_msg) = ctrl_in_rx.recv() => {
+                maybe_ctrl = ctrl_in_rx.recv() => {
+                    let Some(ctrl_msg) = maybe_ctrl else {
+                        warn!(target: LOG_SESSION, "client mTLS-TCP ctrl channel closed");
+                        break;
+                    };
+                    if ctrl_msg.is_ok() {
+                        let now_rx = Instant::now();
+                        last_peer_activity = now_rx;
+                        last_ctrl_rx_at = now_rx;
+                        if network_unstable_active {
+                            network_unstable_active = false;
+                            if status_notice.as_deref() == Some("网络不稳定") {
+                                status_notice = None;
+                            }
+                        }
+                    }
                     match ctrl_msg {
+                        Ok(ControlMessage::Ping { nonce, sent_at_ms }) => {
+                            let _ = ctrl_out_tx.send(ControlMessage::Pong { nonce, sent_at_ms });
+                        }
+                        Ok(ControlMessage::Pong { .. }) => {}
+                        Ok(ControlMessage::EndStream { .. }) => {
+                            info!(target: LOG_SESSION, "remote host ended stream cleanly");
+                            let _ = params.exit_reason.compare_exchange(
+                                StreamExitReason::Running.as_u8(),
+                                StreamExitReason::PeerEnded.as_u8(),
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            break;
+                        }
                         Ok(ControlMessage::HostSelectProfile {
                             session_epoch,
                             profile,
@@ -4865,6 +5414,12 @@ pub fn spawn_client_media_pipeline(
                         Ok(ControlMessage::SessionPreempted { by_device_name, .. }) => {
                             warn!("stream preempted by {by_device_name}");
                             params.preempted_flag.store(true, Ordering::Relaxed);
+                            let _ = params.exit_reason.compare_exchange(
+                                StreamExitReason::Running.as_u8(),
+                                StreamExitReason::Preempted.as_u8(),
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
                             break;
                         }
                         Ok(ControlMessage::InputBlockedByUipi { active }) => {
@@ -4945,7 +5500,7 @@ pub fn spawn_client_media_pipeline(
                         }
                         Ok(ControlMessage::CursorShape(shape)) => (params.cursor_sink)(shape),
                         Ok(ControlMessage::ClipboardUpdate { payload, .. }) => {
-                            clip_sink.apply(payload);
+                            clip_sink.apply_in_background(payload);
                         }
                         Ok(ControlMessage::UdpPunchOffer { candidates, .. }) => {
                             let targets: Vec<SocketAddr> = candidates
@@ -4988,7 +5543,9 @@ pub fn spawn_client_media_pipeline(
                                 hud.stats = t;
                             }
                         }
-                        Ok(_) => {}
+                        Ok(other) => {
+                            let _ = client_clip_tree_rx.handle_message(other).await;
+                        }
                         Err(err) => {
                             warn!("client mTLS-TCP ctrl read closed: {err:#}");
                             break;
@@ -5091,6 +5648,60 @@ pub fn spawn_client_media_pipeline(
                 _ = recovery_tick.tick() => {
                     let now = Instant::now();
                     let rtt_us = shared_rtt_us.load(Ordering::Relaxed);
+
+                    if ctrl_out_tx.is_closed() {
+                        warn!(target: LOG_SESSION, "client mTLS-TCP writer exited; marking link lost");
+                        break;
+                    }
+
+                    if now.duration_since(last_ctrl_ping_at) >= params.heartbeat_interval {
+                        last_ctrl_ping_at = now;
+                        let nonce = ctrl_ping_nonce;
+                        ctrl_ping_nonce = ctrl_ping_nonce.wrapping_add(1).max(1);
+                        let sent_at_ms = started_at.elapsed().as_millis() as i64;
+                        if ctrl_out_tx
+                            .send(ControlMessage::Ping { nonce, sent_at_ms })
+                            .is_err()
+                        {
+                            warn!(target: LOG_SESSION, "client heartbeat Ping send failed");
+                            break;
+                        }
+                    }
+
+                    if phase != StreamPhase::Error {
+                        let any_silence = now.saturating_duration_since(last_peer_activity);
+                        let ctrl_silence = now.saturating_duration_since(last_ctrl_rx_at);
+                        let heartbeat_timed_out = any_silence >= params.heartbeat_timeout
+                            || (phase == StreamPhase::Streaming
+                                && ctrl_silence >= params.heartbeat_timeout);
+                        if heartbeat_timed_out {
+                            warn!(
+                                target: LOG_SESSION,
+                                "client heartbeat timed out (any_silence={:.1}s ctrl_silence={:.1}s); marking connection lost",
+                                any_silence.as_secs_f32(),
+                                ctrl_silence.as_secs_f32()
+                            );
+                            network_lost_msg = Some("网络心跳超时");
+                            break;
+                        }
+                        let unstable_threshold =
+                            CLIENT_NETWORK_UNSTABLE_THRESHOLD.min(params.heartbeat_timeout / 2);
+                        if phase == StreamPhase::Streaming
+                            && any_silence >= unstable_threshold
+                            && !network_unstable_active
+                        {
+                            network_unstable_active = true;
+                            status_notice = Some("网络不稳定".to_string());
+                            if now.duration_since(last_ctrl_ping_at) >= Duration::from_secs(2) {
+                                last_ctrl_ping_at = now;
+                                let nonce = ctrl_ping_nonce;
+                                ctrl_ping_nonce = ctrl_ping_nonce.wrapping_add(1).max(1);
+                                let sent_at_ms = started_at.elapsed().as_millis() as i64;
+                                let _ = ctrl_out_tx
+                                    .send(ControlMessage::Ping { nonce, sent_at_ms });
+                            }
+                        }
+                    }
 
                     if media.is_using_direct_upgrade() {
                         let rx_stalled =
@@ -5232,18 +5843,43 @@ pub fn spawn_client_media_pipeline(
                             rtt_us,
                         });
                         let _ = media.try_send_datagram(&twcc);
-                        let _ = ctrl_out_tx.send(ControlMessage::ReceiverFeedback {
-                            loss_rate_pct: st.loss_rate_pct,
-                            fec_recovery_pct: st.fec_recovery_pct,
-                            delay_gradient_us: st.delay_gradient_us.round() as i32,
-                            delivered_kbps: st.delivered_kbps,
-                        });
+                        if ctrl_out_tx
+                            .send(ControlMessage::ReceiverFeedback {
+                                loss_rate_pct: st.loss_rate_pct,
+                                fec_recovery_pct: st.fec_recovery_pct,
+                                delay_gradient_us: st.delay_gradient_us.round() as i32,
+                                delivered_kbps: st.delivered_kbps,
+                            })
+                            .is_err()
+                        {
+                            warn!(target: LOG_SESSION, "client failed to queue ReceiverFeedback");
+                            break;
+                        }
                     }
                 }
             }
         }
+        if StreamExitReason::from_u8(params.exit_reason.load(Ordering::Relaxed))
+            == StreamExitReason::Running
+        {
+            mark_client_network_lost(
+                &params.exit_reason,
+                &params.ui_state_tx,
+                active_epoch,
+                total_tiers,
+                &current_profile,
+                current_rx_fps,
+                current_render_fps,
+                epoch_started_at.elapsed().as_millis() as u64,
+                input_uipi_blocked,
+                compat_mode,
+                privacy_screen_active,
+                network_lost_msg.unwrap_or("网络连接已断开"),
+            );
+        }
         drop(ctrl_out_tx);
         let _ = tokio::time::timeout(Duration::from_millis(50), ctrl_write_task).await;
+        client_clip_bridge_task.abort();
         let _ = decode_tx.send(ClientDecodeCmd::Destroy);
         drop(decode_tx);
         let _ = decode_thread.join();
@@ -5254,9 +5890,9 @@ pub fn spawn_client_media_pipeline(
         }
         params.ended.store(true, Ordering::Relaxed);
         info!(
-            "client media pipeline exited: session_id={} preempted={}",
+            "client media pipeline exited: session_id={} reason={:?}",
             params.session_id,
-            params.preempted_flag.load(Ordering::Relaxed)
+            StreamExitReason::from_u8(params.exit_reason.load(Ordering::Relaxed))
         );
     })
 }
@@ -5297,6 +5933,35 @@ fn percentile_u32(samples: &mut [u32], pct: usize) -> u32 {
     samples.sort_unstable();
     let idx = ((samples.len() - 1) * pct.min(100)) / 100;
     samples[idx]
+}
+
+/// Match an encoded packet's `pts_us` back to its submission timestamp so frames silently dropped
+/// inside async hardware encoders (VideoToolbox / AMF / QSV) do not shift FIFO latency readings.
+fn match_encode_submit_time(
+    queue: &mut VecDeque<(u64, Instant)>,
+    pkt_pts_us: u64,
+    fallback: Instant,
+) -> Instant {
+    if let Some(pos) = queue.iter().position(|(pts, _)| *pts == pkt_pts_us) {
+        for _ in 0..pos {
+            queue.pop_front();
+        }
+        return queue.pop_front().map(|(_, t)| t).unwrap_or(fallback);
+    }
+    let now = Instant::now();
+    while queue
+        .front()
+        .is_some_and(|(pts, t)| {
+            now.saturating_duration_since(*t) > Duration::from_millis(500) || *pts < pkt_pts_us
+        })
+    {
+        queue.pop_front();
+    }
+    if queue.front().is_some_and(|(pts, _)| *pts == pkt_pts_us) {
+        queue.pop_front().map(|(_, t)| t).unwrap_or(fallback)
+    } else {
+        fallback
+    }
 }
 
 #[cfg(test)]
@@ -6795,5 +7460,426 @@ mod tests {
 
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[test]
+    fn match_encode_submit_time_aligns_by_pts_after_encoder_drops() {
+        let base = Instant::now();
+        let t1 = base - Duration::from_millis(300);
+        let t2 = base - Duration::from_millis(200);
+        let t3 = base - Duration::from_millis(12);
+        let t4 = base - Duration::from_millis(2);
+        let mut q = VecDeque::from([(1000, t1), (2000, t2), (3000, t3), (4000, t4)]);
+
+        // Encoder silently dropped pts=1000 and pts=2000, returning pts=3000 first.
+        let matched = match_encode_submit_time(&mut q, 3000, base);
+        assert_eq!(matched, t3);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().map(|(pts, _)| *pts), Some(4000));
+
+        // Next packet matches pts=4000 cleanly.
+        let matched_next = match_encode_submit_time(&mut q, 4000, base);
+        assert_eq!(matched_next, t4);
+        assert!(q.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dedicated_clipboard_channel_offloads_bulk_files_off_primary_control_stream() {
+        let mut rig = setup_quic_rig().await;
+        let (clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (fallback_tx, mut fallback_rx) = mpsc::unbounded_channel();
+        let (chan_tx, chan_rx) = mpsc::unbounded_channel();
+        let sink = ClipboardSink::with_enabled(Arc::new(AtomicBool::new(false)));
+
+        let bridge = spawn_dedicated_clipboard_channel_bridge(
+            "sess-dedicated-clip".to_string(),
+            clip_rx,
+            fallback_tx,
+            sink,
+            Some(chan_rx),
+            "test-client",
+        );
+
+        // Attach the dedicated mTLS-TCP channel before sending a large clipboard file batch.
+        chan_tx.send(rig.client_sess).unwrap();
+        let bulk_bytes = vec![0x5Au8; 512 * 1024];
+        clip_tx
+            .send(ClipboardOutbound::Legacy(ClipboardPayload::Files {
+                files: vec![fluxdesk_proto::ClipboardFileEntry {
+                    file_name: "bulk.bin".to_string(),
+                    bytes: bulk_bytes.clone(),
+                    sha256: "deadbeef".to_string(),
+                }],
+                sha256: "batch-sha".to_string(),
+                origin_device_id: "mac".to_string(),
+            }))
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(3), rig.host_sess.recv_control())
+            .await
+            .expect("dedicated clipboard channel delivery")
+            .expect("decode ClipboardUpdate");
+        match received {
+            ControlMessage::ClipboardUpdate {
+                session_id,
+                payload: ClipboardPayload::Files { files, .. },
+            } => {
+                assert_eq!(session_id, "sess-dedicated-clip");
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].file_name, "bulk.bin");
+                assert_eq!(files[0].bytes.len(), bulk_bytes.len());
+            }
+            other => panic!("expected ClipboardUpdate::Files on dedicated channel, got {other:?}"),
+        }
+        assert!(
+            fallback_rx.try_recv().is_err(),
+            "primary control channel must receive zero ClipboardUpdate frames when dedicated channel is attached"
+        );
+
+        bridge.abort();
+        let _ = bridge.await;
+    }
+
+    #[tokio::test]
+    async fn dedicated_clipboard_channel_falls_back_to_primary_control_when_unattached() {
+        let (clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (fallback_tx, mut fallback_rx) = mpsc::unbounded_channel();
+        let sink = ClipboardSink::with_enabled(Arc::new(AtomicBool::new(false)));
+
+        let bridge = spawn_dedicated_clipboard_channel_bridge(
+            "sess-fallback-clip".to_string(),
+            clip_rx,
+            fallback_tx,
+            sink,
+            None,
+            "test-fallback",
+        );
+
+        clip_tx
+            .send(ClipboardOutbound::Legacy(ClipboardPayload::Text {
+                content: "hello fallback".to_string(),
+                sha256: "sha1".to_string(),
+                origin_device_id: "mac".to_string(),
+            }))
+            .unwrap();
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), fallback_rx.recv())
+            .await
+            .expect("fallback delivery")
+            .expect("fallback msg");
+        assert!(matches!(
+            msg,
+            ControlMessage::ClipboardUpdate {
+                payload: ClipboardPayload::Text { ref content, .. },
+                ..
+            } if content == "hello fallback"
+        ));
+
+        bridge.abort();
+        let _ = bridge.await;
+    }
+
+    #[test]
+    fn mouse_abs_reorder_filter_drops_stale_and_handles_wrap_and_idle_reset() {
+        let t0 = Instant::now();
+        let mut f = MouseAbsReorderFilter::default();
+
+        assert!(f.accept(1, 1_000, t0));
+        assert!(f.accept(1, 4_000, t0 + Duration::from_millis(3)));
+        // Out-of-order stale packet dropped.
+        assert!(!f.accept(1, 2_500, t0 + Duration::from_millis(4)));
+        // Same timestamp allowed.
+        assert!(f.accept(1, 4_000, t0 + Duration::from_millis(5)));
+        // Idle reset (> 2s) accepts any new timestamp.
+        assert!(f.accept(1, 5, t0 + Duration::from_secs(3)));
+        // Epoch change resets filter.
+        assert!(f.accept(2, 1, t0 + Duration::from_secs(3) + Duration::from_millis(5)));
+        // Legacy zero timestamp always passes without corrupting state.
+        assert!(f.accept(2, 0, t0 + Duration::from_secs(3) + Duration::from_millis(6)));
+
+        // u32 wraparound across 0 boundary.
+        let mut f_wrap = MouseAbsReorderFilter::default();
+        assert!(f_wrap.accept(1, u32::MAX - 10, t0));
+        assert!(f_wrap.accept(1, 20, t0 + Duration::from_millis(3)));
+        assert!(!f_wrap.accept(1, u32::MAX - 5, t0 + Duration::from_millis(4)));
+    }
+
+    fn ok_mock_decoder_factory() -> DecoderFactory {
+        let lifecycle = Arc::new(Mutex::new(Vec::new()));
+        Arc::new(move |cfg| {
+            Ok(Box::new(MockDecoder {
+                id: 1,
+                backend: cfg.backend,
+                codec: cfg.codec,
+                behavior: MockDecBehavior::OkFrame,
+                lifecycle: Arc::clone(&lifecycle),
+            }))
+        })
+    }
+
+    #[tokio::test]
+    async fn client_pipeline_exits_with_peer_ended_on_host_end_stream() {
+        let mut rig = setup_quic_rig().await;
+        let tier0 = tier_profile(
+            0,
+            VideoCodec::H264,
+            MediaBackend::FfmpegOpenH264,
+            MediaBackend::FfmpegSw,
+        );
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let preempted = Arc::new(AtomicBool::new(false));
+        let exit_reason = Arc::new(AtomicU8::new(StreamExitReason::Running.as_u8()));
+        let (ui_tx, _ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 1, &tier0));
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            1,
+            RouteKind::LanDirect,
+            "sess-peer-ended".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+            ui_tx,
+        );
+        params.exit_reason = Arc::clone(&exit_reason);
+        params.decoder_factory = ok_mock_decoder_factory();
+
+        let task = spawn_client_media_pipeline(
+            rig.client_sess,
+            rig.client_media,
+            params,
+            in_rx,
+            cmd_rx,
+            clip_rx,
+        );
+
+        rig.host_sess
+            .send_control(&ControlMessage::EndStream {
+                session_id: "sess-peer-ended".to_string(),
+            })
+            .await
+            .expect("host send EndStream");
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("client pipeline exits promptly on host EndStream")
+            .expect("client task join");
+        assert!(ended.load(Ordering::Relaxed));
+        assert_eq!(
+            StreamExitReason::from_u8(exit_reason.load(Ordering::Acquire)),
+            StreamExitReason::PeerEnded
+        );
+    }
+
+    #[tokio::test]
+    async fn client_pipeline_sends_heartbeat_ping_and_detects_heartbeat_timeout() {
+        let mut rig = setup_quic_rig().await;
+        let tier0 = tier_profile(
+            0,
+            VideoCodec::H264,
+            MediaBackend::FfmpegOpenH264,
+            MediaBackend::FfmpegSw,
+        );
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let preempted = Arc::new(AtomicBool::new(false));
+        let exit_reason = Arc::new(AtomicU8::new(StreamExitReason::Running.as_u8()));
+        let (ui_tx, ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 1, &tier0));
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            1,
+            RouteKind::LanDirect,
+            "sess-hb-timeout".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+            ui_tx,
+        );
+        params.exit_reason = Arc::clone(&exit_reason);
+        params.decoder_factory = ok_mock_decoder_factory();
+        params.heartbeat_interval = Duration::from_millis(80);
+        params.heartbeat_timeout = Duration::from_millis(260);
+        params.first_frame_timeout = Duration::from_secs(5);
+
+        let task = spawn_client_media_pipeline(
+            rig.client_sess,
+            rig.client_media,
+            params,
+            in_rx,
+            cmd_rx,
+            clip_rx,
+        );
+
+        let mut saw_ping = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(400), rig.host_sess.recv_control())
+                .await
+            {
+                Ok(Ok(ControlMessage::Ping { nonce, .. })) if nonce >= 1 => {
+                    saw_ping = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_ping, "client must emit ControlMessage::Ping at heartbeat_interval");
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("client pipeline must exit on heartbeat timeout")
+            .expect("client task join");
+        assert!(ended.load(Ordering::Relaxed));
+        assert_eq!(
+            StreamExitReason::from_u8(exit_reason.load(Ordering::Acquire)),
+            StreamExitReason::NetworkLost
+        );
+        assert_eq!(ui_rx.borrow().phase, StreamPhase::Reconnecting);
+    }
+
+    #[tokio::test]
+    async fn client_pipeline_exits_with_network_lost_when_control_tcp_drops() {
+        let rig = setup_quic_rig().await;
+        let tier0 = tier_profile(
+            0,
+            VideoCodec::H264,
+            MediaBackend::FfmpegOpenH264,
+            MediaBackend::FfmpegSw,
+        );
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let preempted = Arc::new(AtomicBool::new(false));
+        let exit_reason = Arc::new(AtomicU8::new(StreamExitReason::Running.as_u8()));
+        let (ui_tx, ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 1, &tier0));
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            1,
+            RouteKind::LanDirect,
+            "sess-tcp-drop".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+            ui_tx,
+        );
+        params.exit_reason = Arc::clone(&exit_reason);
+        params.decoder_factory = ok_mock_decoder_factory();
+
+        let task = spawn_client_media_pipeline(
+            rig.client_sess,
+            rig.client_media,
+            params,
+            in_rx,
+            cmd_rx,
+            clip_rx,
+        );
+
+        drop(rig.host_sess);
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("client pipeline must exit when control TCP drops")
+            .expect("client task join");
+        assert!(ended.load(Ordering::Relaxed));
+        assert_eq!(
+            StreamExitReason::from_u8(exit_reason.load(Ordering::Acquire)),
+            StreamExitReason::NetworkLost
+        );
+        assert_eq!(ui_rx.borrow().phase, StreamPhase::Reconnecting);
+    }
+
+    #[tokio::test]
+    async fn client_pipeline_replies_pong_to_host_ping() {
+        let mut rig = setup_quic_rig().await;
+        let tier0 = tier_profile(
+            0,
+            VideoCodec::H264,
+            MediaBackend::FfmpegOpenH264,
+            MediaBackend::FfmpegSw,
+        );
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let preempted = Arc::new(AtomicBool::new(false));
+        let (ui_tx, _ui_rx) =
+            watch::channel(StreamUiState::initial(StreamPhase::Negotiating, 1, 1, &tier0));
+        let mut params = ClientPipelineParams::new(
+            tier0,
+            1,
+            1,
+            RouteKind::LanDirect,
+            "sess-pong".to_string(),
+            Arc::new(|_| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(Mutex::new(LiveStreamHudStats::default())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ended),
+            Arc::clone(&preempted),
+            ui_tx,
+        );
+        params.decoder_factory = ok_mock_decoder_factory();
+
+        let task = spawn_client_media_pipeline(
+            rig.client_sess,
+            rig.client_media,
+            params,
+            in_rx,
+            cmd_rx,
+            clip_rx,
+        );
+
+        rig.host_sess
+            .send_control(&ControlMessage::Ping {
+                nonce: 42,
+                sent_at_ms: 1234,
+            })
+            .await
+            .expect("host send Ping");
+
+        let mut got_pong = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), rig.host_sess.recv_control())
+                .await
+            {
+                Ok(Ok(ControlMessage::Pong {
+                    nonce: 42,
+                    sent_at_ms: 1234,
+                })) => {
+                    got_pong = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(got_pong, "client must reply Pong with matching nonce and sent_at_ms");
+
+        let _ = cmd_tx.send(ControlMessage::EndStream {
+            session_id: "sess-pong".to_string(),
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

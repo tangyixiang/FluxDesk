@@ -514,7 +514,7 @@ float4 main(VSOut input) : SV_TARGET {
         Ok((vs_blob, ps_blob, ps444_blob, psp010_blob))
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum RenderSourceMode {
         GpuNv12,
         GpuP010,
@@ -620,6 +620,7 @@ float4 main(VSOut input) : SV_TARGET {
         last_uv_scale: (f32, f32),
         last_uv_max: (f32, f32),
         last_is_full_range: bool,
+        logged_render_color_sig: Option<(u32, u32, bool, RenderSourceMode)>,
         pipeline: Option<PipelineState>,
         last_diag_at: Instant,
         diag_ok: u32,
@@ -656,10 +657,11 @@ float4 main(VSOut input) : SV_TARGET {
                 video_w: 0,
                 video_h: 0,
                 scale_mode: VideoScaleMode::Contain,
-                sharpen: true,
+                sharpen: false,
                 last_uv_scale: (1.0, 1.0),
                 last_uv_max: (1.0, 1.0),
                 last_is_full_range: true,
+                logged_render_color_sig: None,
                 pipeline,
                 last_diag_at: Instant::now(),
                 diag_ok: 0,
@@ -674,7 +676,7 @@ float4 main(VSOut input) : SV_TARGET {
                     pending: FramePacingQueue::new(),
                     pending_resize: None,
                     scale_mode: VideoScaleMode::Contain,
-                    sharpen: true,
+                    sharpen: false,
                     re_present: false,
                     dropped_stale: 0,
                     stop: false,
@@ -791,7 +793,7 @@ float4 main(VSOut input) : SV_TARGET {
                 client_w: w,
                 client_h: h,
                 scale_mode: VideoScaleMode::Contain,
-                sharpen: true,
+                sharpen: false,
                 vsync,
                 present_thread: Some(present_thread),
             })
@@ -1167,6 +1169,7 @@ float4 main(VSOut input) : SV_TARGET {
                 upload_res?;
             }
             p.source_mode = RenderSourceMode::CpuNv12;
+            self.diag_ok = self.diag_ok.saturating_add(1);
             self.video_w = width.max(1);
             self.video_h = height.max(1);
             let uv_max_x = (1.0 - 0.5 / w as f32).max(0.0);
@@ -1223,6 +1226,7 @@ float4 main(VSOut input) : SV_TARGET {
                 upload_res?;
             }
             p.source_mode = RenderSourceMode::CpuYuv444;
+            self.diag_ok = self.diag_ok.saturating_add(1);
             self.video_w = w;
             self.video_h = h;
             let uv_max_x = (1.0 - 0.5 / w as f32).max(0.0);
@@ -1246,6 +1250,20 @@ float4 main(VSOut input) : SV_TARGET {
                 anyhow::bail!("D3D11 render target missing");
             };
             let source_mode = p.source_mode;
+            let color_sig = (self.video_w, self.video_h, is_full_range, source_mode);
+            if self.logged_render_color_sig != Some(color_sig) {
+                self.logged_render_color_sig = Some(color_sig);
+                info!(
+                    "Windows DirectComposition render color mode: video={}x{} client={}x{} source={:?} is_full_range={} sharpen={}",
+                    self.video_w,
+                    self.video_h,
+                    self.client_w,
+                    self.client_h,
+                    source_mode,
+                    is_full_range,
+                    self.sharpen
+                );
+            }
             let srvs_to_bind: [Option<ID3D11ShaderResourceView>; 3] = match source_mode {
                 RenderSourceMode::GpuNv12 | RenderSourceMode::GpuP010 => {
                     let (Some(y), Some(uv)) = (p.y_srv.as_ref(), p.uv_srv.as_ref()) else {
@@ -2550,7 +2568,7 @@ fragment float4 yuv444_fs(
                     client_size: (w, h),
                     video_size: (0, 0),
                     scale_mode: VideoScaleMode::Contain,
-                    sharpen: true,
+                    sharpen: false,
                     srgb_color_space: false,
                     gamma_22_to_srgb: false,
                     last_luma_diag_sig: (0, 0, 0),

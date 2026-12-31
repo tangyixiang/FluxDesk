@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use fluxdesk_core::{EngineEvent, FluxDeskEngine, IncomingHostSessionInfo, TransferRecord};
+use fluxdesk_core::{
+    EngineEvent, FluxDeskEngine, IncomingHostSessionInfo, TransferRecord, WindowsClipboardBridge,
+};
+pub use fluxdesk_core::run_windows_clipboard_agent;
 use fluxdesk_platform::{
     FluxDeskPaths, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
     is_running_as_system, recover_displays_if_sentinel_present,
@@ -131,6 +134,7 @@ pub async fn run_host_worker() -> Result<()> {
     let mut engine = FluxDeskEngine::init(paths)?;
     let mut events_rx = engine.subscribe();
     engine.start_services().await?;
+    WindowsClipboardBridge::global().ensure_server_started();
     info!(
         "FluxDeskHostWorker active (privilege={:?}, device_id={}, service_port={})",
         current_privilege_mode(),

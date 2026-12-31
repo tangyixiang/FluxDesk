@@ -244,6 +244,8 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
+    static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
     static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
@@ -804,18 +806,30 @@ fn create_vt_compression_session(
             });
         }
     };
+    let px_per_sec =
+        u64::from(config.width) * u64::from(config.height) * u64::from(config.fps.max(1));
+    // Apple Silicon M1's strict EnableLowLatencyRateControl mode chokes on 4K/5K HEVC
+    // desktop scrolling (dropping to 6-38fps); keep it for <=1440p and use RealTime +
+    // MaxFrameDelayCount=1 + PrioritizeEncodingSpeedOverQuality for >=4K throughput.
+    let use_low_latency_rc = px_per_sec < 240_000_000;
+
     unsafe {
-        let spec = CFDictionaryCreateMutable(
-            std::ptr::null(),
-            2,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        );
-        CFDictionarySetValue(
-            spec,
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl as CFTypeRef,
-            kCFBooleanTrue,
-        );
+        let spec = if use_low_latency_rc {
+            let d = CFDictionaryCreateMutable(
+                std::ptr::null(),
+                2,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            CFDictionarySetValue(
+                d,
+                kVTVideoEncoderSpecification_EnableLowLatencyRateControl as CFTypeRef,
+                kCFBooleanTrue,
+            );
+            d
+        } else {
+            std::ptr::null_mut()
+        };
 
         let mut session: VTCompressionSessionRef = std::ptr::null_mut();
         let status = VTCompressionSessionCreate(
@@ -830,7 +844,9 @@ fn create_vt_compression_session(
             cb_state as *const EncodedCallbackState as *mut c_void,
             &mut session,
         );
-        CFRelease(spec as CFTypeRef);
+        if !spec.is_null() {
+            CFRelease(spec as CFTypeRef);
+        }
         if status != 0 || session.is_null() {
             return Err(MediaError::InitFailed {
                 backend: MediaBackend::MacosVt,
@@ -848,6 +864,28 @@ fn create_vt_compression_session(
             kVTCompressionPropertyKey_AllowFrameReordering,
             kCFBooleanFalse,
         );
+        let speed_prio_rc = VTSessionSetProperty(
+            session as CFTypeRef,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            kCFBooleanTrue,
+        );
+        let max_delay_rc = if !use_low_latency_rc {
+            let delay_one: i32 = 1;
+            let cf_delay = CFNumberCreate(
+                std::ptr::null(),
+                K_CF_NUMBER_SINT32,
+                &delay_one as *const _ as *const c_void,
+            );
+            let rc = VTSessionSetProperty(
+                session as CFTypeRef,
+                kVTCompressionPropertyKey_MaxFrameDelayCount,
+                cf_delay,
+            );
+            CFRelease(cf_delay);
+            rc
+        } else {
+            0
+        };
         let zero: i32 = 0;
         let cf_zero = CFNumberCreate(
             std::ptr::null(),
@@ -910,6 +948,17 @@ fn create_vt_compression_session(
                 detail: format!("VTCompressionSessionPrepareToEncodeFrames failed with OSStatus {prep}"),
             });
         }
+        info!(
+            "VideoToolbox encoder ready: {:?} {}x{}@{}fps {}kbps (llrc={} speed_prio_rc={} max_delay_rc={})",
+            config.codec,
+            config.width,
+            config.height,
+            config.fps,
+            config.bitrate_kbps,
+            use_low_latency_rc,
+            speed_prio_rc,
+            max_delay_rc
+        );
         Ok(session)
     }
 }
@@ -942,11 +991,11 @@ fn apply_vt_rate_control(session: VTCompressionSessionRef, bitrate_kbps: u32, fp
         );
         CFRelease(cf_fps);
 
-        // Keep 1.5x short-term burst headroom over AverageBitRate so 4K/5K desktop scrolling
-        // does not trip VideoToolbox's hard 1s DataRateLimits frame-drop ceiling while still
-        // bounding IDR / motion UDP burst spikes for Windows and mobile receivers.
-        let bytes_cap: f64 = (f64::from(bitrate_kbps) * 1000.0 / 8.0) * 1.5;
-        let window_sec: f64 = 1.0;
+        // Allow 2.5x short-term burst headroom across a 2s window so 4K/5K desktop scrolling
+        // does not hit VideoToolbox's hard DataRateLimits frame-drop ceiling; AverageBitRate
+        // governs long-term rate and MediaPacer shapes wire bursts.
+        let window_sec: f64 = 2.0;
+        let bytes_cap: f64 = (f64::from(bitrate_kbps) * 1000.0 / 8.0) * 2.5 * window_sec;
         let cf_bytes = CFNumberCreate(
             std::ptr::null(),
             K_CF_NUMBER_FLOAT64,

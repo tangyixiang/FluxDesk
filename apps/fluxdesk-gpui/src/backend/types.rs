@@ -48,6 +48,9 @@ pub enum BackendCommand {
     DisconnectStream {
         session_id: String,
     },
+    ReconnectStream {
+        session_id: String,
+    },
     DisconnectIncomingHost,
     SendFile {
         device: DeviceSnapshot,

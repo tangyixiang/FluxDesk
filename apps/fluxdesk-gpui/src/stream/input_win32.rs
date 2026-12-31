@@ -51,7 +51,6 @@ mod win32_impl {
 
     static SUBCLASSES: OnceLock<Mutex<HashMap<isize, Arc<SubclassState>>>> = OnceLock::new();
     static LL_HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
-    static ACTIVE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
     // Lock-free 256-bit bitmap tracking currently intercepted virtual-key codes for balanced keyups.
     static INTERCEPTED_VKS: [AtomicU64; 4] = [
         AtomicU64::new(0),
@@ -65,14 +64,9 @@ mod win32_impl {
         AtomicU64::new(0),
         AtomicU64::new(0),
     ];
-    static ACTIVE_HOOK_BRIDGE: OnceLock<Mutex<Option<Arc<StreamBridge>>>> = OnceLock::new();
 
     fn subclasses() -> &'static Mutex<HashMap<isize, Arc<SubclassState>>> {
         SUBCLASSES.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    fn hook_bridge_slot() -> &'static Mutex<Option<Arc<StreamBridge>>> {
-        ACTIVE_HOOK_BRIDGE.get_or_init(|| Mutex::new(None))
     }
 
     fn set_vk_intercepted(vk: u32, down: bool) {
@@ -199,7 +193,7 @@ mod win32_impl {
                 map.insert(hwnd_isize, state_with_prev);
             }
 
-            install_ll_keyboard_hook(hwnd_isize, Arc::clone(&bridge));
+            install_ll_keyboard_hook();
             bridge.native_keyboard_active.store(true, Ordering::Relaxed);
             sync_pointer_clip(hwnd, &bridge, focused);
 
@@ -249,22 +243,14 @@ mod win32_impl {
             })
             .unwrap_or((None, true));
 
-        if ACTIVE_HOOK_HWND.load(Ordering::Relaxed) == hwnd_isize {
-            ACTIVE_HOOK_HWND.store(0, Ordering::Relaxed);
-            for slot in &INTERCEPTED_VKS {
-                slot.store(0, Ordering::Relaxed);
-            }
-            if let Ok(mut slot) = hook_bridge_slot().lock() {
-                *slot = None;
-            }
-        }
         if no_remaining {
-            let hh = LL_HOOK_HANDLE.swap(0, Ordering::Relaxed);
+            let hh = LL_HOOK_HANDLE.swap(0, Ordering::AcqRel);
             if hh != 0 {
                 unsafe {
                     let _ = UnhookWindowsHookEx(HHOOK(hh as *mut std::ffi::c_void));
                 }
             }
+            clear_intercepted_vks();
         }
 
         if let Some(entry) = removed {
@@ -346,11 +332,7 @@ mod win32_impl {
         }
     }
 
-    fn install_ll_keyboard_hook(hwnd_isize: isize, bridge: Arc<StreamBridge>) {
-        if let Ok(mut slot) = hook_bridge_slot().lock() {
-            *slot = Some(bridge);
-        }
-        ACTIVE_HOOK_HWND.store(hwnd_isize, Ordering::Relaxed);
+    fn install_ll_keyboard_hook() {
         if LL_HOOK_HANDLE.load(Ordering::Relaxed) == 0 {
             if let Ok(hook) =
                 unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }
@@ -462,24 +444,22 @@ mod win32_impl {
         if code < 0 {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-        let target_hwnd = ACTIVE_HOOK_HWND.load(Ordering::Relaxed);
-        if target_hwnd == 0 {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        }
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
-        if fg != target_hwnd {
+        if fg == 0 {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
+        let bridge = subclasses()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&fg).map(|s| Arc::clone(&s.bridge)));
+        let Some(bridge) = bridge else {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        };
 
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         if (kb.flags.0 & LLKHF_INJECTED_FLAG) != 0 {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-
-        let bridge = hook_bridge_slot().lock().ok().and_then(|g| g.clone());
-        let Some(bridge) = bridge else {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        };
         let pressed = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
             && (kb.flags.0 & LLKHF_UP.0) == 0;
         let mods = compute_modifiers_mask_for(kb.vkCode, pressed);
@@ -538,24 +518,20 @@ mod win32_impl {
         let hwnd_isize = hwnd.0 as isize;
 
         if msg == WM_NCDESTROY {
-            let prev = subclasses()
+            let (prev, no_remaining) = subclasses()
                 .lock()
                 .ok()
-                .and_then(|mut map| map.remove(&hwnd_isize))
-                .map(|e| e.prev_wndproc)
-                .unwrap_or(0);
-            if ACTIVE_HOOK_HWND
-                .compare_exchange(hwnd_isize, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
+                .map(|mut map| {
+                    let prev = map.remove(&hwnd_isize).map(|e| e.prev_wndproc).unwrap_or(0);
+                    (prev, map.is_empty())
+                })
+                .unwrap_or((0, true));
+            if no_remaining {
                 let h = LL_HOOK_HANDLE.swap(0, Ordering::AcqRel);
                 if h != 0 {
                     unsafe {
                         let _ = UnhookWindowsHookEx(HHOOK(h as *mut std::ffi::c_void));
                     }
-                }
-                if let Ok(mut slot) = hook_bridge_slot().lock() {
-                    *slot = None;
                 }
                 clear_intercepted_vks();
             }

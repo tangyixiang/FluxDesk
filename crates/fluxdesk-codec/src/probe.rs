@@ -16,7 +16,7 @@ use crate::bitstream::{
 };
 use crate::{DecoderConfig, EncoderConfig, create_decoder, create_encoder};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 8;
+pub const CACHE_SCHEMA_VERSION: u32 = 9;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(12);
 const SMOKE_ENCODE_TIMEOUT: Duration = Duration::from_millis(2000);
 
@@ -590,7 +590,8 @@ fn probe_encoders_live(
         let supports_yuv444 = backend == MediaBackend::FfmpegNvenc
             && smoke_test_encoder(codec, backend, 1920, 1080, true).is_ok();
 
-        let max_fps = if is_hardware { 120 } else { 30 };
+        // Allow 60fps for multi-slice software decode (e.g. NVENC YUV 4:4:4 -> FfmpegSw).
+        let max_fps = if is_hardware { 120 } else { 60 };
         info!(
             "probe encoder passed: {:?} ({:?}) max={}x{}@{}fps yuv444={}",
             codec, backend, max_w, max_h, max_fps, supports_yuv444
@@ -651,7 +652,8 @@ fn probe_decoders_live(
             }
         };
 
-        let max_fps = if is_hardware { 120 } else { 30 };
+        // Allow 60fps for multi-slice software decode (e.g. NVENC YUV 4:4:4 -> FfmpegSw).
+        let max_fps = if is_hardware { 120 } else { 60 };
         // FFmpeg software H.264/HEVC decoders natively decode YUV 4:4:4; D3D11VA does not.
         let supports_yuv444 =
             backend == MediaBackend::FfmpegSw && matches!(codec, VideoCodec::H264 | VideoCodec::Hevc);

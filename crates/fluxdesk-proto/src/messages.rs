@@ -532,6 +532,47 @@ pub enum ControlMessage {
         ok: bool,
         reason: Option<String>,
     },
+    /// Attach a dedicated secondary mTLS-TCP connection for bulk clipboard sync (files/images/text)
+    /// so large clipboard transfers never head-of-line block interactive input on the primary
+    /// control channel.
+    AttachClipboardChannel {
+        session_id: String,
+    },
+    /// Begin streaming a clipboard file/directory tree batch (supports folders, empty dirs,
+    /// executable flags, and large batches without holding full bytes in memory).
+    ClipboardBatchBegin {
+        session_id: String,
+        batch_id: u64,
+        origin_device_id: String,
+        top_level_names: Vec<String>,
+        dirs: Vec<String>,
+    },
+    /// Begin streaming one regular file inside an active clipboard tree batch.
+    ClipboardBatchFileStart {
+        batch_id: u64,
+        rel_path: String,
+        size: u64,
+        executable: bool,
+    },
+    /// Stream one chunk of the active file in a clipboard tree batch.
+    ClipboardBatchFileChunk {
+        batch_id: u64,
+        data: Vec<u8>,
+    },
+    /// Finish the active file in a clipboard tree batch with its streaming SHA-256 hex digest.
+    ClipboardBatchFileEnd {
+        batch_id: u64,
+        sha256: String,
+    },
+    /// Commit a completed clipboard tree batch and publish its top-level entries to the OS clipboard.
+    ClipboardBatchEnd {
+        batch_id: u64,
+        batch_hash: String,
+    },
+    /// Abort an in-progress clipboard tree batch so the receiver discards its temporary staging dir.
+    ClipboardBatchAbort {
+        batch_id: u64,
+    },
 }
 
 #[cfg(test)]
@@ -559,5 +600,49 @@ mod tests {
         let bytes = encode_frame(&res).unwrap();
         let decoded: ControlMessage = decode_frame(&bytes[4..]).unwrap();
         assert_eq!(decoded, res);
+
+        let attach = ControlMessage::AttachClipboardChannel {
+            session_id: "sess-clip-01".to_string(),
+        };
+        let bytes = encode_frame(&attach).unwrap();
+        let decoded: ControlMessage = decode_frame(&bytes[4..]).unwrap();
+        assert_eq!(decoded, attach);
+
+        let batch_msgs = [
+            ControlMessage::ClipboardBatchBegin {
+                session_id: "sess-clip-01".to_string(),
+                batch_id: 7,
+                origin_device_id: "mac".to_string(),
+                top_level_names: vec!["FluxDesk.app".to_string()],
+                dirs: vec![
+                    "FluxDesk.app".to_string(),
+                    "FluxDesk.app/Contents".to_string(),
+                ],
+            },
+            ControlMessage::ClipboardBatchFileStart {
+                batch_id: 7,
+                rel_path: "FluxDesk.app/Contents/Info.plist".to_string(),
+                size: 128,
+                executable: false,
+            },
+            ControlMessage::ClipboardBatchFileChunk {
+                batch_id: 7,
+                data: b"plist".to_vec(),
+            },
+            ControlMessage::ClipboardBatchFileEnd {
+                batch_id: 7,
+                sha256: "abc123".to_string(),
+            },
+            ControlMessage::ClipboardBatchEnd {
+                batch_id: 7,
+                batch_hash: "def456".to_string(),
+            },
+            ControlMessage::ClipboardBatchAbort { batch_id: 7 },
+        ];
+        for msg in batch_msgs {
+            let bytes = encode_frame(&msg).unwrap();
+            let decoded: ControlMessage = decode_frame(&bytes[4..]).unwrap();
+            assert_eq!(decoded, msg);
+        }
     }
 }

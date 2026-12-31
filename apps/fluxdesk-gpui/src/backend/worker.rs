@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdesk_core::{
-    ActiveStreamSession, EasyTierSlot, EngineEvent, FluxDeskEngine, RouteKind, TransferRecord,
-    TransportMode, stop_easytier_slot,
+    ActiveStreamSession, DeviceSnapshot, EasyTierSlot, EngineEvent, FluxDeskEngine, RouteKind,
+    StreamExitReason, StreamPhase, StreamUiState, TransferRecord, TransportMode,
+    stop_easytier_slot,
 };
 use fluxdesk_platform::{
     FluxDeskPaths, LOG_NETWORK, LOG_SESSION, LOG_SYSTEM, LOG_TRANSFER, current_log_dir,
@@ -19,11 +20,27 @@ use fluxdesk_service::{
     HostWorkerIpcRequest, HostWorkerState, query_system_service_status,
     send_host_worker_ipc_request,
 };
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::backend::types::{ActiveStreamSummary, BackendCommand, UiSnapshot};
 use crate::stream::{ActiveStreamMeta, StreamBridge};
+
+const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+const RECONNECT_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
+const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const LAN_VERIFY_EVERY_N_TICKS: u32 = 4;
+
+struct ReconnectState {
+    device: DeviceSnapshot,
+    audio_muted: bool,
+    clipboard_enabled: bool,
+    game_mode: bool,
+    cancel: Arc<AtomicBool>,
+    retry_now: Arc<Notify>,
+    in_progress: Arc<AtomicBool>,
+}
 
 #[derive(Clone)]
 pub struct BackendHandle {
@@ -156,18 +173,33 @@ impl BackendHandle {
 
                     let active_streams: Arc<Mutex<HashMap<String, ActiveStreamSession>>> =
                         Arc::new(Mutex::new(HashMap::new()));
+                    let reconnecting_sessions: Arc<Mutex<HashMap<String, ReconnectState>>> =
+                        Arc::new(Mutex::new(HashMap::new()));
                     let promoting_sessions: Arc<Mutex<HashSet<String>>> =
                         Arc::new(Mutex::new(HashSet::new()));
                     let refreshing = Arc::new(AtomicBool::new(false));
                     let connecting_devices: Arc<Mutex<HashSet<String>>> =
                         Arc::new(Mutex::new(HashSet::new()));
-                    let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
-                    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut stream_tick = tokio::time::interval(STREAM_POLL_INTERVAL);
+                    stream_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut discovery_tick = tokio::time::interval(DISCOVERY_POLL_INTERVAL);
+                    discovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut discovery_tick_count: u32 = 0;
 
                     loop {
                         tokio::select! {
-                            _ = poll_tick.tick() => {
-                                poll_active_streams(&active_streams, &snapshot_bg, &stream_bridges_bg);
+                            _ = stream_tick.tick() => {
+                                poll_active_streams(
+                                    &engine,
+                                    &active_streams,
+                                    &snapshot_bg,
+                                    &stream_bridges_bg,
+                                    &reconnecting_sessions,
+                                );
+                            }
+                            _ = discovery_tick.tick() => {
+                                discovery_tick_count = discovery_tick_count.wrapping_add(1);
+                                let verify_lan = discovery_tick_count % LAN_VERIFY_EVERY_N_TICKS == 0;
                                 if !refreshing.swap(true, Ordering::AcqRel) {
                                     let eng_poll = Arc::clone(&engine);
                                     let snap_poll = Arc::clone(&snapshot_bg);
@@ -176,6 +208,9 @@ impl BackendHandle {
                                     let promo_poll = Arc::clone(&promoting_sessions);
                                     let flag_poll = Arc::clone(&refreshing);
                                     tokio::spawn(async move {
+                                        if verify_lan {
+                                            eng_poll.read().await.verify_lan_peers();
+                                        }
                                         #[cfg(target_os = "macos")]
                                         {
                                             let needs_perm_probe = snap_poll
@@ -206,6 +241,12 @@ impl BackendHandle {
                             }
                             Some(cmd) = rx.recv() => {
                                 if let BackendCommand::Shutdown(done_tx) = cmd {
+                                    if let Ok(mut rec_map) = reconnecting_sessions.lock() {
+                                        for (_, state) in rec_map.drain() {
+                                            state.cancel.store(true, Ordering::Release);
+                                            state.retry_now.notify_waiters();
+                                        }
+                                    }
                                     if let Ok(mut map) = stream_bridges_bg.lock() {
                                         for (_, bridge) in map.drain() {
                                             bridge.set_active_meta(None);
@@ -227,6 +268,13 @@ impl BackendHandle {
                                     }
                                     #[cfg(target_os = "windows")]
                                     if let Some(mut worker) = _portable_worker.take() {
+                                        let _ = tokio::task::spawn_blocking(|| {
+                                            let _ = send_host_worker_ipc_request(
+                                                &HostWorkerIpcRequest::DisconnectIncomingHost,
+                                            );
+                                        })
+                                        .await;
+                                        tokio::time::sleep(Duration::from_millis(80)).await;
                                         worker.stop();
                                     }
                                     let _ = done_tx.send(());
@@ -238,6 +286,7 @@ impl BackendHandle {
                                     &snapshot_bg,
                                     &active_streams,
                                     &stream_bridges_bg,
+                                    &reconnecting_sessions,
                                     &connecting_devices,
                                 ).await;
                             }
@@ -322,12 +371,20 @@ async fn dispatch_command(
     snapshot: &Arc<Mutex<UiSnapshot>>,
     active_streams: &Arc<Mutex<HashMap<String, ActiveStreamSession>>>,
     stream_bridges: &Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
+    reconnecting_sessions: &Arc<Mutex<HashMap<String, ReconnectState>>>,
     connecting_devices: &Arc<Mutex<HashSet<String>>>,
 ) {
     match cmd {
         BackendCommand::Refresh => {
+            engine.read().await.refresh_lan_discovery();
             spawn_permission_refresh(Arc::clone(snapshot), Duration::ZERO);
             refresh_snapshot(engine, snapshot).await;
+            let eng_follow = Arc::clone(engine);
+            let snap_follow = Arc::clone(snapshot);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                refresh_snapshot(&eng_follow, &snap_follow).await;
+            });
         }
         BackendCommand::DismissError => {
             if let Ok(mut s) = snapshot.lock() {
@@ -487,6 +544,22 @@ async fn dispatch_command(
                 );
                 return;
             }
+            let existing_reconnect_sid = reconnecting_sessions.lock().ok().and_then(|map| {
+                map.iter()
+                    .find(|(_, st)| st.device.device_id == device.device_id)
+                    .map(|(sid, _)| sid.clone())
+            });
+            if let Some(sid) = existing_reconnect_sid {
+                trigger_manual_reconnect(
+                    sid,
+                    engine,
+                    snapshot,
+                    active_streams,
+                    stream_bridges,
+                    reconnecting_sessions,
+                );
+                return;
+            }
             let inserted = connecting_devices
                 .lock()
                 .ok()
@@ -635,6 +708,12 @@ async fn dispatch_command(
             });
         }
         BackendCommand::DisconnectStream { session_id } => {
+            if let Ok(mut rec_map) = reconnecting_sessions.lock() {
+                if let Some(st) = rec_map.remove(&session_id) {
+                    st.cancel.store(true, Ordering::Release);
+                    st.retry_now.notify_waiters();
+                }
+            }
             let prev = active_streams
                 .lock()
                 .ok()
@@ -663,6 +742,16 @@ async fn dispatch_command(
                     session.close().await;
                 });
             }
+        }
+        BackendCommand::ReconnectStream { session_id } => {
+            trigger_manual_reconnect(
+                session_id,
+                engine,
+                snapshot,
+                active_streams,
+                stream_bridges,
+                reconnecting_sessions,
+            );
         }
         BackendCommand::DisconnectIncomingHost => {
             #[cfg(target_os = "windows")]
@@ -1007,12 +1096,356 @@ fn reconcile_active_stream_routes(
     }
 }
 
+fn trigger_manual_reconnect(
+    session_id: String,
+    engine: &Arc<RwLock<FluxDeskEngine>>,
+    snapshot: &Arc<Mutex<UiSnapshot>>,
+    active_streams: &Arc<Mutex<HashMap<String, ActiveStreamSession>>>,
+    stream_bridges: &Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
+    reconnecting_sessions: &Arc<Mutex<HashMap<String, ReconnectState>>>,
+) {
+    let existing = reconnecting_sessions.lock().ok().and_then(|map| {
+        map.get(&session_id).map(|st| {
+            (
+                st.in_progress.load(Ordering::Acquire),
+                Arc::clone(&st.retry_now),
+                st.device.clone(),
+                st.audio_muted,
+                st.clipboard_enabled,
+                st.game_mode,
+            )
+        })
+    });
+    if let Some((in_progress, retry_now, device, audio_muted, clipboard_enabled, game_mode)) =
+        existing
+    {
+        if in_progress {
+            retry_now.notify_one();
+            return;
+        }
+        let Some(bridge) = stream_bridges
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&session_id).cloned())
+        else {
+            return;
+        };
+        start_in_place_reconnect(
+            session_id,
+            device,
+            audio_muted,
+            clipboard_enabled,
+            game_mode,
+            true,
+            bridge,
+            engine,
+            snapshot,
+            active_streams,
+            reconnecting_sessions,
+        );
+        return;
+    }
+
+    let prev = active_streams
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&session_id));
+    let Some(bridge) = stream_bridges
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&session_id).cloned())
+    else {
+        return;
+    };
+    let Some(meta) = bridge.active_meta() else {
+        return;
+    };
+    let (audio_muted, clipboard_enabled) = match &prev {
+        Some(sess) => (sess.is_audio_muted(), sess.is_clipboard_enabled()),
+        None => (
+            meta.audio_muted.load(Ordering::Relaxed),
+            meta.clipboard_enabled.load(Ordering::Relaxed),
+        ),
+    };
+    let game_mode = bridge.game_mode.load(Ordering::Relaxed);
+    if let Some(mut old_sess) = prev {
+        tokio::spawn(async move {
+            old_sess.close().await;
+        });
+    }
+    start_in_place_reconnect(
+        session_id,
+        meta.device,
+        audio_muted,
+        clipboard_enabled,
+        game_mode,
+        true,
+        bridge,
+        engine,
+        snapshot,
+        active_streams,
+        reconnecting_sessions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_in_place_reconnect(
+    sid: String,
+    device: DeviceSnapshot,
+    audio_muted: bool,
+    clipboard_enabled: bool,
+    game_mode: bool,
+    immediate_first_attempt: bool,
+    bridge: Arc<StreamBridge>,
+    engine: &Arc<RwLock<FluxDeskEngine>>,
+    snapshot: &Arc<Mutex<UiSnapshot>>,
+    active_streams: &Arc<Mutex<HashMap<String, ActiveStreamSession>>>,
+    reconnecting_sessions: &Arc<Mutex<HashMap<String, ReconnectState>>>,
+) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let retry_now = Arc::new(Notify::new());
+    let in_progress = Arc::new(AtomicBool::new(true));
+
+    if let Ok(mut map) = reconnecting_sessions.lock() {
+        if let Some(prev) = map.insert(
+            sid.clone(),
+            ReconnectState {
+                device: device.clone(),
+                audio_muted,
+                clipboard_enabled,
+                game_mode,
+                cancel: Arc::clone(&cancel),
+                retry_now: Arc::clone(&retry_now),
+                in_progress: Arc::clone(&in_progress),
+            },
+        ) {
+            prev.cancel.store(true, Ordering::Release);
+            prev.retry_now.notify_waiters();
+        }
+    }
+
+    let mut initial_ui = bridge.snapshot_ui_state().unwrap_or_else(|| {
+        let fallback_profile = bridge
+            .active_meta()
+            .map(|m| m.negotiated)
+            .unwrap_or_else(|| fluxdesk_proto::StreamProfile {
+                codec: fluxdesk_proto::VideoCodec::H264,
+                host_backend: fluxdesk_proto::MediaBackend::FfmpegOpenH264,
+                client_backend: fluxdesk_proto::MediaBackend::FfmpegSw,
+                capture_width: 1920,
+                capture_height: 1080,
+                encode_width: 1920,
+                encode_height: 1080,
+                fps: 60,
+                bitrate_kbps: 15_000,
+                tier_index: 0,
+                host_dpi_scale_pct: 100,
+                hdr: false,
+                yuv444: false,
+                audio_opus_frame_ms: 5,
+                mtu: 1320,
+            });
+        StreamUiState::initial(StreamPhase::Reconnecting, 1, 1, &fallback_profile)
+    });
+    initial_ui.phase = StreamPhase::Reconnecting;
+    initial_ui.reconnect_attempt = 1;
+    initial_ui.reconnect_max = MAX_AUTO_RECONNECT_ATTEMPTS;
+    initial_ui.status_notice = None;
+    if initial_ui.last_error.is_none() {
+        initial_ui.last_error = Some("网络连接中断".to_string());
+    }
+    let (ui_tx, ui_rx) = watch::channel(initial_ui);
+    bridge.replace_ui_state_rx(ui_rx);
+
+    if let Ok(mut s) = snapshot.lock() {
+        if let Some(entry) = s.active_streams.iter_mut().find(|a| a.session_id == sid) {
+            entry.route_label = "正在重连...".to_string();
+        }
+        s.status_message = Some(format!("{} 网络断开，正在尝试重连...", device.hostname));
+        s.revision = s.revision.wrapping_add(1);
+    }
+
+    let eng_arc = Arc::clone(engine);
+    let snap = Arc::clone(snapshot);
+    let streams_map = Arc::clone(active_streams);
+    let rec_map = Arc::clone(reconnecting_sessions);
+    tokio::spawn(async move {
+        let mut last_err: Option<String> = None;
+        for attempt in 1..=MAX_AUTO_RECONNECT_ATTEMPTS {
+            if cancel.load(Ordering::Acquire) {
+                in_progress.store(false, Ordering::Release);
+                return;
+            }
+            ui_tx.send_modify(|st| {
+                st.phase = StreamPhase::Reconnecting;
+                st.reconnect_attempt = attempt;
+                st.reconnect_max = MAX_AUTO_RECONNECT_ATTEMPTS;
+                st.status_notice = None;
+                if let Some(ref e) = last_err {
+                    st.last_error = Some(e.clone());
+                }
+            });
+
+            let wait_secs = if attempt == 1 && immediate_first_attempt {
+                0
+            } else {
+                RECONNECT_BACKOFF_SECS
+                    .get(usize::from(attempt - 1))
+                    .copied()
+                    .unwrap_or(3)
+            };
+            if wait_secs > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    _ = retry_now.notified() => {}
+                }
+            }
+            if cancel.load(Ordering::Acquire) {
+                in_progress.store(false, Ordering::Release);
+                return;
+            }
+
+            let target_device = snap
+                .lock()
+                .ok()
+                .and_then(|s| {
+                    s.devices
+                        .iter()
+                        .find(|d| d.device_id == device.device_id)
+                        .cloned()
+                })
+                .unwrap_or_else(|| device.clone());
+
+            let bridge_frame = Arc::clone(&bridge);
+            let frame_sink: fluxdesk_core::DecodedFrameSink =
+                Arc::new(move |frame| bridge_frame.emit_frame(&frame));
+            let bridge_cursor = Arc::clone(&bridge);
+            let cursor_sink: fluxdesk_core::CursorShapeSink = Arc::new(move |shape| {
+                bridge_cursor.emit_cursor(shape);
+            });
+            let connect_res = {
+                let eng = eng_arc.read().await;
+                eng.connect_device(&target_device, frame_sink, cursor_sink)
+                    .await
+            };
+            if cancel.load(Ordering::Acquire) {
+                if let Ok(mut session) = connect_res {
+                    session.close().await;
+                }
+                in_progress.store(false, Ordering::Release);
+                return;
+            }
+            match connect_res {
+                Ok(new_session) => {
+                    new_session.set_audio_muted(audio_muted);
+                    new_session.set_clipboard_enabled(clipboard_enabled);
+                    let new_route_label = route_kind_label(new_session.endpoint.route);
+                    bridge.set_active_meta(Some(ActiveStreamMeta {
+                        session_id: sid.clone(),
+                        device: target_device.clone(),
+                        negotiated: new_session.negotiated.clone(),
+                        remote_os: new_session.remote_os,
+                        remote_displays: new_session.remote_displays.clone(),
+                        remote_virtual_display_supported: new_session
+                            .remote_virtual_display_supported,
+                        remote_privacy_supported: new_session.remote_privacy_supported,
+                        remote_display_match_supported: new_session.remote_display_match_supported,
+                        supports_yuv444: new_session.supports_yuv444,
+                        game_mode,
+                        scale_mode: bridge.scale_mode(),
+                        sharpen: bridge.sharpen(),
+                        srgb_color_space: bridge.srgb_color_space(),
+                        route_label: new_route_label.clone(),
+                        input_tx: new_session.input_tx.clone(),
+                        ctrl_cmd_tx: new_session.ctrl_cmd_tx.clone(),
+                        hud_stats: Arc::clone(&new_session.hud_stats),
+                        ui_state: new_session.ui_state.clone(),
+                        audio_muted: Arc::clone(&new_session.audio_muted),
+                        clipboard_enabled: Arc::clone(&new_session.clipboard_enabled),
+                    }));
+                    if let Ok(mut map) = streams_map.lock() {
+                        map.insert(sid.clone(), new_session);
+                    }
+                    if let Ok(mut map) = rec_map.lock() {
+                        map.remove(&sid);
+                    }
+                    info!(
+                        target: LOG_SESSION,
+                        "in-place reconnect succeeded on attempt {}/{}: host={} session_id={} route={}",
+                        attempt,
+                        MAX_AUTO_RECONNECT_ATTEMPTS,
+                        target_device.hostname,
+                        sid,
+                        new_route_label
+                    );
+                    if let Ok(mut s) = snap.lock() {
+                        if let Some(entry) =
+                            s.active_streams.iter_mut().find(|a| a.session_id == sid)
+                        {
+                            entry.route_label = new_route_label;
+                        } else {
+                            s.active_streams.push(ActiveStreamSummary {
+                                session_id: sid.clone(),
+                                device_id: target_device.device_id.clone(),
+                                hostname: target_device.hostname.clone(),
+                                route_label: new_route_label,
+                            });
+                        }
+                        s.last_error = None;
+                        s.status_message = Some(format!("{} 已重新连接", target_device.hostname));
+                        s.revision = s.revision.wrapping_add(1);
+                    }
+                    in_progress.store(false, Ordering::Release);
+                    return;
+                }
+                Err(err) => {
+                    let err_text = format!("{err:#}");
+                    warn!(
+                        target: LOG_SESSION,
+                        "reconnect attempt {}/{} failed for {} (session_id={}): {}",
+                        attempt,
+                        MAX_AUTO_RECONNECT_ATTEMPTS,
+                        target_device.hostname,
+                        sid,
+                        err_text
+                    );
+                    last_err = Some(err_text);
+                }
+            }
+        }
+
+        if !cancel.load(Ordering::Acquire) {
+            let summary = match last_err {
+                Some(e) => format!("已重连 {} 次仍失败: {e}", MAX_AUTO_RECONNECT_ATTEMPTS),
+                None => format!("已重连 {} 次仍失败", MAX_AUTO_RECONNECT_ATTEMPTS),
+            };
+            ui_tx.send_modify(|st| {
+                st.phase = StreamPhase::Disconnected;
+                st.reconnect_attempt = MAX_AUTO_RECONNECT_ATTEMPTS;
+                st.reconnect_max = MAX_AUTO_RECONNECT_ATTEMPTS;
+                st.status_notice = None;
+                st.last_error = Some(summary);
+            });
+            if let Ok(mut s) = snap.lock() {
+                if let Some(entry) = s.active_streams.iter_mut().find(|a| a.session_id == sid) {
+                    entry.route_label = "连接已断开".to_string();
+                }
+                s.status_message = Some(format!("{} 连接已断开", device.hostname));
+                s.revision = s.revision.wrapping_add(1);
+            }
+        }
+        in_progress.store(false, Ordering::Release);
+    });
+}
+
 fn poll_active_streams(
+    engine: &Arc<RwLock<FluxDeskEngine>>,
     active_streams: &Arc<Mutex<HashMap<String, ActiveStreamSession>>>,
     snapshot: &Arc<Mutex<UiSnapshot>>,
     stream_bridges: &Arc<Mutex<HashMap<String, Arc<StreamBridge>>>>,
+    reconnecting_sessions: &Arc<Mutex<HashMap<String, ReconnectState>>>,
 ) {
-    let mut exited_sessions: Vec<(String, String)> = Vec::new();
+    let mut exited_sessions: Vec<(String, ActiveStreamSession)> = Vec::new();
     if let Ok(mut guard) = active_streams.lock() {
         let dead_ids: Vec<String> = guard
             .iter_mut()
@@ -1020,30 +1453,87 @@ fn poll_active_streams(
             .collect();
         for sid in dead_ids {
             if let Some(sess) = guard.remove(&sid) {
-                exited_sessions.push((sid, sess.device_name.clone()));
+                exited_sessions.push((sid, sess));
             }
         }
     }
 
-    if !exited_sessions.is_empty() {
-        for (sid, name) in &exited_sessions {
-            warn!(
-                target: LOG_SESSION,
-                "active stream session ended: host={} session_id={}",
-                name, sid
-            );
-            if let Ok(mut map) = stream_bridges.lock() {
-                if let Some(bridge) = map.remove(sid) {
-                    bridge.set_active_meta(None);
+    if exited_sessions.is_empty() {
+        return;
+    }
+
+    let mut closed_notices: Vec<(String, String)> = Vec::new();
+    for (sid, sess) in exited_sessions {
+        let reason = sess.exit_reason();
+        info!(
+            target: LOG_SESSION,
+            "active stream session exited: host={} session_id={} reason={:?}",
+            sess.device_name, sid, reason
+        );
+        if reason == StreamExitReason::NetworkLost {
+            let bridge_opt = stream_bridges
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&sid).cloned());
+            if let Some(bridge) = bridge_opt {
+                let device = bridge
+                    .active_meta()
+                    .map(|m| m.device)
+                    .or_else(|| {
+                        snapshot.lock().ok().and_then(|s| {
+                            s.devices
+                                .iter()
+                                .find(|d| d.device_id == sess.device_id)
+                                .cloned()
+                        })
+                    });
+                if let Some(device) = device {
+                    let game_mode = bridge.game_mode.load(Ordering::Relaxed);
+                    start_in_place_reconnect(
+                        sid,
+                        device,
+                        sess.is_audio_muted(),
+                        sess.is_clipboard_enabled(),
+                        game_mode,
+                        false,
+                        bridge,
+                        engine,
+                        snapshot,
+                        active_streams,
+                        reconnecting_sessions,
+                    );
+                    continue;
                 }
             }
         }
+
+        if let Ok(mut rec_map) = reconnecting_sessions.lock() {
+            if let Some(st) = rec_map.remove(&sid) {
+                st.cancel.store(true, Ordering::Release);
+                st.retry_now.notify_waiters();
+            }
+        }
+        if let Ok(mut map) = stream_bridges.lock() {
+            if let Some(bridge) = map.remove(&sid) {
+                bridge.set_active_meta(None);
+            }
+        }
+        let notice = match reason {
+            StreamExitReason::PeerEnded => format!("{} 已关闭连接", sess.device_name),
+            StreamExitReason::Preempted => format!("{} 已被其他设备接管", sess.device_name),
+            StreamExitReason::LocalClosed => format!("已断开与 {} 的远程会话", sess.device_name),
+            _ => format!("{} 串流会话已结束", sess.device_name),
+        };
+        closed_notices.push((sid, notice));
+    }
+
+    if !closed_notices.is_empty() {
         if let Ok(mut s) = snapshot.lock() {
-            for (sid, _) in &exited_sessions {
+            for (sid, _) in &closed_notices {
                 s.active_streams.retain(|a| &a.session_id != sid);
             }
-            if let Some((_, last_name)) = exited_sessions.last() {
-                s.status_message = Some(format!("{last_name} 串流会话已结束"));
+            if let Some((_, last_notice)) = closed_notices.last() {
+                s.status_message = Some(last_notice.clone());
             }
             s.revision = s.revision.wrapping_add(1);
         }

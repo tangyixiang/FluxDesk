@@ -191,6 +191,7 @@ pub struct StreamPreset {
     /// When true, swap macOS Command and Windows Control across platforms. Defaults to false (preserve each OS's native shortcuts).
     #[serde(default)]
     pub swap_cmd_ctrl: bool,
+    #[serde(default = "default_true")]
     pub clipboard_sync: bool,
     #[serde(default = "default_true")]
     pub enable_audio: bool,
@@ -198,7 +199,7 @@ pub struct StreamPreset {
     pub scale_mode: VideoScaleMode,
     #[serde(default)]
     pub fullscreen: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sharpen: bool,
     /// When true on macOS, clamp the video Metal layer to kCGColorSpaceSRGB instead of passing
     /// through to the display's native color space (e.g. Display P3).
@@ -225,7 +226,7 @@ impl Default for StreamPreset {
             enable_audio: true,
             scale_mode: VideoScaleMode::Contain,
             fullscreen: false,
-            sharpen: true,
+            sharpen: false,
             srgb_color_space: false,
             match_client_resolution: true,
         }

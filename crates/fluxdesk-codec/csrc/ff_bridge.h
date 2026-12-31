@@ -83,6 +83,12 @@ typedef struct FfDecFrame {
     uint32_t       height;
     int64_t        pts_us;
     int32_t        is_full_range;
+    int32_t        color_range;
+    int32_t        ctx_color_range;
+    int32_t        colorspace;
+    int32_t        color_primaries;
+    int32_t        color_trc;
+    int32_t        av_pix_fmt;
 } FfDecFrame;
 
 int ff_enc_create(

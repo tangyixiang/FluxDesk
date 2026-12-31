@@ -117,7 +117,7 @@ impl StreamBridge {
             cached_client_w: AtomicU32::new(0),
             cached_client_h: AtomicU32::new(0),
             scale_mode: AtomicU8::new(VideoScaleMode::Contain.to_u8()),
-            sharpen: AtomicBool::new(true),
+            sharpen: AtomicBool::new(false),
             srgb_color_space: AtomicBool::new(false),
             gamma_22_to_srgb: AtomicBool::new(false),
             screenshot_pending: AtomicBool::new(false),
@@ -175,6 +175,16 @@ impl StreamBridge {
 
     pub fn active_meta(&self) -> Option<ActiveStreamMeta> {
         self.meta.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Replace the `StreamUiState` watch receiver on an open stream window without disturbing
+    /// the attached native renderer (used for in-place auto-reconnect).
+    pub fn replace_ui_state_rx(&self, ui_state: watch::Receiver<StreamUiState>) {
+        if let Ok(mut g) = self.meta.lock() {
+            if let Some(meta) = g.as_mut() {
+                meta.ui_state = ui_state;
+            }
+        }
     }
 
     pub fn snapshot_ui_state(&self) -> Option<StreamUiState> {
@@ -627,7 +637,7 @@ mod tests {
             supports_yuv444: false,
             game_mode: false,
             scale_mode: VideoScaleMode::Contain,
-            sharpen: true,
+            sharpen: false,
             srgb_color_space: false,
             route_label: "LAN".to_string(),
             input_tx,

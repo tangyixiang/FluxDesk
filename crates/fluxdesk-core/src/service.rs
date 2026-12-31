@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use fluxdesk_codec::{create_encoder, load_cached_capabilities_only, load_or_probe_capabilities};
 use fluxdesk_platform::{
-    DisplayManager, FluxDeskPaths, LOG_SESSION, PermissionCheck, SecretStore, check_permissions,
-    check_permissions_cached, local_ipv4_addresses, machine_hostname,
+    DisplayManager, FluxDeskPaths, LOG_SESSION, LOG_TRANSFER, PermissionCheck, SecretStore,
+    check_permissions, check_permissions_cached, local_ipv4_addresses, machine_hostname,
     recover_displays_if_sentinel_present,
 };
 use fluxdesk_proto::{
@@ -15,7 +15,7 @@ use fluxdesk_proto::{
     PowerActionKind, RuntimeVersions, StreamProfile, StreamRequestSpec, encode_easytier_hostname,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::config::{AppConfig, StreamPreset};
@@ -28,7 +28,8 @@ use crate::mux::{
 };
 use crate::negotiation::build_profile_ladder;
 use crate::pipeline::{
-    CursorShapeSink, DecodedFrameSink, HostPipelineParams, spawn_host_media_pipeline,
+    CursorShapeSink, DecodedFrameSink, HOST_CLIENT_IDLE_TIMEOUT, HostPipelineParams,
+    spawn_host_media_pipeline,
 };
 use crate::runtime::easytier::{EasyTierPeer, EasyTierSupervisor, locate_easytier_binaries};
 use crate::session::{
@@ -61,6 +62,8 @@ struct LastHostNegotiation {
 }
 
 pub type EasyTierSlot = Arc<Mutex<Option<Arc<Mutex<EasyTierSupervisor>>>>>;
+type ClipboardChannelSlot =
+    Arc<Mutex<Option<(String, String, mpsc::UnboundedSender<ControlSession>)>>>;
 
 pub fn stop_easytier_slot(slot: &EasyTierSlot) {
     let existing = slot.lock().ok().and_then(|mut g| g.take());
@@ -88,6 +91,8 @@ pub struct FluxDeskEngine {
     active_host_shutdown: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_host_done: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     active_host_preempt: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+    active_host_graceful_end: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    active_host_clipboard_channel: ClipboardChannelSlot,
     last_host_negotiated: Arc<Mutex<Option<LastHostNegotiation>>>,
 }
 
@@ -114,6 +119,8 @@ impl FluxDeskEngine {
             active_host_shutdown: Arc::new(Mutex::new(None)),
             active_host_done: Arc::new(Mutex::new(None)),
             active_host_preempt: Arc::new(Mutex::new(None)),
+            active_host_graceful_end: Arc::new(Mutex::new(None)),
+            active_host_clipboard_channel: Arc::new(Mutex::new(None)),
             last_host_negotiated: Arc::new(Mutex::new(None)),
         })
     }
@@ -148,18 +155,42 @@ impl FluxDeskEngine {
 
     /// Terminate the currently active incoming host remote-control session, if any.
     pub fn disconnect_active_host_session(&self) -> bool {
+        let sent_graceful = self
+            .active_host_graceful_end
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .is_some_and(|tx| tx.send(()).is_ok());
         let flag = self
             .active_host_shutdown
             .lock()
             .ok()
             .and_then(|mut g| g.take());
-        if let Some(f) = flag {
-            f.store(true, Ordering::Relaxed);
+        if sent_graceful || flag.is_some() {
+            if !sent_graceful {
+                if let Some(f) = flag {
+                    f.store(true, Ordering::Relaxed);
+                }
+            }
             info!(target: LOG_SESSION, "local user disconnected active incoming host session");
             let _ = self.events_tx.send(EngineEvent::HostSessionChanged(None));
             true
         } else {
             false
+        }
+    }
+
+    /// Issue RFC 6762 mDNS verification probes for cached LAN peers.
+    pub fn verify_lan_peers(&self) {
+        if let Some(ref lan) = self.lan {
+            lan.verify_cached_peers();
+        }
+    }
+
+    /// Actively re-browse LAN mDNS peers and verify cached entries immediately.
+    pub fn refresh_lan_discovery(&self) {
+        if let Some(ref lan) = self.lan {
+            lan.refresh_now();
         }
     }
 
@@ -314,6 +345,8 @@ impl FluxDeskEngine {
             let shutdown_slot_for_ctrl = Arc::clone(&self.active_host_shutdown);
             let done_slot_for_ctrl = Arc::clone(&self.active_host_done);
             let preempt_slot_for_ctrl = Arc::clone(&self.active_host_preempt);
+            let graceful_end_slot_for_ctrl = Arc::clone(&self.active_host_graceful_end);
+            let clip_chan_slot_for_ctrl = Arc::clone(&self.active_host_clipboard_channel);
             let last_neg_for_ctrl = Arc::clone(&self.last_host_negotiated);
             let events_for_ctrl = self.events_tx.clone();
             let state_dir_for_ctrl = self.paths.config_dir.clone();
@@ -340,6 +373,8 @@ impl FluxDeskEngine {
                     let shutdown_slot = Arc::clone(&shutdown_slot_for_ctrl);
                     let done_slot = Arc::clone(&done_slot_for_ctrl);
                     let preempt_slot = Arc::clone(&preempt_slot_for_ctrl);
+                    let graceful_end_slot = Arc::clone(&graceful_end_slot_for_ctrl);
+                    let clip_chan_slot = Arc::clone(&clip_chan_slot_for_ctrl);
                     let last_neg = Arc::clone(&last_neg_for_ctrl);
                     let events_tx = events_for_ctrl.clone();
                     let state_dir = state_dir_for_ctrl.clone();
@@ -371,6 +406,8 @@ impl FluxDeskEngine {
                             shutdown_slot,
                             done_slot,
                             preempt_slot,
+                            graceful_end_slot,
+                            clip_chan_slot,
                             last_neg,
                             events_tx,
                             state_dir,
@@ -408,6 +445,27 @@ impl FluxDeskEngine {
     }
 
     pub async fn shutdown(&mut self) {
+        let sent_graceful = self
+            .active_host_graceful_end
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .is_some_and(|tx| tx.send(()).is_ok());
+        if sent_graceful {
+            let done_rx = self
+                .active_host_done
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(rx) = done_rx {
+                let _ = tokio::time::timeout(Duration::from_millis(150), rx).await;
+            }
+        }
+        if let Ok(mut slot) = self.active_host_shutdown.lock() {
+            if let Some(flag) = slot.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
         self.disconnect_easytier();
         self.lan = None;
         if let Some(ctrl) = self.control_server.take() {
@@ -743,6 +801,8 @@ async fn handle_incoming_control_session(
     shutdown_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     done_slot: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     preempt_slot: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+    graceful_end_slot: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    clip_chan_slot: ClipboardChannelSlot,
     last_neg: Arc<Mutex<Option<LastHostNegotiation>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     state_dir: std::path::PathBuf,
@@ -986,6 +1046,11 @@ async fn handle_incoming_control_session(
                 });
             }
 
+            let (clip_chan_tx, clip_chan_rx) = mpsc::unbounded_channel::<ControlSession>();
+            if let Ok(mut slot) = clip_chan_slot.lock() {
+                *slot = Some((session_id.clone(), peer_id.clone(), clip_chan_tx));
+            }
+
             if let Err(err) = sess
                 .send_control(&ControlMessage::StreamReady {
                     session_id: session_id.clone(),
@@ -1000,20 +1065,22 @@ async fn handle_incoming_control_session(
                 .await
             {
                 warn!("failed to send StreamReady to {peer_name} ({peer_id}): {err:#}");
+                clear_clipboard_channel_slot(&clip_chan_slot, &session_id);
                 if let Ok(mut c) = coord.lock() {
                     c.close_for(coord_sid, CloseReason::PeerClosed);
                 }
                 return;
             }
             info!(
-                "host launching v4 TCP+UDP streaming pipeline for {peer_name} ({peer_id}): session_id={} tiers={} {:?} {}x{}@{}fps yuv444={}",
+                "host launching v4 TCP+UDP streaming pipeline for {peer_name} ({peer_id}): session_id={} tiers={} {:?} {}x{}@{}fps yuv444={} clipboard={}",
                 session_id,
                 available_tiers,
                 negotiated.codec,
                 negotiated.encode_width,
                 negotiated.encode_height,
                 negotiated.fps,
-                negotiated.yuv444
+                negotiated.yuv444,
+                spec.enable_clipboard_sync
             );
 
             launch_host_pipeline(
@@ -1036,6 +1103,9 @@ async fn handle_incoming_control_session(
                 shutdown_slot,
                 done_slot,
                 preempt_slot,
+                graceful_end_slot,
+                clip_chan_slot,
+                clip_chan_rx,
                 events_tx,
                 state_dir,
                 transfers_dir,
@@ -1074,6 +1144,10 @@ async fn handle_incoming_control_session(
             };
             let active_profile = prev_neg.tiers[0].clone();
             let available_tiers = prev_neg.tiers.len();
+            let (clip_chan_tx, clip_chan_rx) = mpsc::unbounded_channel::<ControlSession>();
+            if let Ok(mut slot) = clip_chan_slot.lock() {
+                *slot = Some((session_id.clone(), peer_id.clone(), clip_chan_tx));
+            }
             if sess
                 .send_control(&ControlMessage::StreamReady {
                     session_id: session_id.clone(),
@@ -1088,6 +1162,7 @@ async fn handle_incoming_control_session(
                 .await
                 .is_err()
             {
+                clear_clipboard_channel_slot(&clip_chan_slot, &session_id);
                 if let Ok(mut c) = coord.lock() {
                     c.close_for(coord_sid, CloseReason::PeerClosed);
                 }
@@ -1113,11 +1188,41 @@ async fn handle_incoming_control_session(
                 shutdown_slot,
                 done_slot,
                 preempt_slot,
+                graceful_end_slot,
+                clip_chan_slot,
+                clip_chan_rx,
                 events_tx,
                 state_dir,
                 transfers_dir,
                 stun_servers,
             );
+        }
+        ControlMessage::AttachClipboardChannel { session_id } => {
+            let target = clip_chan_slot.lock().ok().and_then(|g| {
+                g.as_ref().and_then(|(active_sid, active_peer, tx)| {
+                    if active_sid == &session_id && active_peer == &peer_id {
+                        Some(tx.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            match target {
+                Some(tx) => {
+                    if tx.send(sess).is_err() {
+                        warn!(
+                            target: LOG_TRANSFER,
+                            "clipboard channel attach dropped for ended session_id={session_id}"
+                        );
+                    }
+                }
+                None => {
+                    warn!(
+                        target: LOG_TRANSFER,
+                        "rejected AttachClipboardChannel from {peer_name} ({peer_id}) for unknown session_id={session_id}"
+                    );
+                }
+            }
         }
         ControlMessage::PowerAction { action } => {
             info!(
@@ -1174,6 +1279,17 @@ async fn stop_and_wait_previous_host_pipeline(
     }
 }
 
+fn clear_clipboard_channel_slot(slot: &ClipboardChannelSlot, session_id: &str) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|(active_sid, _, _)| active_sid == session_id)
+        {
+            *guard = None;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_host_pipeline(
     sess: ControlSession,
@@ -1195,6 +1311,9 @@ fn launch_host_pipeline(
     shutdown_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     done_slot: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     preempt_slot: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+    graceful_end_slot: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    clip_chan_slot: ClipboardChannelSlot,
+    clip_chan_rx: mpsc::UnboundedReceiver<ControlSession>,
     events_tx: broadcast::Sender<EngineEvent>,
     state_dir: std::path::PathBuf,
     transfers_dir: std::path::PathBuf,
@@ -1204,6 +1323,7 @@ fn launch_host_pipeline(
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let done_signal = PipelineDoneSignal(Some(done_tx));
     let (p_tx, p_rx) = oneshot::channel::<String>();
+    let (end_tx, end_rx) = oneshot::channel::<()>();
     if let Ok(mut slot) = shutdown_slot.lock() {
         *slot = Some(Arc::clone(&shutdown));
     }
@@ -1212,6 +1332,9 @@ fn launch_host_pipeline(
     }
     if let Ok(mut slot) = preempt_slot.lock() {
         *slot = Some(p_tx);
+    }
+    if let Ok(mut slot) = graceful_end_slot.lock() {
+        *slot = Some(end_tx);
     }
     let coord_exit = Arc::clone(&coord);
     let events_tx_transfer = events_tx.clone();
@@ -1234,6 +1357,7 @@ fn launch_host_pipeline(
         let _ = events_tx_transfer.send(EngineEvent::TransferUpdated(rec));
     });
     let initial_game_mode = spec.game_mode;
+    let session_id_cleanup = session_id.clone();
 
     spawn_host_media_pipeline(
         sess,
@@ -1256,11 +1380,15 @@ fn launch_host_pipeline(
             transfers_dir,
             stun_servers,
             preempt_rx: p_rx,
+            graceful_end_rx: end_rx,
             shutdown,
+            client_idle_timeout: HOST_CLIENT_IDLE_TIMEOUT,
+            clipboard_channel_rx: Some(clip_chan_rx),
             on_transfer,
             encoder_factory: Arc::new(create_encoder),
             on_exit: Box::new(move |clean_end| {
                 let _done = done_signal;
+                clear_clipboard_channel_slot(&clip_chan_slot, &session_id_cleanup);
                 let _ = events_tx_exit.send(EngineEvent::HostSessionChanged(None));
                 info!(
                     target: LOG_SESSION,
@@ -1561,6 +1689,9 @@ mod tests {
         let shutdown_slot = Arc::new(Mutex::new(None));
         let done_slot = Arc::new(Mutex::new(None));
         let preempt_slot = Arc::new(Mutex::new(None));
+        let graceful_end_slot = Arc::new(Mutex::new(None));
+        let clip_chan_slot = Arc::new(Mutex::new(None));
+        let (_clip_chan_tx, clip_chan_rx) = mpsc::unbounded_channel();
         let temp_dir =
             std::env::temp_dir().join(format!("fluxdesk-loopback-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
@@ -1586,6 +1717,9 @@ mod tests {
             Arc::clone(&shutdown_slot),
             Arc::clone(&done_slot),
             Arc::clone(&preempt_slot),
+            Arc::clone(&graceful_end_slot),
+            Arc::clone(&clip_chan_slot),
+            clip_chan_rx,
             events_tx,
             temp_dir.clone(),
             temp_dir.clone(),

@@ -60,6 +60,7 @@ struct AmfEncoder {
     int32_t              zero_copy_disabled;
     AMFSurface          *fallback_pool[AMF_FALLBACK_POOL_SIZE];
     uint32_t             fallback_pool_idx;
+    char                 color_diag[256];
 
     HMODULE              dll;
     AMFFactory          *factory;
@@ -179,7 +180,9 @@ static int64_t compute_max_au_bits(uint32_t target_bps) {
 static AMF_RESULT configure_hevc_component(
     AMFComponent       *comp,
     const AmfEncConfig *cfg,
-    int                 variant
+    int                 variant,
+    char               *color_diag,
+    size_t              color_diag_cap
 ) {
     uint32_t fps = cfg->fps > 0 ? cfg->fps : 60;
     uint32_t target_bps = cfg->bitrate_bps >= 250000 ? cfg->bitrate_bps : 250000;
@@ -262,53 +265,83 @@ static AMF_RESULT configure_hevc_component(
     comp_set_bool(comp, AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, 0);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_QUEUE_SIZE, 4);
 
-    /* Explicit VUI color tagging matching D3D11Preprocessor BT.709 Limited / BT.2020 PQ output. */
-    comp_set_int64(
-        comp,
-        AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE,
-        AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO
-    );
+    /* Explicit VUI color tagging matching D3D11Preprocessor BT.709 Limited / BT.2020 PQ output.
+       AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE is natively bool (amf_int64 only for legacy drivers);
+       also set newer Input/OutputFullRangeColor properties best-effort and record all results. */
+    AMF_RESULT res_nom = comp_set_bool(comp, AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE, 0);
+    if (res_nom != AMF_OK) {
+        res_nom = comp_set_int64(
+            comp,
+            AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE,
+            AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO
+        );
+    }
+    AMF_RESULT res_in_fr = comp_set_bool(comp, L"HevcInputFullRangeColor", 0);
+    AMF_RESULT res_out_fr = comp_set_bool(comp, L"HevcOutputFullRangeColor", 0);
+    AMF_RESULT res_in_prof, res_out_prof, res_in_pri, res_out_pri, res_in_trc, res_out_trc;
     if (cfg->is_p010) {
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084);
+        res_in_prof = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020);
+        res_out_prof = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020);
+        res_in_pri = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020);
+        res_out_pri = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020);
+        res_in_trc = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084);
+        res_out_trc = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084);
     } else {
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
-        comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+        res_in_prof = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+        res_out_prof = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+        res_in_pri = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+        res_out_pri = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+        res_in_trc = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+        res_out_trc = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
     }
 
-    /* Rate control & timing properties. Disable strict broadcast HRD enforcement so variable-FPS
-       desktop scrolling and mid-stream IDRs are not crushed to high QP (wire burst shaping is
-       enforced by FluxDesk's microsecond MediaPacer), and bound max QP for text legibility. */
+    /* Rate control & timing properties. Lower MIN_QP to 12 so desktop text and saturated
+       chroma stay sharp on high-bitrate links, and enable HRD enforcement with generous
+       250ms VBV / 100ms MaxAU headroom so Polaris VCE does not overshoot 2x past target. */
     comp_set_rate(comp, AMF_VIDEO_ENCODER_HEVC_FRAMERATE, fps, 1);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, (amf_int64)peak_bps);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, (amf_int64)target_bps);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, (amf_int64)vbv_bits);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE, (amf_int64)max_au_bits);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_INITIAL_VBV_BUFFER_FULLNESS, 64);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, 18);
+    AMF_RESULT res_min_qp = comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, 12);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, 34);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, 18);
+    comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, 12);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, 36);
-    comp_set_bool(comp, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, 0);
+    AMF_RESULT res_hrd = comp_set_bool(comp, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, 1);
     comp_set_bool(comp, AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, 0);
     comp_set_bool(comp, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, 0);
     /* Non-blocking QueryOutput enables 1-frame overlapped pipelining between VCE and capture/CSC. */
     comp_set_int64(comp, AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 0);
+    if (color_diag && color_diag_cap > 0) {
+        snprintf(
+            color_diag,
+            color_diag_cap,
+            "var=%d nom=%d in_fr=%d out_fr=%d prof=%d/%d pri=%d/%d trc=%d/%d min_qp=%d hrd=%d",
+            variant,
+            (int)res_nom,
+            (int)res_in_fr,
+            (int)res_out_fr,
+            (int)res_in_prof,
+            (int)res_out_prof,
+            (int)res_in_pri,
+            (int)res_out_pri,
+            (int)res_in_trc,
+            (int)res_out_trc,
+            (int)res_min_qp,
+            (int)res_hrd
+        );
+        color_diag[color_diag_cap - 1] = '\0';
+    }
     return AMF_OK;
 }
 
 static AMF_RESULT configure_h264_component(
     AMFComponent       *comp,
     const AmfEncConfig *cfg,
-    int                 variant
+    int                 variant,
+    char               *color_diag,
+    size_t              color_diag_cap
 ) {
     uint32_t fps = cfg->fps > 0 ? cfg->fps : 60;
     uint32_t target_bps = cfg->bitrate_bps >= 250000 ? cfg->bitrate_bps : 250000;
@@ -371,13 +404,13 @@ static AMF_RESULT configure_h264_component(
     comp_set_bool(comp, AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, 0);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_INPUT_QUEUE_SIZE, 4);
 
-    comp_set_bool(comp, AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, 0);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    AMF_RESULT res_fr = comp_set_bool(comp, AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, 0);
+    AMF_RESULT res_in_prof = comp_set_int64(comp, AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+    AMF_RESULT res_out_prof = comp_set_int64(comp, AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+    AMF_RESULT res_in_pri = comp_set_int64(comp, AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+    AMF_RESULT res_out_pri = comp_set_int64(comp, AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709);
+    AMF_RESULT res_in_trc = comp_set_int64(comp, AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    AMF_RESULT res_out_trc = comp_set_int64(comp, AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
 
     comp_set_rate(comp, AMF_VIDEO_ENCODER_FRAMERATE, fps, 1);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_PEAK_BITRATE, (amf_int64)peak_bps);
@@ -385,12 +418,30 @@ static AMF_RESULT configure_h264_component(
     comp_set_int64(comp, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, (amf_int64)vbv_bits);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_MAX_AU_SIZE, (amf_int64)max_au_bits);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_INITIAL_VBV_BUFFER_FULLNESS, 64);
-    comp_set_int64(comp, AMF_VIDEO_ENCODER_MIN_QP, 18);
+    AMF_RESULT res_min_qp = comp_set_int64(comp, AMF_VIDEO_ENCODER_MIN_QP, 12);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_MAX_QP, 36);
-    comp_set_bool(comp, AMF_VIDEO_ENCODER_ENFORCE_HRD, 0);
+    AMF_RESULT res_hrd = comp_set_bool(comp, AMF_VIDEO_ENCODER_ENFORCE_HRD, 1);
     comp_set_bool(comp, AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, 0);
     comp_set_bool(comp, AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, 0);
     comp_set_int64(comp, AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 0);
+    if (color_diag && color_diag_cap > 0) {
+        snprintf(
+            color_diag,
+            color_diag_cap,
+            "var=%d fr=%d prof=%d/%d pri=%d/%d trc=%d/%d min_qp=%d hrd=%d",
+            variant,
+            (int)res_fr,
+            (int)res_in_prof,
+            (int)res_out_prof,
+            (int)res_in_pri,
+            (int)res_out_pri,
+            (int)res_in_trc,
+            (int)res_out_trc,
+            (int)res_min_qp,
+            (int)res_hrd
+        );
+        color_diag[color_diag_cap - 1] = '\0';
+    }
     return AMF_OK;
 }
 
@@ -575,6 +626,13 @@ int amf_enc_create(
     enc->bitrate_bps = cfg->bitrate_bps >= 250000 ? cfg->bitrate_bps : 250000;
     enc->is_p010 = cfg->is_p010;
     enc->surface_fmt = cfg->is_p010 ? AMF_SURFACE_P010 : AMF_SURFACE_NV12;
+    {
+        char copy_env[8] = { 0 };
+        if (GetEnvironmentVariableA("FLUXDESK_AMF_COPY_INPUT", copy_env, (DWORD)sizeof(copy_env)) > 0
+            && copy_env[0] == '1') {
+            enc->zero_copy_disabled = 1;
+        }
+    }
 
 #if defined(_M_AMD64) || defined(__x86_64__)
     const wchar_t *amf_dll_name = L"amfrt64.dll";
@@ -671,8 +729,8 @@ int amf_enc_create(
             break;
         }
         res = (cfg->codec == AMF_BRIDGE_CODEC_HEVC)
-            ? configure_hevc_component(enc->encoder, cfg, attempt)
-            : configure_h264_component(enc->encoder, cfg, attempt);
+            ? configure_hevc_component(enc->encoder, cfg, attempt, enc->color_diag, sizeof(enc->color_diag))
+            : configure_h264_component(enc->encoder, cfg, attempt, enc->color_diag, sizeof(enc->color_diag));
         if (res != AMF_OK) {
             last_res = res;
             continue;
@@ -892,6 +950,13 @@ int amf_enc_is_zero_copy(const AmfEncoder *enc) {
     return enc->zero_copy_disabled == 0 ? 1 : 0;
 }
 
+const char *amf_enc_color_diag(const AmfEncoder *enc) {
+    if (!enc) {
+        return "";
+    }
+    return enc->color_diag;
+}
+
 void amf_enc_packet_free(AmfEncPacket *pkt) {
     if (!pkt) {
         return;
@@ -1017,6 +1082,11 @@ void amf_enc_packet_free(AmfEncPacket *pkt) {
 int amf_enc_is_zero_copy(const AmfEncoder *enc) {
     (void)enc;
     return 0;
+}
+
+const char *amf_enc_color_diag(const AmfEncoder *enc) {
+    (void)enc;
+    return "";
 }
 
 void amf_enc_destroy(AmfEncoder *enc) {

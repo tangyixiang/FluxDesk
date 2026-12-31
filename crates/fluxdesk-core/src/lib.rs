@@ -15,7 +15,10 @@ pub use config::{
     AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, ThemeMode, TransportMode,
     VideoScaleMode,
 };
-pub use control::{TransferDirection, TransferRecord, TransferStatus};
+pub use control::{
+    TransferDirection, TransferRecord, TransferStatus, WindowsClipboardBridge,
+    run_windows_clipboard_agent,
+};
 pub use discovery::DeviceSnapshot;
 #[cfg(target_os = "windows")]
 pub use fluxdesk_codec::D3D11DecodedFrame;
@@ -33,8 +36,9 @@ pub use fluxdesk_input::windows_input::{CursorLookup, WindowsCursorCache};
 pub use fluxdesk_input::{KeyMappingMode, MouseCoalescer, ScrollCoalescer};
 pub use negotiation::build_profile_ladder;
 pub use pipeline::{
-    ClientPipelineParams, CursorShapeSink, DecodedFrameSink, DecoderFactory, EncoderFactory,
-    HostPipelineParams, LiveStreamHudStats, StreamPhase, StreamUiState,
+    CONTROL_HEARTBEAT_INTERVAL, ClientPipelineParams, CursorShapeSink, DecodedFrameSink,
+    DecoderFactory, EncoderFactory, HostPipelineParams, LiveStreamHudStats, StreamExitReason,
+    StreamPhase, StreamUiState,
 };
 pub use runtime::EasyTierPeer;
 pub use screenshot::save_decoded_frame_png;

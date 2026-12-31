@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use fluxdesk_platform::LOG_TRANSFER;
 use fluxdesk_proto::{
     ControlMessage, DeviceIdentity, DisplayInfo, InputEvent, NodeCapabilities, OsKind,
     PowerActionKind, StreamProfile, StreamRequestSpec, VideoCodec,
@@ -21,8 +22,8 @@ use crate::mux::{
 };
 use crate::negotiation::supports_mutual_yuv444;
 use crate::pipeline::{
-    ClientPipelineParams, CursorShapeSink, DecodedFrameSink, LiveStreamHudStats, StreamPhase,
-    StreamUiState, spawn_client_media_pipeline,
+    ClientPipelineParams, CursorShapeSink, DecodedFrameSink, LiveStreamHudStats, StreamExitReason,
+    StreamPhase, StreamUiState, spawn_client_media_pipeline,
 };
 use crate::transport::{ForwardSessionGuard, PortForwardBackend, RouteKind, StreamEndpoint};
 
@@ -53,6 +54,7 @@ pub struct ActiveStreamSession {
     active_sessions: Arc<Mutex<usize>>,
     ended: Arc<AtomicBool>,
     preempted: Arc<AtomicBool>,
+    exit_reason: Arc<AtomicU8>,
     session_released: bool,
 }
 
@@ -63,6 +65,10 @@ impl ActiveStreamSession {
 
     pub fn was_preempted(&self) -> bool {
         self.preempted.load(Ordering::Relaxed)
+    }
+
+    pub fn exit_reason(&self) -> StreamExitReason {
+        StreamExitReason::from_u8(self.exit_reason.load(Ordering::Acquire))
     }
 
     pub fn set_audio_muted(&self, muted: bool) {
@@ -86,12 +92,18 @@ impl ActiveStreamSession {
 
     /// Gracefully signal `EndStream` over mTLS-TCP and wait briefly for flush before teardown.
     pub async fn close(&mut self) {
+        let _ = self.exit_reason.compare_exchange(
+            StreamExitReason::Running.as_u8(),
+            StreamExitReason::LocalClosed.as_u8(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.ended.store(true, Ordering::Relaxed);
         let _ = self.ctrl_cmd_tx.send(ControlMessage::EndStream {
             session_id: self.session_id.clone(),
         });
         if let Some(mut task) = self.media_task.take() {
-            match tokio::time::timeout(Duration::from_millis(80), &mut task).await {
+            match tokio::time::timeout(Duration::from_millis(120), &mut task).await {
                 Ok(_) => {}
                 Err(_) => task.abort(),
             }
@@ -144,6 +156,12 @@ impl ActiveStreamSession {
 
 impl Drop for ActiveStreamSession {
     fn drop(&mut self) {
+        let _ = self.exit_reason.compare_exchange(
+            StreamExitReason::Running.as_u8(),
+            StreamExitReason::LocalClosed.as_u8(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.ended.store(true, Ordering::Relaxed);
         let _ = self.ctrl_cmd_tx.send(ControlMessage::EndStream {
             session_id: self.session_id.clone(),
@@ -285,13 +303,29 @@ pub async fn start_stream_session(
         };
 
     // Resolve UDP media destination (same port on LAN IP, or EasyTier local UDP forward).
+    let ctrl_sa: SocketAddr = endpoint
+        .control_addr
+        .parse()
+        .with_context(|| format!("invalid control addr {}", endpoint.control_addr))?;
+    let expected_peer = Some(control_session.verified_peer_device_id.clone());
+    let clipboard_channel_rx = spawn_client_clipboard_channel_connector(
+        identity.clone(),
+        expected_peer,
+        ctrl_sa,
+        endpoint.is_wan_tunnel,
+        local_caps.clone(),
+        cfg.easytier.network_name.clone(),
+        cfg.easytier.network_secret.clone(),
+        session_id.clone(),
+    );
+
     let media_addr: SocketAddr = if !endpoint.is_wan_tunnel {
-        let mut ctrl_sa: SocketAddr = endpoint.control_addr.parse()?;
+        let mut media_sa = ctrl_sa;
         if media_port != 0 {
-            ctrl_sa.set_port(media_port);
+            media_sa.set_port(media_port);
         }
-        endpoint.media_addr = ctrl_sa.to_string();
-        ctrl_sa
+        endpoint.media_addr = media_sa.to_string();
+        media_sa
     } else {
         endpoint
             .media_addr
@@ -316,6 +350,7 @@ pub async fn start_stream_session(
 
     let ended = Arc::new(AtomicBool::new(false));
     let preempted = Arc::new(AtomicBool::new(false));
+    let exit_reason = Arc::new(AtomicU8::new(StreamExitReason::Running.as_u8()));
     let audio_muted = Arc::new(AtomicBool::new(false));
     let clipboard_enabled = Arc::new(AtomicBool::new(preset.clipboard_sync));
     let clipboard_shared_hash = Arc::new(Mutex::new(None));
@@ -363,8 +398,10 @@ pub async fn start_stream_session(
         Arc::clone(&preempted),
         ui_state_tx,
     );
+    client_params.exit_reason = Arc::clone(&exit_reason);
     client_params.clipboard_enabled = Arc::clone(&clipboard_enabled);
     client_params.clipboard_shared_hash = clipboard_shared_hash;
+    client_params.clipboard_channel_rx = Some(clipboard_channel_rx);
     client_params.initial_compat_mode = cfg.host.compat_mode;
     client_params.stun_servers = cfg.host.stun_servers.clone();
     let media_task = spawn_client_media_pipeline(
@@ -411,6 +448,7 @@ pub async fn start_stream_session(
         active_sessions,
         ended,
         preempted,
+        exit_reason,
         session_released: false,
     })
 }
@@ -502,6 +540,17 @@ pub async fn promote_stream_to_lan(
             other => bail!("unexpected response during LAN promotion: {other:?}"),
         };
 
+    let clipboard_channel_rx = spawn_client_clipboard_channel_connector(
+        identity.clone(),
+        Some(control_session.verified_peer_device_id.clone()),
+        lan_addr,
+        false,
+        local_caps.clone(),
+        cfg.easytier.network_name.clone(),
+        cfg.easytier.network_secret.clone(),
+        session_id.to_string(),
+    );
+
     let mut media_sa = lan_addr;
     if media_port != 0 {
         media_sa.set_port(media_port);
@@ -524,6 +573,7 @@ pub async fn promote_stream_to_lan(
     };
     let ended = Arc::new(AtomicBool::new(false));
     let preempted = Arc::new(AtomicBool::new(false));
+    let exit_reason = Arc::new(AtomicU8::new(StreamExitReason::Running.as_u8()));
     let audio_muted = Arc::new(AtomicBool::new(false));
     let clipboard_enabled = Arc::new(AtomicBool::new(preset.clipboard_sync));
     let clipboard_shared_hash = Arc::new(Mutex::new(None));
@@ -571,8 +621,10 @@ pub async fn promote_stream_to_lan(
         Arc::clone(&preempted),
         ui_state_tx,
     );
+    client_params.exit_reason = Arc::clone(&exit_reason);
     client_params.clipboard_enabled = Arc::clone(&clipboard_enabled);
     client_params.clipboard_shared_hash = clipboard_shared_hash;
+    client_params.clipboard_channel_rx = Some(clipboard_channel_rx);
     client_params.initial_compat_mode = cfg.host.compat_mode;
     client_params.stun_servers = cfg.host.stun_servers.clone();
     let media_task = spawn_client_media_pipeline(
@@ -613,8 +665,69 @@ pub async fn promote_stream_to_lan(
         active_sessions,
         ended,
         preempted,
+        exit_reason,
         session_released: false,
     })
+}
+
+/// Open a dedicated secondary mTLS-TCP connection for bulk clipboard payloads so large file/image
+/// copies never head-of-line block real-time clicks or keystrokes on the primary control stream.
+#[allow(clippy::too_many_arguments)]
+fn spawn_client_clipboard_channel_connector(
+    identity: DeviceIdentity,
+    expected_peer: Option<String>,
+    control_addr: SocketAddr,
+    is_wan_tunnel: bool,
+    local_caps: NodeCapabilities,
+    network_name: String,
+    network_secret: String,
+    session_id: String,
+) -> mpsc::UnboundedReceiver<ControlSession> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_control_session(
+                &identity,
+                expected_peer,
+                control_addr,
+                is_wan_tunnel,
+                local_caps,
+                &network_name,
+                &network_secret,
+            ),
+        )
+        .await;
+        let mut sess = match connect_res {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                warn!(
+                    target: LOG_TRANSFER,
+                    "dedicated clipboard channel connect failed ({err:#}); falling back to primary control channel"
+                );
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    target: LOG_TRANSFER,
+                    "dedicated clipboard channel connect timed out; falling back to primary control channel"
+                );
+                return;
+            }
+        };
+        if let Err(err) = sess
+            .send_control(&ControlMessage::AttachClipboardChannel { session_id })
+            .await
+        {
+            warn!(
+                target: LOG_TRANSFER,
+                "failed to send AttachClipboardChannel ({err:#}); falling back to primary control channel"
+            );
+            return;
+        }
+        let _ = tx.send(sess);
+    });
+    rx
 }
 
 /// Send a file over a dedicated background mTLS-TCP connection (paced <= 20% bandwidth quota).

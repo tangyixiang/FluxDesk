@@ -127,6 +127,8 @@ struct UiFingerprint {
     last_error: Option<String>,
     rx_fps: u16,
     render_fps: u16,
+    reconnect_attempt: u8,
+    reconnect_max: u8,
 }
 
 const FPS_OPTIONS: &[u16] = &[30, 60, 120];
@@ -151,6 +153,8 @@ fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
         StreamPhase::Streaming => 3,
         StreamPhase::Reconfiguring => 4,
         StreamPhase::Error => 5,
+        StreamPhase::Reconnecting => 6,
+        StreamPhase::Disconnected => 7,
     };
     let codec = match st.codec {
         VideoCodec::Hevc => 0,
@@ -198,6 +202,8 @@ fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
         last_error: st.last_error.clone(),
         rx_fps,
         render_fps,
+        reconnect_attempt: st.reconnect_attempt,
+        reconnect_max: st.reconnect_max,
     }
 }
 
@@ -317,8 +323,9 @@ impl StreamViewport {
             if !active {
                 this.remote_buttons_down = 0;
                 #[cfg(target_os = "macos")]
-                if let Some(att) = &this.macos_attachment {
+                if let Some(att) = &mut this.macos_attachment {
                     att.clear_pressed_keys();
+                    att.refresh_pointer_lock();
                 }
                 this.bridge.send_input(InputEvent::ReleaseAllKeys);
             } else {
@@ -393,13 +400,26 @@ impl StreamViewport {
                         view.meta.negotiated.yuv444 = st.yuv444;
                         view.privacy_screen = st.privacy_screen_active;
                         if st.status_notice != view.ui_state.status_notice {
-                            if let Some(ref msg) = st.status_notice {
-                                view.local_notice = Some((msg.clone(), Instant::now()));
-                                should_notify = true;
+                            match st.status_notice {
+                                Some(ref msg) => {
+                                    view.local_notice = Some((msg.clone(), Instant::now()));
+                                    should_notify = true;
+                                }
+                                None => {
+                                    if view.local_notice.as_ref().is_some_and(|(m, _)| {
+                                        view.ui_state.status_notice.as_deref() == Some(m.as_str())
+                                    }) {
+                                        view.local_notice = None;
+                                        should_notify = true;
+                                    }
+                                }
                             }
                         }
                         let fp = ui_fingerprint(&st, visible);
                         if fp != view.last_ui_fingerprint {
+                            if let Some(live_meta) = view.bridge.active_meta() {
+                                view.meta.route_label = live_meta.route_label;
+                            }
                             view.last_ui_fingerprint = fp;
                             view.ui_state = st;
                             should_notify = true;
@@ -874,17 +894,18 @@ impl StreamViewport {
         }
     }
 
-    fn reconnect_session(&self, window: &mut Window) {
-        let dev = self.meta.device.clone();
+    fn reconnect_session(&self) {
+        self.backend.send(BackendCommand::ReconnectStream {
+            session_id: self.meta.session_id.clone(),
+        });
+    }
+
+    fn close_stream_window(&self, window: &mut Window) {
         let sid = self.meta.session_id.clone();
         self.window_closing.store(true, Ordering::Relaxed);
         self.bridge.detach_renderer();
         self.backend
             .send(BackendCommand::DisconnectStream { session_id: sid });
-        self.backend.send(BackendCommand::ConnectDevice {
-            device: dev,
-            preset: None,
-        });
         window.remove_window();
     }
 
@@ -962,7 +983,6 @@ impl StreamViewport {
     fn toggle_clipboard_sync(&mut self) {
         self.clipboard_sync = !self.clipboard_sync;
         self.bridge.set_clipboard_enabled(self.clipboard_sync);
-        self.persist_device_preset();
     }
 
     fn toggle_cmd_ctrl_map(&mut self) {
@@ -1033,7 +1053,6 @@ impl StreamViewport {
         preset.sharpen = self.sharpen;
         preset.srgb_color_space = self.srgb_color_space;
         preset.fullscreen = self.is_fullscreen;
-        preset.clipboard_sync = self.clipboard_sync;
         preset.match_client_resolution = self.match_client_resolution;
         cfg.device_presets.insert(device_id, preset);
         self.backend.send(BackendCommand::SaveConfig(cfg));
@@ -1114,9 +1133,12 @@ impl StreamViewport {
         )
     }
 
-    fn handle_mouse_move(&self, event: &MouseMoveEvent, window: &Window) {
+    fn handle_mouse_move(&mut self, event: &MouseMoveEvent, window: &Window) {
         if self.bridge.is_pointer_locked() {
             return;
+        }
+        if event.pressed_button.is_none() && self.remote_buttons_down != 0 {
+            self.release_stale_remote_buttons(event.position, window);
         }
         let (x, y) = self.map_abs_coords(event.position, window);
         self.bridge.send_input(InputEvent::MouseMoveAbs {
@@ -1132,20 +1154,13 @@ impl StreamViewport {
         );
     }
 
-    fn handle_mouse_button(
+    fn send_mouse_button_code(
         &mut self,
-        button: MouseButton,
+        code: u8,
         pressed: bool,
         pos: Point<Pixels>,
         window: &Window,
     ) {
-        let code = match button {
-            MouseButton::Left => 0,
-            MouseButton::Right => 1,
-            MouseButton::Middle => 2,
-            MouseButton::Navigate(NavigationDirection::Back) => 3,
-            MouseButton::Navigate(NavigationDirection::Forward) => 4,
-        };
         let mask = 1u8 << code;
         if pressed {
             self.remote_buttons_down |= mask;
@@ -1165,6 +1180,39 @@ impl StreamViewport {
         } else {
             self.bridge
                 .send_input(InputEvent::MouseButton { button: code, pressed });
+        }
+    }
+
+    fn handle_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        pos: Point<Pixels>,
+        window: &Window,
+    ) {
+        self.send_mouse_button_code(mouse_button_code(button), pressed, pos, window);
+    }
+
+    /// Release a remote button if a canvas drag ended over a local overlay that stops propagation.
+    fn release_remote_button_if_down(
+        &mut self,
+        button: MouseButton,
+        pos: Point<Pixels>,
+        window: &Window,
+    ) {
+        let code = mouse_button_code(button);
+        if (self.remote_buttons_down & (1u8 << code)) != 0 {
+            self.send_mouse_button_code(code, false, pos, window);
+        }
+    }
+
+    /// Release any remote buttons still marked down after a drag ended outside the window.
+    fn release_stale_remote_buttons(&mut self, pos: Point<Pixels>, window: &Window) {
+        let stuck = self.remote_buttons_down;
+        for code in 0..5u8 {
+            if (stuck & (1u8 << code)) != 0 {
+                self.send_mouse_button_code(code, false, pos, window);
+            }
         }
     }
 
@@ -1570,12 +1618,10 @@ impl Render for StreamViewport {
         } else {
             0.84
         };
-        let status_dot = if self.ui_state.phase == StreamPhase::Streaming {
-            theme::green()
-        } else if self.ui_state.phase == StreamPhase::Error {
-            theme::red_text()
-        } else {
-            theme::amber()
+        let status_dot = match self.ui_state.phase {
+            StreamPhase::Streaming => theme::green(),
+            StreamPhase::Error | StreamPhase::Disconnected => theme::red_text(),
+            _ => theme::amber(),
         };
         root = root.child(
             div()
@@ -1631,8 +1677,21 @@ impl Render for StreamViewport {
                     }),
                 )
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        this.release_remote_button_if_down(ev.button, ev.position, window);
+                        cx.stop_propagation();
+                    }),
+                )
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        this.release_remote_button_if_down(ev.button, ev.position, window);
+                        cx.stop_propagation();
+                    }),
+                )
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .child(icon(
                     "icons/sliders.svg",
@@ -1693,8 +1752,29 @@ impl Render for StreamViewport {
                             .text_size(px(12.0))
                             .text_color(theme::text_primary())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                                    this.release_remote_button_if_down(
+                                        ev.button,
+                                        ev.position,
+                                        window,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                                    this.release_remote_button_if_down(
+                                        ev.button,
+                                        ev.position,
+                                        window,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child("被控端当前前景为管理员窗口，请以管理员身份运行或安装 FluxDesk 服务以恢复输入控制"),
                     ),
@@ -1873,10 +1953,29 @@ impl StreamViewport {
             .flex_col()
             .gap(px(10.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.release_remote_button_if_down(ev.button, ev.position, window);
+                    cx.stop_propagation();
+                }),
+            )
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.release_remote_button_if_down(ev.button, ev.position, window);
+                    cx.stop_propagation();
+                }),
+            )
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.release_remote_button_if_down(ev.button, ev.position, window);
+                    cx.stop_propagation();
+                }),
+            )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             // Header: hostname + latency + 4 icon quick actions
             .child(
@@ -2484,13 +2583,22 @@ impl StreamViewport {
 
     fn render_diagnostic_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let st = &self.ui_state;
-        let (phase_label, dot_color) = match st.phase {
-            StreamPhase::Connecting => ("正在连接", theme::amber()),
-            StreamPhase::Negotiating => ("正在协商画质", theme::amber()),
-            StreamPhase::ProbingFirstFrame => ("等待首帧画面", theme::amber()),
-            StreamPhase::Reconfiguring => ("正在调整画面", theme::amber()),
-            StreamPhase::Streaming => ("画面暂未更新", theme::amber()),
-            StreamPhase::Error => ("连接异常", theme::red_text()),
+        let (phase_label, dot_color): (String, Hsla) = match st.phase {
+            StreamPhase::Connecting => ("正在连接".to_string(), theme::amber()),
+            StreamPhase::Negotiating => ("正在协商画质".to_string(), theme::amber()),
+            StreamPhase::ProbingFirstFrame => ("等待首帧画面".to_string(), theme::amber()),
+            StreamPhase::Reconfiguring => ("正在调整画面".to_string(), theme::amber()),
+            StreamPhase::Reconnecting => (
+                format!(
+                    "正在重连 ({}/{})",
+                    st.reconnect_attempt.max(1),
+                    st.reconnect_max.max(3)
+                ),
+                theme::amber(),
+            ),
+            StreamPhase::Disconnected => ("连接已断开".to_string(), theme::red_text()),
+            StreamPhase::Streaming => ("画面暂未更新".to_string(), theme::amber()),
+            StreamPhase::Error => ("连接异常".to_string(), theme::red_text()),
         };
 
         let mut card = div()
@@ -2505,8 +2613,21 @@ impl StreamViewport {
             .flex_col()
             .gap(px(10.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.release_remote_button_if_down(ev.button, ev.position, window);
+                    cx.stop_propagation();
+                }),
+            )
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.release_remote_button_if_down(ev.button, ev.position, window);
+                    cx.stop_propagation();
+                }),
+            )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -2533,8 +2654,19 @@ impl StreamViewport {
                             .text_color(theme::text_secondary())
                             .child(self.meta.device.hostname.clone()),
                     ),
-            )
-            .child(
+            );
+
+        if matches!(st.phase, StreamPhase::Reconnecting | StreamPhase::Disconnected) {
+            card = card.child(hud_kv(
+                "状态",
+                if st.phase == StreamPhase::Reconnecting {
+                    "网络中断，正在尝试恢复".to_string()
+                } else {
+                    "无法连接远端主机".to_string()
+                },
+            ));
+        } else {
+            card = card.child(
                 div()
                     .flex()
                     .flex_col()
@@ -2548,6 +2680,7 @@ impl StreamViewport {
                         format!("接收 {} fps · 渲染 {} fps", st.rx_fps, st.render_fps),
                     )),
             );
+        }
 
         if let Some(err) = &st.last_error {
             card = card.child(
@@ -2562,47 +2695,79 @@ impl StreamViewport {
             );
         }
 
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .pt(px(4.0))
-                .child(chip_btn(
-                    "btn-diag-copy",
-                    if self.diag_copied {
-                        "已复制"
-                    } else {
-                        "复制详情"
-                    },
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        let report = format_diagnostic_report(&this.meta, &this.ui_state);
-                        cx.write_to_clipboard(ClipboardItem::new_string(report));
-                        this.diag_copied = true;
-                        cx.notify();
-                    }),
-                ))
-                .child(chip_btn(
-                    "btn-diag-reconnect",
-                    "重新连接",
-                    false,
-                    cx.listener(|this, _, window, _cx| {
-                        this.reconnect_session(window);
-                    }),
-                ))
-                .child(chip_btn(
-                    "btn-diag-compat",
-                    "切换兼容模式",
-                    true,
-                    cx.listener(|this, _, _, cx| {
-                        this.bridge
-                            .send_control_cmd(ControlMessage::SwitchCompatMode { enable: true });
-                        cx.notify();
-                    }),
-                )),
-        );
+        if matches!(st.phase, StreamPhase::Reconnecting | StreamPhase::Disconnected) {
+            let primary_label = if st.phase == StreamPhase::Reconnecting {
+                "立即重连"
+            } else {
+                "重新连接"
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .pt(px(4.0))
+                    .child(chip_btn(
+                        "btn-diag-close",
+                        "关闭窗口",
+                        false,
+                        cx.listener(|this, _, window, _cx| {
+                            this.close_stream_window(window);
+                        }),
+                    ))
+                    .child(chip_btn(
+                        "btn-diag-reconnect",
+                        primary_label,
+                        true,
+                        cx.listener(|this, _, _window, _cx| {
+                            this.reconnect_session();
+                        }),
+                    )),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .pt(px(4.0))
+                    .child(chip_btn(
+                        "btn-diag-copy",
+                        if self.diag_copied {
+                            "已复制"
+                        } else {
+                            "复制详情"
+                        },
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            let report = format_diagnostic_report(&this.meta, &this.ui_state);
+                            cx.write_to_clipboard(ClipboardItem::new_string(report));
+                            this.diag_copied = true;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(chip_btn(
+                        "btn-diag-reconnect",
+                        "重新连接",
+                        false,
+                        cx.listener(|this, _, _window, _cx| {
+                            this.reconnect_session();
+                        }),
+                    ))
+                    .child(chip_btn(
+                        "btn-diag-compat",
+                        "切换兼容模式",
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.bridge
+                                .send_control_cmd(ControlMessage::SwitchCompatMode { enable: true });
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
 
         div()
             .id("stream-diagnostic-backdrop")
@@ -2766,6 +2931,16 @@ fn hud_kv(key: &str, val: String) -> Div {
                 .text_color(theme::text_primary())
                 .child(val),
         )
+}
+
+fn mouse_button_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Navigate(NavigationDirection::Back) => 3,
+        MouseButton::Navigate(NavigationDirection::Forward) => 4,
+    }
 }
 
 fn modifiers_to_mask(mods: Modifiers) -> u8 {

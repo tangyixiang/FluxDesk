@@ -309,7 +309,11 @@ pub fn render_settings(
                     clip_sync,
                     move |this, _, _, cx| {
                         let mut cfg = this.backend.read_snapshot().config;
-                        cfg.stream_defaults.clipboard_sync = !clip_sync;
+                        let next = !clip_sync;
+                        cfg.stream_defaults.clipboard_sync = next;
+                        for preset in cfg.device_presets.values_mut() {
+                            preset.clipboard_sync = next;
+                        }
                         this.backend.send(BackendCommand::SaveConfig(cfg));
                         cx.notify();
                     },
