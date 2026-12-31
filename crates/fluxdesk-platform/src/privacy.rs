@@ -1,9 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(target_os = "windows")]
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-#[cfg(not(target_os = "windows"))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;

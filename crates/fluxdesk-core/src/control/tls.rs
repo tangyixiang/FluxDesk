@@ -8,8 +8,13 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
 
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
 }
 
 /// Build an mTLS server config presenting our self-signed Ed25519 identity cert
@@ -91,7 +96,7 @@ impl ServerCertVerifier for FluxDeskServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algs = crypto_provider().signature_verification_algorithms;
         verify_tls12_signature(message, cert, dss, &algs)
     }
 
@@ -101,7 +106,7 @@ impl ServerCertVerifier for FluxDeskServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algs = crypto_provider().signature_verification_algorithms;
         verify_tls13_signature(message, cert, dss, &algs)
     }
 
@@ -136,7 +141,7 @@ impl ClientCertVerifier for FluxDeskClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algs = crypto_provider().signature_verification_algorithms;
         verify_tls12_signature(message, cert, dss, &algs)
     }
 
@@ -146,7 +151,7 @@ impl ClientCertVerifier for FluxDeskClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algs = crypto_provider().signature_verification_algorithms;
         verify_tls13_signature(message, cert, dss, &algs)
     }
 

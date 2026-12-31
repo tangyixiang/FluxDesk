@@ -318,6 +318,8 @@ impl StreamViewport {
         .detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
+            #[cfg(not(target_os = "macos"))]
+            let _ = cx;
             let active = window.is_window_active();
             this.bridge.window_active.store(active, Ordering::Relaxed);
             if !active {
