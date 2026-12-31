@@ -285,8 +285,10 @@ impl AbrController {
                 .last_backoff_at
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= backoff_cooldown);
             if cooldown_elapsed {
-                let base = self.current.bitrate_kbps.min(headroom_cap);
-                let next_kbps = ((base as f32) * reduction) as u32;
+                // Apply multiplicative backoff OR link-capacity headroom cap (never stack both
+                // 0.85 * 0.92 in the same tick, which caused a self-amplifying bitrate cliff).
+                let multiplicative = ((self.current.bitrate_kbps as f32) * reduction) as u32;
+                let next_kbps = multiplicative.min(headroom_cap);
                 self.current.bitrate_kbps = next_kbps.clamp(self.min_bitrate_kbps, headroom_cap);
                 self.last_backoff_at = Some(now);
             } else if self.current.bitrate_kbps > headroom_cap {

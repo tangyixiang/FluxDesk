@@ -17,6 +17,6 @@ pub use fec::{FecCodec, compute_parity_shards, compute_parity_shards_for_rtt};
 pub use pacer::{MediaPacer, PacerPriority};
 pub use packetizer::{
     AssembledFrame, EASYTIER_SAFE_PAYLOAD_BYTES, FrameReassembler, LAN_SAFE_PAYLOAD_BYTES,
-    MAX_BLOCK_DATA_SHARDS, MediaPacketizer, ReassemblerStats,
+    MAX_BLOCK_DATA_SHARDS, MediaPacketizer, ReassemblerProfile, ReassemblerStats,
 };
 pub use recovery::{MAX_NACK_RTT, RecoveryAction, RecoveryScheduler};

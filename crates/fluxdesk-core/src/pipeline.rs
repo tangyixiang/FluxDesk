@@ -1655,6 +1655,7 @@ struct HostAbrState {
     base_height: u32,
     epoch_started_at: Instant,
     is_lan_direct: bool,
+    is_mobile_peer: bool,
     baseline_rtt_ms: Option<f32>,
     rtt_inflated_since: Option<Instant>,
     consecutive_rtt_inflated: u8,
@@ -1676,6 +1677,10 @@ impl HostAbrState {
         now: Instant,
     ) -> Self {
         let is_lan_direct = matches!(route, RouteKind::LanDirect);
+        let is_mobile_peer = matches!(
+            profile.client_backend,
+            MediaBackend::AndroidMediacodec | MediaBackend::IosVt
+        );
         let normal_floor = min_bitrate_for_route(
             profile.encode_width,
             profile.encode_height,
@@ -1693,6 +1698,7 @@ impl HostAbrState {
             base_height: profile.encode_height,
             epoch_started_at: now,
             is_lan_direct,
+            is_mobile_peer,
             baseline_rtt_ms: None,
             rtt_inflated_since: None,
             consecutive_rtt_inflated: 0,
@@ -1700,6 +1706,10 @@ impl HostAbrState {
             applied_enc_bitrate_kbps: last_decision.bitrate_kbps,
             last_enc_rate_update_at: now,
         }
+    }
+
+    fn set_mobile_peer(&mut self, is_mobile_peer: bool) {
+        self.is_mobile_peer = is_mobile_peer;
     }
 
     fn on_direct_udp_promoted(
@@ -1837,8 +1847,26 @@ impl HostAbrState {
             }
         };
         self.baseline_rtt_ms = Some(base);
-        let inflated = rtt_ms > (base * 2.5).max(base + 30.0);
-        let severe = rtt_ms > (base * 4.5).max(base + 75.0);
+        // Mobile Wi-Fi/5G peers routinely exhibit 40-70 ms radio airtime/DTIM spikes with 0% loss;
+        // desktop links stay tight while mobile wireless peers require wider margin before declaring
+        // bufferbloat.
+        let (inflated, severe) = if self.is_mobile_peer {
+            let inf = if self.is_lan_direct {
+                rtt_ms > (base * 3.0).max(base + 45.0)
+            } else {
+                rtt_ms > (base * 3.5).max(base + 70.0)
+            };
+            let sev = rtt_ms > (base * 5.0).max(base + 110.0);
+            (inf, sev)
+        } else {
+            let inf = if self.is_lan_direct {
+                rtt_ms > (base * 2.5).max(base + 30.0)
+            } else {
+                rtt_ms > (base * 3.0).max(base + 55.0)
+            };
+            let sev = rtt_ms > (base * 4.5).max(base + 85.0);
+            (inf, sev)
+        };
         (base, inflated, severe)
     }
 
@@ -1885,9 +1913,9 @@ impl HostAbrState {
             self.consecutive_rtt_inflated = self.consecutive_rtt_inflated.saturating_add(1);
             let started = *self.rtt_inflated_since.get_or_insert(now);
             let inflated_dur = now.saturating_duration_since(started);
-            if self.is_lan_direct {
-                // Absorb single Wi-Fi power-save / beacon scan RTT spikes (which hold stale RTT
-                // for ~1s across 4 TWCC ticks) unless accompanied by packet loss or sustained >1.5s.
+            if self.is_lan_direct || self.is_mobile_peer {
+                // Absorb Wi-Fi power-save / beacon / cellular scheduling RTT spikes unless
+                // accompanied by packet loss or sustained >= 1.5s across multiple probes.
                 loss_ratio >= 0.02
                     || (self.consecutive_rtt_inflated >= 6
                         && inflated_dur >= Duration::from_millis(1500))
@@ -1950,23 +1978,19 @@ impl HostAbrState {
             delay_gradient_us
         };
 
-        // On mostly-static desktops, delivered_kbps reflects sparse scene activity (200kbps-3Mbps)
-        // rather than link capacity; only treat it as a hard bandwidth cap when actual throughput
-        // is actively driving the link (>= 65% LAN, >= 40% WAN).
+        // On desktop streaming, delivered_kbps reflects scene activity rather than true link
+        // capacity unless throughput is actively saturating the current target (>= 75% on 0% loss,
+        // or >= 65% with real packet loss). Treating a 40%-60% scrolling scene dip as a hard link
+        // ceiling triggers a self-amplifying 0%-loss bitrate collapse down to floor.
         let saturated_delivery =
+            delivered_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(75)) / 100;
+        let loss_saturated_delivery =
             delivered_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(65)) / 100;
-        let wan_active_delivery =
-            delivered_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(40)) / 100
-                || (rtt_severe && delivered_kbps >= 6_000);
         let min_bw_cap = if self.is_lan_direct { 4_000 } else { 1_500 };
         let bw_cap = if (sustained_rtt_inflated
             && delivered_kbps >= min_bw_cap
-            && if self.is_lan_direct {
-                saturated_delivery
-            } else {
-                wan_active_delivery
-            })
-            || (loss_ratio >= 0.02 && delivered_kbps >= min_bw_cap && saturated_delivery)
+            && (saturated_delivery || (rtt_severe && delivered_kbps >= 6_000)))
+            || (loss_ratio >= 0.02 && delivered_kbps >= min_bw_cap && loss_saturated_delivery)
         {
             Some(delivered_kbps)
         } else {
@@ -2407,6 +2431,13 @@ fn run_host_capture_encode_loop(
         route,
         initial_live_kbps,
         Instant::now(),
+    );
+    abr_state.set_mobile_peer(
+        matches!(client_caps.os, OsKind::Android | OsKind::Ios)
+            || matches!(
+                negotiated.client_backend,
+                MediaBackend::AndroidMediacodec | MediaBackend::IosVt
+            ),
     );
     negotiated.bitrate_kbps = abr_state.last_decision.bitrate_kbps;
     if let Ok(mut p) = pacer.lock() {
@@ -7308,6 +7339,48 @@ mod tests {
         assert!(
             lowest_kbps >= 12_000,
             "sparse WAN desktop traffic must not collapse target bitrate to 6 Mbps floor, got {lowest_kbps}"
+        );
+    }
+
+    #[test]
+    fn host_abr_zero_loss_mobile_wifi_scrolling_does_not_self_cannibalize_bitrate() {
+        let mut p2k = tier_profile(
+            0,
+            VideoCodec::Hevc,
+            MediaBackend::FfmpegAmf,
+            MediaBackend::AndroidMediacodec,
+        );
+        p2k.capture_width = 3840;
+        p2k.capture_height = 2160;
+        p2k.encode_width = 2560;
+        p2k.encode_height = 1440;
+        p2k.fps = 60;
+        p2k.bitrate_kbps = 14_000;
+        let t0 = Instant::now();
+        let mut abr = HostAbrState::new(&p2k, RouteKind::EasyTierP2p, t0);
+
+        // Establish ~20 ms mobile Wi-Fi + WAN baseline RTT.
+        assert!(
+            abr.on_feedback_with_rtt(0.0, 0, 1_500, 20.0, false, t0 + Duration::from_secs(4))
+                .is_none()
+        );
+
+        // Simulate 6 seconds of active scrolling (~55% of target) over mobile Wi-Fi with
+        // 0% loss and 60-85 ms RTT jitter. Must NOT trigger a self-amplifying cliff to 4 Mbps.
+        let mut lowest_kbps = 14_000u32;
+        for step in 1..=24 {
+            let now = t0 + Duration::from_secs(4) + Duration::from_millis(step * 250);
+            let rtt = if step % 3 == 0 { 82.0 } else { 62.0 };
+            let delivered = (abr.last_decision.bitrate_kbps * 55) / 100;
+            if let Some(HostAbrAction::Rate { bitrate_kbps, .. }) =
+                abr.on_feedback_with_rtt(0.0, 0, delivered, rtt, false, now)
+            {
+                lowest_kbps = lowest_kbps.min(bitrate_kbps);
+            }
+        }
+        assert!(
+            lowest_kbps >= 10_000,
+            "0%-loss mobile Wi-Fi scrolling must not collapse 2K bitrate below 10 Mbps, got {lowest_kbps}"
         );
     }
 

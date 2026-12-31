@@ -257,19 +257,34 @@ pub struct ReassemblerStats {
     pub highest_transport_seq: u32,
 }
 
-/// Reorder margin in packets before an unreceived `transport_seq` matures as truly lost.
+/// Network-layer tuning profile for [`FrameReassembler`].
+/// Desktop wired/macOS NICs operate with tight reorder and 5 ms burst windows; mobile wireless
+/// (Android/iOS Wi-Fi & 4G/5G) exhibits 15-45 ms radio ARQ/AMPDU batching that must not be
+/// misclassified as hard congestion loss or queueing delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReassemblerProfile {
+    #[default]
+    Desktop,
+    MobileWireless,
+}
+
+/// Reorder margin in packets before an unreceived `transport_seq` matures as truly lost (Desktop).
 const LOSS_REORDER_SEQ_MARGIN: u32 = 16;
-/// Time margin before an unreceived `transport_seq` matures as lost on low-rate/static scenes.
-/// Absorbs sub-10ms UDP reordering while maturing genuine drops before a WAN NACK returns.
+/// Time margin before an unreceived `transport_seq` matures as lost on low-rate/static scenes (Desktop).
 const LOSS_REORDER_TIME_MARGIN: std::time::Duration = std::time::Duration::from_millis(12);
-/// Minimum matured packet count before settling a non-zero loss ratio (suppresses 1/6 = 16.7%
-/// small-sample spikes on quiet desktops; flushes unconditionally after `LOSS_MAX_ACCUM_AGE`).
+/// Minimum matured packet count before settling a non-zero loss ratio (Desktop).
 const LOSS_MIN_SAMPLE_PACKETS: u64 = 20;
 const LOSS_MAX_ACCUM_AGE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Guard against malformed huge sequence jumps resetting tracker state.
 const LOSS_MAX_SEQ_JUMP: u32 = 1024;
-/// Send-time grouping window (microseconds) for GCC inter-arrival packet-group delay gradient.
+/// Send-time grouping window (microseconds) for GCC inter-arrival packet-group delay gradient (Desktop).
 const WIRE_BURST_GROUP_US: u32 = 5_000;
+/// Mobile wireless tuning constants calibrated for 802.11 AMPDU / cellular RLC ARQ batching.
+const MOBILE_LOSS_REORDER_SEQ_MARGIN: u32 = 48;
+const MOBILE_LOSS_REORDER_TIME_MARGIN: std::time::Duration = std::time::Duration::from_millis(45);
+const MOBILE_LOSS_MIN_SAMPLE_PACKETS: u64 = 40;
+const MOBILE_WIRE_BURST_GROUP_US: u32 = 20_000;
+const MOBILE_WIRE_GRADIENT_DEADZONE_US: f64 = 4_000.0;
 /// Maximum in-flight frame gap kept alive for 1-RTT NACK recovery before evicting older frames.
 const IN_FLIGHT_NACK_FRAME_WINDOW: u32 = 16;
 
@@ -277,22 +292,47 @@ const IN_FLIGHT_NACK_FRAME_WINDOW: u32 = 16;
 /// out-of-order arrivals so sub-millisecond UDP reordering on FEC-protected frames never registers
 /// as false packet loss.
 struct SeqLossTracker {
+    reorder_seq_margin: u32,
+    reorder_time_margin: std::time::Duration,
+    min_sample_packets: u64,
+    discount_fec_recovered: bool,
     initialized: bool,
     highest_seq: u32,
     matured_up_to: u32,
     missing: BTreeMap<u32, std::time::Instant>,
+    fec_credits: std::collections::VecDeque<(std::time::Instant, u64)>,
     matured_expected: u64,
     matured_lost: u64,
     accum_started: std::time::Instant,
 }
 
 impl SeqLossTracker {
-    fn new(now: std::time::Instant) -> Self {
+    fn new(profile: ReassemblerProfile, now: std::time::Instant) -> Self {
+        let (reorder_seq_margin, reorder_time_margin, min_sample_packets, discount_fec_recovered) =
+            match profile {
+                ReassemblerProfile::Desktop => (
+                    LOSS_REORDER_SEQ_MARGIN,
+                    LOSS_REORDER_TIME_MARGIN,
+                    LOSS_MIN_SAMPLE_PACKETS,
+                    false,
+                ),
+                ReassemblerProfile::MobileWireless => (
+                    MOBILE_LOSS_REORDER_SEQ_MARGIN,
+                    MOBILE_LOSS_REORDER_TIME_MARGIN,
+                    MOBILE_LOSS_MIN_SAMPLE_PACKETS,
+                    true,
+                ),
+            };
         Self {
+            reorder_seq_margin,
+            reorder_time_margin,
+            min_sample_packets,
+            discount_fec_recovered,
             initialized: false,
             highest_seq: 0,
             matured_up_to: 0,
             missing: BTreeMap::new(),
+            fec_credits: std::collections::VecDeque::new(),
             matured_expected: 0,
             matured_lost: 0,
             accum_started: now,
@@ -304,9 +344,41 @@ impl SeqLossTracker {
         self.highest_seq = 0;
         self.matured_up_to = 0;
         self.missing.clear();
+        self.fec_credits.clear();
         self.matured_expected = 0;
         self.matured_lost = 0;
         self.accum_started = now;
+    }
+
+    /// Record data shards transparently recovered in 0 ms via RS-FEC so wireless micro-drops
+    /// absorbed without stalling or frame loss do not trigger false ABR congestion slashes.
+    fn record_fec_recovered(&mut self, recovered_shards: u64, now: std::time::Instant) {
+        if !self.discount_fec_recovered || recovered_shards == 0 {
+            return;
+        }
+        self.fec_credits.push_back((now, recovered_shards));
+    }
+
+    fn consume_fec_credit(&mut self, now: std::time::Instant) -> bool {
+        if !self.discount_fec_recovered {
+            return false;
+        }
+        let max_age = self.reorder_time_margin + std::time::Duration::from_millis(150);
+        while let Some(&(ts, _)) = self.fec_credits.front() {
+            if now.saturating_duration_since(ts) > max_age {
+                self.fec_credits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(front) = self.fec_credits.front_mut() {
+            front.1 = front.1.saturating_sub(1);
+            if front.1 == 0 {
+                self.fec_credits.pop_front();
+            }
+            return true;
+        }
+        false
     }
 
     /// Observe an incoming packet's `transport_seq`. Returns `true` if `seq` strictly advanced
@@ -353,12 +425,14 @@ impl SeqLossTracker {
             let next = self.matured_up_to.wrapping_add(1);
             let behind = self.highest_seq.wrapping_sub(next);
             if let Some(&gap_at) = self.missing.get(&next) {
-                if behind >= LOSS_REORDER_SEQ_MARGIN
-                    || now.saturating_duration_since(gap_at) >= LOSS_REORDER_TIME_MARGIN
+                if behind >= self.reorder_seq_margin
+                    || now.saturating_duration_since(gap_at) >= self.reorder_time_margin
                 {
                     self.missing.remove(&next);
                     self.matured_expected = self.matured_expected.saturating_add(1);
-                    self.matured_lost = self.matured_lost.saturating_add(1);
+                    if !self.consume_fec_credit(now) {
+                        self.matured_lost = self.matured_lost.saturating_add(1);
+                    }
                     self.matured_up_to = next;
                 } else {
                     break;
@@ -379,7 +453,7 @@ impl SeqLossTracker {
             }
             return 0.0;
         }
-        if self.matured_expected >= LOSS_MIN_SAMPLE_PACKETS || age >= LOSS_MAX_ACCUM_AGE {
+        if self.matured_expected >= self.min_sample_packets || age >= LOSS_MAX_ACCUM_AGE {
             let pct = ((self.matured_lost as f32 / self.matured_expected as f32) * 100.0)
                 .clamp(0.0, 100.0);
             self.matured_expected = 0;
@@ -404,6 +478,12 @@ struct WirePacketGroup {
 /// Strips out encoder latency and large-frame pacing span so jumping from 2 KB static frames to
 /// 90 KB scrolling frames does not trigger false queueing overuse.
 struct WireDelayGradient {
+    burst_group_us: u32,
+    ema_alpha: f64,
+    deadzone_us: f64,
+    use_median3: bool,
+    recent_grads: [f64; 3],
+    recent_idx: usize,
     prev_group: Option<WirePacketGroup>,
     cur_group: Option<WirePacketGroup>,
     smoothed_gradient_us: f64,
@@ -411,8 +491,23 @@ struct WireDelayGradient {
 }
 
 impl WireDelayGradient {
-    fn new() -> Self {
+    fn new(profile: ReassemblerProfile) -> Self {
+        let (burst_group_us, ema_alpha, deadzone_us, use_median3) = match profile {
+            ReassemblerProfile::Desktop => (WIRE_BURST_GROUP_US, 0.2, 0.0, false),
+            ReassemblerProfile::MobileWireless => (
+                MOBILE_WIRE_BURST_GROUP_US,
+                0.15,
+                MOBILE_WIRE_GRADIENT_DEADZONE_US,
+                true,
+            ),
+        };
         Self {
+            burst_group_us,
+            ema_alpha,
+            deadzone_us,
+            use_median3,
+            recent_grads: [0.0; 3],
+            recent_idx: 0,
             prev_group: None,
             cur_group: None,
             smoothed_gradient_us: 0.0,
@@ -421,6 +516,8 @@ impl WireDelayGradient {
     }
 
     fn reset(&mut self) {
+        self.recent_grads = [0.0; 3];
+        self.recent_idx = 0;
         self.prev_group = None;
         self.cur_group = None;
         self.smoothed_gradient_us = 0.0;
@@ -451,7 +548,7 @@ impl WireDelayGradient {
             return;
         };
 
-        if since_first_us < WIRE_BURST_GROUP_US {
+        if since_first_us < self.burst_group_us {
             cur.last_send_ts = wire_ts;
             cur.last_recv_at = now;
             self.cur_group = Some(cur);
@@ -466,9 +563,20 @@ impl WireDelayGradient {
                     .saturating_duration_since(prev.last_recv_at)
                     .as_micros() as i64;
                 if send_delta_us <= 500_000 && recv_delta_us <= 1_000_000 {
-                    let grad = (recv_delta_us - i64::from(send_delta_us))
+                    let raw_grad = (recv_delta_us - i64::from(send_delta_us))
                         .clamp(-50_000, 100_000) as f64;
-                    self.smoothed_gradient_us = self.smoothed_gradient_us * 0.8 + grad * 0.2;
+                    let filtered = if self.use_median3 {
+                        self.recent_grads[self.recent_idx] = raw_grad;
+                        self.recent_idx = (self.recent_idx + 1) % 3;
+                        let mut sorted = self.recent_grads;
+                        sorted.sort_by(|a, b| a.total_cmp(b));
+                        sorted[1]
+                    } else {
+                        raw_grad
+                    };
+                    self.smoothed_gradient_us =
+                        self.smoothed_gradient_us * (1.0 - self.ema_alpha)
+                            + filtered * self.ema_alpha;
                     self.samples_in_window = self.samples_in_window.saturating_add(1);
                 }
             }
@@ -490,12 +598,22 @@ impl WireDelayGradient {
             }
         }
         self.samples_in_window = 0;
-        self.smoothed_gradient_us
+        if self.deadzone_us > 0.0 {
+            let abs = self.smoothed_gradient_us.abs();
+            if abs <= self.deadzone_us {
+                0.0
+            } else {
+                self.smoothed_gradient_us.signum() * (abs - self.deadzone_us)
+            }
+        } else {
+            self.smoothed_gradient_us
+        }
     }
 }
 
 /// Multi-block RS-FEC frame reassembler with true `transport_seq` loss and wire-departure GCC gradient.
 pub struct FrameReassembler {
+    profile: ReassemblerProfile,
     active_epoch: u32,
     last_emitted_frame_id: Option<u32>,
     emitted_recent: std::collections::VecDeque<u32>,
@@ -514,8 +632,13 @@ pub struct FrameReassembler {
 
 impl FrameReassembler {
     pub fn new(active_epoch: u32) -> Self {
+        Self::with_profile(active_epoch, ReassemblerProfile::Desktop)
+    }
+
+    pub fn with_profile(active_epoch: u32, profile: ReassemblerProfile) -> Self {
         let now = std::time::Instant::now();
         Self {
+            profile,
             active_epoch,
             last_emitted_frame_id: None,
             emitted_recent: std::collections::VecDeque::with_capacity(32),
@@ -528,9 +651,13 @@ impl FrameReassembler {
             window_frames_fec_recovered: 0,
             highest_transport_seq: 0,
             highest_frame_id_seen: 0,
-            seq_loss: SeqLossTracker::new(now),
-            wire_gradient: WireDelayGradient::new(),
+            seq_loss: SeqLossTracker::new(profile, now),
+            wire_gradient: WireDelayGradient::new(profile),
         }
+    }
+
+    pub fn profile(&self) -> ReassemblerProfile {
+        self.profile
     }
 
     /// Return the oldest incomplete block older than `min_age` as
@@ -555,11 +682,24 @@ impl FrameReassembler {
         if max_count == 0 {
             return Vec::new();
         }
-        let tail_stall = min_age.max(std::time::Duration::from_millis(20));
-        // Scale out-of-order absorption grace with RTT/min_age so 25-35 ms WAN jitter bursts
-        // (5-12 ms packet reordering) do not flood unnecessary NACKs and PLIs when loss is 0%.
-        let reorder_grace = ((min_age * 2) / 3)
-            .clamp(std::time::Duration::from_millis(8), std::time::Duration::from_millis(16));
+        let (tail_stall, reorder_grace, active_hole_margin) = match self.profile {
+            ReassemblerProfile::Desktop => (
+                min_age.max(std::time::Duration::from_millis(20)),
+                ((min_age * 2) / 3).clamp(
+                    std::time::Duration::from_millis(8),
+                    std::time::Duration::from_millis(16),
+                ),
+                4u16,
+            ),
+            ReassemblerProfile::MobileWireless => (
+                min_age.max(std::time::Duration::from_millis(30)),
+                ((min_age * 2) / 3).clamp(
+                    std::time::Duration::from_millis(14),
+                    std::time::Duration::from_millis(28),
+                ),
+                8u16,
+            ),
+        };
 
         let mut out = Vec::with_capacity(max_count);
         let mut frame_ids: Vec<u32> = self.pending.keys().copied().collect();
@@ -585,11 +725,11 @@ impl FrameReassembler {
                     blk.data_shards
                 } else {
                     // Block is actively receiving paced shards: only consider confirmed out-of-order
-                    // holes strictly below `highest_packet_idx - 4`, and skip NACK when remaining
-                    // RS-FEC parity shards can still recover those holes in 0 ms.
+                    // holes strictly below `highest_packet_idx - active_hole_margin`, and skip NACK
+                    // when remaining RS-FEC parity shards can still recover those holes in 0 ms.
                     let confirmed_end = blk
                         .highest_packet_idx
-                        .saturating_sub(4)
+                        .saturating_sub(active_hole_margin)
                         .min(blk.data_shards);
                     if confirmed_end == 0 {
                         continue;
@@ -821,7 +961,7 @@ impl FrameReassembler {
             let all_data_present =
                 (0..completed_blk.data_shards).all(|i| completed_blk.shards.contains_key(&i));
 
-            let (block_bytes, recovered) = if all_data_present {
+            let (block_bytes, recovered, fec_recovered_shards) = if all_data_present {
                 let total_len: usize = (0..completed_blk.data_shards)
                     .map(|i| completed_blk.shards[&i].len())
                     .sum();
@@ -829,8 +969,11 @@ impl FrameReassembler {
                 for i in 0..completed_blk.data_shards {
                     out.extend_from_slice(&completed_blk.shards[&i]);
                 }
-                (out, false)
+                (out, false, 0u64)
             } else {
+                let missing_data = (0..completed_blk.data_shards)
+                    .filter(|i| !completed_blk.shards.contains_key(i))
+                    .count() as u64;
                 let received: Vec<(u16, Vec<u8>)> = completed_blk.shards.into_iter().collect();
                 let recovered_shards = self.fec.reconstruct_data(
                     k,
@@ -847,11 +990,12 @@ impl FrameReassembler {
                         out.extend_from_slice(&shard);
                     }
                 }
-                (out, true)
+                (out, true, missing_data)
             };
 
             if recovered {
                 frame_entry.any_fec_recovered = true;
+                self.seq_loss.record_fec_recovered(fec_recovered_shards, now);
             }
             frame_entry
                 .completed_blocks
@@ -1364,6 +1508,146 @@ mod tests {
         assert!(
             ranges.is_empty(),
             "7 ms WAN reordering under 30 ms RTT must not emit false NACKs, got {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn mobile_wireless_profile_absorbs_wifi_jitter_and_fec_drops_without_false_loss() {
+        let mut pkt = MediaPacketizer::new(EASYTIER_SAFE_PAYLOAD_BYTES);
+        pkt.set_session_epoch(12);
+        let payload: Vec<u8> = (0..45_000).map(|i| (i % 251) as u8).collect();
+        let mut rx = FrameReassembler::with_profile(12, ReassemblerProfile::MobileWireless);
+        let t0 = std::time::Instant::now();
+
+        // Frame 1: drop 2 data shards (recovered in 0 ms via RS-FEC) and delay 2 shards by 25 ms
+        // (simulating 802.11 AMPDU retransmission). Must report 0% congestion loss.
+        let (_, f1) = pkt
+            .packetize_video_frame(&payload, false, 16_667, 0.0, true)
+            .unwrap();
+        let mut delayed = Vec::new();
+        for (i, dg) in f1.iter().enumerate() {
+            if i == 3 || i == 7 {
+                continue;
+            }
+            if i == 11 || i == 12 {
+                delayed.push(dg.clone());
+                continue;
+            }
+            let _ = rx
+                .push_datagram_at(dg, t0 + std::time::Duration::from_micros((i as u64) * 200))
+                .unwrap();
+        }
+        for (j, dg) in delayed.iter().enumerate() {
+            let _ = rx
+                .push_datagram_at(
+                    dg,
+                    t0 + std::time::Duration::from_millis(25 + j as u64),
+                )
+                .unwrap();
+        }
+        // Frame 2 completes cleanly so enough packets mature past the 45 ms reorder window.
+        let (_, f2) = pkt
+            .packetize_video_frame(&payload, false, 33_334, 0.0, true)
+            .unwrap();
+        for (i, dg) in f2.iter().enumerate() {
+            let _ = rx
+                .push_datagram_at(
+                    dg,
+                    t0 + std::time::Duration::from_millis(60)
+                        + std::time::Duration::from_micros((i as u64) * 200),
+                )
+                .unwrap();
+        }
+        let stats = rx.take_window_stats_at(t0 + std::time::Duration::from_millis(120));
+        assert_eq!(
+            stats.loss_rate_pct, 0.0,
+            "FEC-recovered micro-drops and 25 ms Wi-Fi reorder must report 0% congestion loss, got {}",
+            stats.loss_rate_pct
+        );
+    }
+
+    #[test]
+    fn mobile_wireless_profile_reports_real_unrecovered_congestion_loss() {
+        let mut pkt = MediaPacketizer::new(EASYTIER_SAFE_PAYLOAD_BYTES);
+        pkt.set_session_epoch(13);
+        let payload: Vec<u8> = (0..50_000).map(|i| (i % 241) as u8).collect();
+        let mut rx = FrameReassembler::with_profile(13, ReassemblerProfile::MobileWireless);
+        let t0 = std::time::Instant::now();
+
+        // Drop 30% of shards across two frames (far exceeding RS-FEC parity): must report genuine loss.
+        for frame_idx in 0..2u32 {
+            let (_, dgs) = pkt
+                .packetize_video_frame(&payload, false, (frame_idx + 1) * 16_667, 0.0, true)
+                .unwrap();
+            for (i, dg) in dgs.iter().enumerate() {
+                if i % 3 == 1 {
+                    continue;
+                }
+                let _ = rx
+                    .push_datagram_at(
+                        dg,
+                        t0 + std::time::Duration::from_millis(u64::from(frame_idx) * 20)
+                            + std::time::Duration::from_micros((i as u64) * 100),
+                    )
+                    .unwrap();
+            }
+        }
+        let stats = rx.take_window_stats_at(t0 + std::time::Duration::from_millis(120));
+        assert!(
+            stats.loss_rate_pct >= 20.0,
+            "30% unrecovered packet loss must still report >= 20% loss, got {}",
+            stats.loss_rate_pct
+        );
+    }
+
+    #[test]
+    fn mobile_wireless_delay_gradient_rejects_ampdu_clumping_but_detects_sustained_queueing() {
+        use fluxdesk_proto::{encode_wire_send_ts, stamp_wire_send_ts};
+
+        let mut pkt = MediaPacketizer::new(EASYTIER_SAFE_PAYLOAD_BYTES);
+        pkt.set_session_epoch(14);
+        let payload: Vec<u8> = (0..60_000).map(|i| (i % 239) as u8).collect();
+        let (_, mut dgs) = pkt
+            .packetize_video_frame(&payload, false, 16_667, 0.0, true)
+            .unwrap();
+        let mut rx = FrameReassembler::with_profile(14, ReassemblerProfile::MobileWireless);
+        let t0 = std::time::Instant::now();
+
+        // Simulate 802.11 AMPDU radio batching: sender emits every 2 ms, radio delivers in
+        // alternating delayed/catch-up bursts (+16 ms then -16 ms) with zero real queue buildup.
+        for (i, dg) in dgs.iter_mut().take(30).enumerate() {
+            let send_us = (i as u64) * 2_000 + 1_000;
+            stamp_wire_send_ts(dg, encode_wire_send_ts(send_us));
+            let jitter_us: u64 = if (i / 10) % 2 == 1 { 16_000 } else { 0 };
+            let _ = rx
+                .push_datagram_at(dg, t0 + std::time::Duration::from_micros(send_us + jitter_us))
+                .unwrap();
+        }
+        let jitter_stats = rx.take_window_stats_at(t0 + std::time::Duration::from_millis(100));
+        assert!(
+            jitter_stats.delay_gradient_us < 5_000.0,
+            "zero-queue AMPDU burst jitter must stay below 5 ms overuse threshold, got {} us",
+            jitter_stats.delay_gradient_us
+        );
+
+        // Now simulate true sustained queueing: every 22 ms group takes 42 ms to arrive (+20 ms/group).
+        let mut rx_q = FrameReassembler::with_profile(14, ReassemblerProfile::MobileWireless);
+        let mut recv_us = 1_000u64;
+        for (i, dg) in dgs.iter_mut().take(12).enumerate() {
+            let send_us = (i as u64) * 22_000 + 1_000;
+            stamp_wire_send_ts(dg, encode_wire_send_ts(send_us));
+            if i > 0 {
+                recv_us += 42_000;
+            }
+            let _ = rx_q
+                .push_datagram_at(dg, t0 + std::time::Duration::from_micros(recv_us))
+                .unwrap();
+        }
+        let queue_stats = rx_q.take_window_stats_at(t0 + std::time::Duration::from_millis(600));
+        assert!(
+            queue_stats.delay_gradient_us >= 8_000.0,
+            "sustained +20 ms/group queueing must exceed 8 ms gradient, got {} us",
+            queue_stats.delay_gradient_us
         );
     }
 }
