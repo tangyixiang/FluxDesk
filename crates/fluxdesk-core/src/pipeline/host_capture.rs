@@ -128,6 +128,15 @@ fn activate_host_tier(
     false
 }
 
+fn resolve_nonzero_bound(enc_max: u32, dec_max: u32, default_cap: u32) -> u32 {
+    match (enc_max, dec_max) {
+        (0, 0) => default_cap,
+        (e, 0) => e,
+        (0, d) => d,
+        (e, d) => e.min(d),
+    }
+}
+
 fn active_encoder_bounds(
     host_caps: &NodeCapabilities,
     client_decoders: &[CodecCapability],
@@ -146,8 +155,8 @@ fn active_encoder_bounds(
         .map(|d| (d.max_width, d.max_height))
         .unwrap_or((7680, 4320));
     (
-        enc_max.0.min(dec_max.0).max(640),
-        enc_max.1.min(dec_max.1).max(360),
+        resolve_nonzero_bound(enc_max.0, dec_max.0, 7680).max(640),
+        resolve_nonzero_bound(enc_max.1, dec_max.1, 4320).max(360),
     )
 }
 
@@ -1965,5 +1974,18 @@ pub(super) fn match_encode_submit_time(
         queue.pop_front().map(|(_, t)| t).unwrap_or(fallback)
     } else {
         fallback
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_nonzero_bound_treats_zero_decoder_cap_as_unlimited() {
+        assert_eq!(resolve_nonzero_bound(3840, 0, 7680), 3840);
+        assert_eq!(resolve_nonzero_bound(0, 2560, 7680), 2560);
+        assert_eq!(resolve_nonzero_bound(0, 0, 7680), 7680);
+        assert_eq!(resolve_nonzero_bound(3840, 2560, 7680), 2560);
     }
 }
