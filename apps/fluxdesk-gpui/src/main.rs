@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::*;
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::app::FluxDeskApp;
 use crate::assets::FluxDeskAssets;
@@ -77,6 +77,7 @@ fn maybe_run_cli_or_service_mode() -> Option<i32> {
         return Some(match fluxdesk_service::run_system_service() {
             Ok(()) => 0,
             Err(err) => {
+                error!("FluxDeskService dispatcher failed: {err:#}");
                 eprintln!("FluxDeskService dispatcher failed: {err:#}");
                 1
             }
@@ -91,6 +92,7 @@ fn maybe_run_cli_or_service_mode() -> Option<i32> {
         return Some(match rt.block_on(fluxdesk_service::run_host_worker()) {
             Ok(()) => 0,
             Err(err) => {
+                error!("FluxDeskService worker failed: {err:#}");
                 eprintln!("FluxDeskService worker failed: {err:#}");
                 1
             }
@@ -107,6 +109,7 @@ fn maybe_run_cli_or_service_mode() -> Option<i32> {
             match rt.block_on(fluxdesk_service::run_windows_clipboard_agent()) {
                 Ok(()) => 0,
                 Err(err) => {
+                    error!("FluxDeskClipboardAgent failed: {err:#}");
                     eprintln!("FluxDeskClipboardAgent failed: {err:#}");
                     1
                 }
@@ -121,6 +124,7 @@ fn maybe_run_cli_or_service_mode() -> Option<i32> {
         return Some(match res {
             Ok(()) => 0,
             Err(err) => {
+                error!("FluxDeskService install failed: {err:#}");
                 eprintln!("FluxDeskService install failed: {err:#}");
                 1
             }
@@ -131,6 +135,7 @@ fn maybe_run_cli_or_service_mode() -> Option<i32> {
         return Some(match fluxdesk_service::uninstall_system_service() {
             Ok(()) => 0,
             Err(err) => {
+                error!("FluxDeskService uninstall failed: {err:#}");
                 eprintln!("FluxDeskService uninstall failed: {err:#}");
                 1
             }
@@ -183,7 +188,13 @@ fn main() {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let _log_dir = fluxdesk_platform::init_daily_file_logging(true);
 
-    let backend = BackendHandle::spawn().expect("failed to initialize FluxDesk backend engine");
+    let backend = match BackendHandle::spawn() {
+        Ok(b) => b,
+        Err(err) => {
+            error!("failed to initialize FluxDesk backend engine: {err:#}");
+            panic!("failed to initialize FluxDesk backend engine: {err:#}");
+        }
+    };
 
     let has_tray_flag = Arc::new(AtomicBool::new(false));
     let backend_reopen = backend.clone();

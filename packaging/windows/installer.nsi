@@ -95,9 +95,12 @@ Section "FluxDesk Core" SecCore
   Sleep 1500
 
   ; Prepare shared ProgramData directories with least-privilege ACLs:
+  ; - data (logs, transfers, clipboard, codec cache): Users modify access.
   ; - config & data\runtime: SYSTEM/Administrators full control, standard Users read-only
   ;   (blocks low-privilege tampering with config.toml, secrets.json, or EasyTier sidecar).
-  ; - data\logs & data\transfers (including clipboard handoff): Users modify access.
+  ; Note: Never combine /inheritance:r + (OI)(CI) with /T on files, as Windows icacls fails
+  ; to apply (OI)(CI) directly to files after stripping inheritance. Always set directory DACL
+  ; without /T, then reset children to inherit cleanly (with takeown to heal prior bad ACLs).
   CreateDirectory "$APPDATA\${APP_NAME}"
   CreateDirectory "$APPDATA\${APP_NAME}\config"
   CreateDirectory "$APPDATA\${APP_NAME}\data"
@@ -105,10 +108,15 @@ Section "FluxDesk Core" SecCore
   CreateDirectory "$APPDATA\${APP_NAME}\data\runtime"
   CreateDirectory "$APPDATA\${APP_NAME}\data\transfers"
   CreateDirectory "$APPDATA\${APP_NAME}\data\transfers\clipboard"
-  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\config" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-32-545:(OI)(CI)RX /T /C'
-  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\runtime" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-32-545:(OI)(CI)RX /T /C'
-  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\logs" /grant *S-1-5-32-545:(OI)(CI)M /T /C'
-  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\transfers" /grant *S-1-5-32-545:(OI)(CI)M /T /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data" /grant *S-1-5-32-545:(OI)(CI)M /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\logs" /grant *S-1-5-32-545:(OI)(CI)M /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\transfers" /grant *S-1-5-32-545:(OI)(CI)M /C'
+  nsExec::ExecToLog 'takeown /F "$APPDATA\${APP_NAME}\config" /A /R /D Y'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\config" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-32-545:(OI)(CI)RX /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\config\*" /reset /T /C'
+  nsExec::ExecToLog 'takeown /F "$APPDATA\${APP_NAME}\data\runtime" /A /R /D Y'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\runtime" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-32-545:(OI)(CI)RX /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\runtime\*" /reset /T /C'
 
   SetOutPath "$INSTDIR"
   File "${DIST_DIR}\${APP_EXE}"
