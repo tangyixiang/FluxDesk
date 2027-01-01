@@ -313,8 +313,8 @@ impl FluxDeskEngine {
     }
 
     fn attach_easytier_rpc(&self, cfg: &AppConfig) {
-        stop_easytier_slot(&self.easytier);
         if !cfg.easytier.should_auto_connect() {
+            stop_easytier_slot(&self.easytier);
             return;
         }
         if let Some((core_bin, cli_bin)) = locate_easytier_binaries(
@@ -322,6 +322,16 @@ impl FluxDeskEngine {
             cfg.overrides.easytier_core.as_deref(),
             cfg.overrides.easytier_cli.as_deref(),
         ) {
+            if let Ok(guard) = self.easytier.lock() {
+                if let Some(existing) = guard.as_ref() {
+                    if existing.lock().ok().is_some_and(|sup| {
+                        sup.matches_external_attachment(&cli_bin, cfg.easytier.rpc_portal_port)
+                    }) {
+                        return;
+                    }
+                }
+            }
+            stop_easytier_slot(&self.easytier);
             let sup = EasyTierSupervisor::attach_existing(
                 core_bin,
                 cli_bin,
@@ -330,6 +340,8 @@ impl FluxDeskEngine {
             if let Ok(mut g) = self.easytier.lock() {
                 *g = Some(Arc::new(Mutex::new(sup)));
             }
+        } else {
+            stop_easytier_slot(&self.easytier);
         }
     }
 
@@ -421,7 +433,7 @@ impl FluxDeskEngine {
                     let state_dir = state_dir_for_ctrl.clone();
                     let transfers_dir = transfers_dir_for_ctrl.clone();
                     let media_srv = Arc::clone(&media_srv_for_handler);
-                    let local_caps = caps_for_handler();
+                    let caps_builder = Arc::clone(&caps_for_handler);
                     let access_policy = policy_for_handler();
                     let (take_over, initial_privacy, host_compat_mode, stun_servers) = take_over_cfg
                         .read()
@@ -438,7 +450,7 @@ impl FluxDeskEngine {
                         handle_incoming_control_session(
                             sess,
                             media_srv,
-                            local_caps,
+                            caps_builder,
                             access_policy,
                             take_over,
                             initial_privacy,
@@ -861,7 +873,7 @@ fn is_session_authorized_under_policy(sess: &ControlSession, policy: &HostAccess
 async fn handle_incoming_control_session(
     mut sess: ControlSession,
     media_srv: Arc<MediaUdpServer>,
-    local_caps: NodeCapabilities,
+    caps_builder: Arc<dyn Fn() -> NodeCapabilities + Send + Sync>,
     access_policy: HostAccessPolicy,
     take_over: bool,
     initial_privacy_screen: bool,
@@ -983,7 +995,7 @@ async fn handle_incoming_control_session(
                 client_decoders
             };
             let mut effective_spec = spec.clone();
-            let mut effective_host_caps = local_caps.clone();
+            let mut effective_host_caps = caps_builder();
             // Wake sleeping host display before enumerating monitors/negotiating resolution so
             // locked Macs with powered-down displays advertise their real native resolution.
             if effective_host_caps.displays.is_empty() || fluxdesk_platform::is_display_asleep() {
@@ -1282,7 +1294,7 @@ async fn handle_incoming_control_session(
                 session_id,
                 coord_sid,
                 prev_neg.tiers,
-                local_caps,
+                caps_builder(),
                 prev_neg.client_caps,
                 prev_neg.client_decoders,
                 prev_neg.spec,

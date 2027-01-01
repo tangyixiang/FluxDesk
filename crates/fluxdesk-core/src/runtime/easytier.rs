@@ -58,6 +58,7 @@ pub struct EasyTierSupervisor {
     rpc_portal: String,
     child: Option<ManagedChild>,
     attached_external: bool,
+    last_external_alive_at: Option<std::time::Instant>,
     active_forwards: HashMap<(PortProtocol, String), String>,
 }
 
@@ -69,6 +70,7 @@ impl EasyTierSupervisor {
             rpc_portal: format!("127.0.0.1:{rpc_portal_port}"),
             child: None,
             attached_external: false,
+            last_external_alive_at: None,
             active_forwards: HashMap::new(),
         }
     }
@@ -82,8 +84,15 @@ impl EasyTierSupervisor {
             rpc_portal: format!("127.0.0.1:{rpc_portal_port}"),
             child: None,
             attached_external: true,
+            last_external_alive_at: None,
             active_forwards: HashMap::new(),
         }
+    }
+
+    pub fn matches_external_attachment(&self, cli_bin: &Path, rpc_portal_port: u16) -> bool {
+        self.attached_external
+            && self.cli_bin == cli_bin
+            && self.rpc_portal == format!("127.0.0.1:{rpc_portal_port}")
     }
 
     pub fn rpc_portal(&self) -> &str {
@@ -92,7 +101,15 @@ impl EasyTierSupervisor {
 
     pub fn is_running(&mut self) -> bool {
         if self.attached_external {
-            return self.query_node().is_ok();
+            if self
+                .last_external_alive_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500))
+            {
+                return true;
+            }
+            let alive = self.query_node().is_ok();
+            self.last_external_alive_at = alive.then(std::time::Instant::now);
+            return alive;
         }
         match &mut self.child {
             Some(child) => matches!(child.try_wait(), Ok(None)),
@@ -671,5 +688,19 @@ mod tests {
             parse_stale_easytier_pid(grep_line, 99999, "127.0.0.1:15888", 11010),
             None
         );
+    }
+
+    #[test]
+    fn matches_external_attachment_preserves_cache_identity() {
+        use std::path::{Path, PathBuf};
+        let core = PathBuf::from("C:/FluxDesk/easytier-core.exe");
+        let cli = PathBuf::from("C:/FluxDesk/easytier-cli.exe");
+        let ext = super::EasyTierSupervisor::attach_existing(core.clone(), cli.clone(), 15888);
+        assert!(ext.matches_external_attachment(&cli, 15888));
+        assert!(!ext.matches_external_attachment(&cli, 15889));
+        assert!(!ext.matches_external_attachment(Path::new("C:/Other/easytier-cli.exe"), 15888));
+
+        let owned = super::EasyTierSupervisor::new(core, cli.clone(), 15888);
+        assert!(!owned.matches_external_attachment(&cli, 15888));
     }
 }

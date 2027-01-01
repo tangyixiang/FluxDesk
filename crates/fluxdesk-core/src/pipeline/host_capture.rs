@@ -259,10 +259,10 @@ pub(super) fn run_host_capture_encode_loop(
         capture_cursor_separately: true,
         allow_wgc_fallback: true,
     };
-    let initial_capturer = create_default_capturer_with_clock(initial_cap_cfg.clone(), session_clock)?;
 
-    // Decoupled capture mailbox + thread: capture never blocks on encoding, cursor updates
-    // are emitted immediately, and triple-buffered GPU staging textures avoid frame races.
+    // Decoupled capture mailbox + thread: capture initializes in parallel with the hardware
+    // encoder, never blocks on encoding, emits cursor updates immediately, and uses
+    // triple-buffered GPU staging textures to avoid frame races.
     let capture_mailbox = Arc::new((
         Mutex::new(CaptureMailbox {
             latest_frame: None,
@@ -281,6 +281,7 @@ pub(super) fn run_host_capture_encode_loop(
     let capture_dpi_pct = Arc::new(AtomicU32::new(u32::from(
         negotiated.host_dpi_scale_pct.max(100),
     )));
+    let (cap_init_tx, cap_init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let capture_thread = {
         let mb = Arc::clone(&capture_mailbox);
         let ctrl_cap = ctrl_out_tx.clone();
@@ -292,8 +293,25 @@ pub(super) fn run_host_capture_encode_loop(
             .name("fluxdesk-host-capture".to_string())
             .spawn(move || {
                 let _ = attach_thread_to_active_input_desktop();
-                let mut capturer = Some(initial_capturer);
                 let (lock, cvar) = &*mb;
+                let initial_capturer = match create_default_capturer_with_clock(
+                    active_cap_cfg.clone(),
+                    session_clock,
+                ) {
+                    Ok(cap) => {
+                        let _ = cap_init_tx.send(Ok(()));
+                        cap
+                    }
+                    Err(err) => {
+                        let _ = cap_init_tx.send(Err(err));
+                        if let Ok(mut g) = lock.lock() {
+                            g.closed = true;
+                            cvar.notify_all();
+                        }
+                        return;
+                    }
+                };
+                let mut capturer = Some(initial_capturer);
                 while !shutdown_cap.load(Ordering::Relaxed) {
                     let (pending_reconfig, pending_recover) = {
                         let Ok(mut g) = lock.lock() else {
@@ -470,6 +488,23 @@ pub(super) fn run_host_capture_encode_loop(
         &session_id,
         "initial encoder start",
     );
+    match cap_init_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            drop(encoder);
+            if let Some(handle) = capture_thread {
+                let _ = handle.join();
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            drop(encoder);
+            if let Some(handle) = capture_thread {
+                let _ = handle.join();
+            }
+            anyhow::bail!("host capture thread exited during initialization");
+        }
+    }
     let mut desired_fps: u16 = negotiated.fps;
     let mut desired_bitrate_kbps: u32 = negotiated.bitrate_kbps;
     let initial_live_kbps = tunnel_bootstrap_cap
@@ -1530,7 +1565,7 @@ pub(super) fn run_host_capture_encode_loop(
                 Ok(g) => g,
                 Err(_) => break,
             };
-            if !guard.fresh && !has_unencoded_fresh && !need_idr {
+            if !guard.fresh && !has_unencoded_fresh && (!need_idr || last_frame.is_none()) {
                 let wait_dur = wait_until_slot.max(Duration::from_millis(8));
                 if let Ok((g, _)) = cvar.wait_timeout(guard, wait_dur) {
                     guard = g;

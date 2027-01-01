@@ -253,8 +253,11 @@ fn probe_with_isolation(env_fp: &EnvFingerprint) -> CodecCapabilityCache {
 
     let tmp_dir = std::env::temp_dir();
     let out_file = tmp_dir.join(format!("fluxdesk-probe-{}.json", std::process::id()));
-    if let Ok(cache) = invoke_probe_child(&exe, &out_file, None) {
+    if let Ok(mut cache) = invoke_probe_child(&exe, &out_file, None) {
         let _ = std::fs::remove_file(&out_file);
+        if cache.fingerprint != env_fp.fingerprint {
+            cache.fingerprint = env_fp.fingerprint.clone();
+        }
         return cache;
     }
     let _ = std::fs::remove_file(&out_file);
@@ -389,6 +392,49 @@ fn all_platform_backends() -> &'static [MediaBackend] {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn cached_windows_hardware_gpus() -> Vec<crate::windows::GpuAdapterInfo> {
+    static HW_GPU_CACHE: OnceLock<Mutex<Option<Vec<crate::windows::GpuAdapterInfo>>>> =
+        OnceLock::new();
+    let lock = HW_GPU_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(gpus) = guard.as_ref() {
+            return gpus.clone();
+        }
+    }
+    let gpus = crate::windows::enumerate_hardware_gpus();
+    if !gpus.is_empty() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(gpus.clone());
+        }
+    }
+    gpus
+}
+
+fn compute_env_fingerprint_hash(
+    gpu_vendor_id: &str,
+    gpu_device_id: &str,
+    driver_version: &str,
+    primary_width: u32,
+    primary_height: u32,
+) -> String {
+    // Hardware encoders always probe up to 3840x2160 and software encoders up to 1920x1200,
+    // so display switches at or below 4K (e.g. match_client_resolution 4K <-> 2K or virtual
+    // display mounts) must not invalidate the codec cache and trigger blocking re-probes.
+    let fp_w = primary_width.max(3840);
+    let fp_h = primary_height.max(2160);
+    let raw_fp = format!(
+        "{}|{}|{}|{}|{}x{}",
+        env!("CARGO_PKG_VERSION"),
+        gpu_vendor_id,
+        gpu_device_id,
+        driver_version,
+        fp_w,
+        fp_h
+    );
+    hex::encode(Sha256::digest(raw_fp.as_bytes()))
+}
+
 fn gather_env_fingerprint() -> EnvFingerprint {
     let displays = DisplayManager::list_displays().unwrap_or_default();
     let primary = displays
@@ -401,7 +447,7 @@ fn gather_env_fingerprint() -> EnvFingerprint {
 
     #[cfg(target_os = "windows")]
     let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) = {
-        let gpus = crate::windows::enumerate_hardware_gpus();
+        let gpus = cached_windows_hardware_gpus();
         if gpus.is_empty() {
             (String::new(), String::new(), String::new(), String::new())
         } else {
@@ -445,17 +491,13 @@ fn gather_env_fingerprint() -> EnvFingerprint {
     let (gpu_description, gpu_vendor_id, gpu_device_id, driver_version) =
         (String::new(), String::new(), String::new(), String::new());
 
-    let raw_fp = format!(
-        "{}|{}|{}|{}|{}x{}",
-        env!("CARGO_PKG_VERSION"),
-        gpu_vendor_id,
-        gpu_device_id,
-        driver_version,
+    let fingerprint = compute_env_fingerprint_hash(
+        &gpu_vendor_id,
+        &gpu_device_id,
+        &driver_version,
         primary_width,
-        primary_height
+        primary_height,
     );
-    let digest = Sha256::digest(raw_fp.as_bytes());
-    let fingerprint = hex::encode(digest);
 
     EnvFingerprint {
         fingerprint,
@@ -569,7 +611,7 @@ fn probe_encoders_live(
             }
             extra_res.push((2560, 1600));
             extra_res.push((3840, 2160));
-        } else if pw > 1920 || ph > 1080 {
+        } else {
             extra_res.push((1920, 1200));
         }
 
@@ -930,5 +972,16 @@ mod tests {
                 .all(|(_, backend, _, _)| *backend != MediaBackend::FfmpegOpenH264),
             "FfmpegOpenH264 must not be in default encoder candidates"
         );
+    }
+
+    #[test]
+    fn fingerprint_stable_across_standard_resolution_switches() {
+        let fp_1080 = compute_env_fingerprint_hash("0x10DE", "0x1CB1", "31.0", 1920, 1080);
+        let fp_1440 = compute_env_fingerprint_hash("0x10DE", "0x1CB1", "31.0", 2560, 1440);
+        let fp_4k = compute_env_fingerprint_hash("0x10DE", "0x1CB1", "31.0", 3840, 2160);
+        let fp_5k = compute_env_fingerprint_hash("0x10DE", "0x1CB1", "31.0", 5120, 2880);
+        assert_eq!(fp_1080, fp_1440);
+        assert_eq!(fp_1440, fp_4k);
+        assert_ne!(fp_4k, fp_5k);
     }
 }
