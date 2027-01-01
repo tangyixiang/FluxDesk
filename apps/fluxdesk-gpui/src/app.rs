@@ -7,8 +7,9 @@ use gpui::*;
 
 use crate::backend::{BackendCommand, BackendHandle};
 use crate::components::icon;
-use crate::state::{ActiveView, FormDrafts};
+use crate::state::{ActiveView, EditField, FormDrafts};
 use crate::stream::viewport::StreamViewport;
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::views::{devices, modals, network, settings, sidebar};
 
@@ -17,15 +18,40 @@ pub struct FluxDeskApp {
     pub active_view: ActiveView,
     pub drafts: FormDrafts,
     pub focus_handle: FocusHandle,
+    pub inputs: HashMap<EditField, Entity<TextInput>>,
+    _input_subscriptions: Vec<Subscription>,
     last_rendered_revision: u64,
     stream_windows: HashMap<String, AnyWindowHandle>,
 }
 
 impl FluxDeskApp {
-    pub fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: BackendHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snap = backend.read_snapshot();
         let initial_rev = snap.revision;
         let drafts = FormDrafts::from_config(&snap.config);
+        let focus_handle = cx.focus_handle();
+
+        let mut inputs = HashMap::with_capacity(EditField::ALL.len());
+        let mut input_subscriptions = Vec::with_capacity(EditField::ALL.len());
+        for &field in EditField::ALL {
+            let initial = drafts.field_value(field).unwrap_or_default().to_string();
+            let masked = field == EditField::NetworkSecret;
+            let entity = cx.new(|cx| TextInput::new(initial, "", masked, window, cx));
+            let sub = cx.subscribe_in(&entity, window, move |this, _, event, window, cx| {
+                match event {
+                    TextInputEvent::Changed(value) => {
+                        this.drafts.set_field_value(field, value.clone());
+                        cx.notify();
+                    }
+                    TextInputEvent::BlurRequested => {
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }
+                }
+            });
+            inputs.insert(field, entity);
+            input_subscriptions.push(sub);
+        }
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -51,10 +77,29 @@ impl FluxDeskApp {
             backend,
             active_view: ActiveView::Devices,
             drafts,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
+            inputs,
+            _input_subscriptions: input_subscriptions,
             last_rendered_revision: initial_rev,
             stream_windows: HashMap::new(),
         }
+    }
+
+    pub fn input_for(
+        &self,
+        field: EditField,
+        value: &str,
+        placeholder: &str,
+        masked: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextInput> {
+        let entity = self.inputs[&field].clone();
+        entity.update(cx, |ti, _| ti.sync_external(value, placeholder, masked));
+        entity
+    }
+
+    pub fn blur_inputs(&self, window: &mut Window) {
+        window.focus(&self.focus_handle);
     }
 
     pub fn relaunch(&self, cx: &mut Context<Self>) {
@@ -176,72 +221,15 @@ impl FluxDeskApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.drafts.focused.is_none() {
-            if event.keystroke.key.as_str() == "escape" {
-                if self.drafts.preset_modal.is_some() {
-                    self.drafts.preset_modal = None;
-                    cx.notify();
-                } else if self.drafts.transfer_history_open {
-                    self.drafts.transfer_history_open = false;
-                    self.drafts.transfer_modal_device = None;
-                    cx.notify();
-                }
+        if event.keystroke.key.as_str() == "escape" {
+            if self.drafts.preset_modal.is_some() {
+                self.drafts.preset_modal = None;
+                cx.notify();
+            } else if self.drafts.transfer_history_open {
+                self.drafts.transfer_history_open = false;
+                self.drafts.transfer_modal_device = None;
+                cx.notify();
             }
-            return;
-        }
-
-        let key = event.keystroke.key.as_str();
-        let cmd_or_ctrl = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-
-        let changed = if cmd_or_ctrl && key.eq_ignore_ascii_case("a") {
-            self.drafts.mark_select_all()
-        } else if cmd_or_ctrl && key.eq_ignore_ascii_case("c") {
-            if let Some(val) = self.drafts.focused_value() {
-                cx.write_to_clipboard(ClipboardItem::new_string(val.to_string()));
-            }
-            false
-        } else if cmd_or_ctrl && key.eq_ignore_ascii_case("v") {
-            if let Some(item) = cx.read_from_clipboard() {
-                if let Some(text) = item.text() {
-                    let clean = text.trim_matches(&['\r', '\n'][..]);
-                    self.drafts.insert_text(clean)
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else if (cmd_or_ctrl && key == "backspace")
-            || (cmd_or_ctrl && key.eq_ignore_ascii_case("u"))
-        {
-            self.drafts.clear_focused()
-        } else if key == "backspace" {
-            self.drafts.backspace()
-        } else if key == "delete" {
-            self.drafts.delete_forward()
-        } else if key == "left" {
-            self.drafts.move_left()
-        } else if key == "right" {
-            self.drafts.move_right()
-        } else if key == "home" {
-            self.drafts.move_home()
-        } else if key == "end" {
-            self.drafts.move_end()
-        } else if key == "escape" || key == "enter" {
-            self.drafts.blur();
-            true
-        } else if let Some(ch) = &event.keystroke.key_char {
-            if !cmd_or_ctrl && !ch.chars().all(|c| c.is_control()) {
-                self.drafts.insert_text(ch)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        if changed {
-            cx.notify();
         }
     }
 }
@@ -253,9 +241,9 @@ impl Render for FluxDeskApp {
         theme::sync_theme(snap.config.theme_mode, window.appearance());
 
         let body: AnyElement = match self.active_view {
-            ActiveView::Devices => devices::render_devices(self, &snap, cx).into_any_element(),
-            ActiveView::Network => network::render_network(self, &snap, cx).into_any_element(),
-            ActiveView::Settings => settings::render_settings(self, &snap, cx).into_any_element(),
+            ActiveView::Devices => devices::render_devices(self, &snap, window, cx).into_any_element(),
+            ActiveView::Network => network::render_network(self, &snap, window, cx).into_any_element(),
+            ActiveView::Settings => settings::render_settings(self, &snap, window, cx).into_any_element(),
         };
 
         let mut root = div()
@@ -263,11 +251,9 @@ impl Render for FluxDeskApp {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.drafts.focused.is_some() {
-                        this.drafts.blur();
-                        cx.notify();
-                    }
+                cx.listener(|this, _, window, cx| {
+                    this.blur_inputs(window);
+                    cx.notify();
                 }),
             )
             .size_full()
@@ -472,7 +458,7 @@ impl Render for FluxDeskApp {
         }
 
         if let Some(modal) = &self.drafts.preset_modal {
-            root = root.child(modals::render_preset_modal(self, modal, cx));
+            root = root.child(modals::render_preset_modal(self, modal, window, cx));
         }
 
         if let Some(device) = &self.drafts.power_modal_device {

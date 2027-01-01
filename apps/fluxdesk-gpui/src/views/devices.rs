@@ -7,12 +7,13 @@ use gpui::*;
 use crate::app::FluxDeskApp;
 use crate::backend::{BackendCommand, UiSnapshot};
 use crate::components::icon;
-use crate::state::{ActiveView, EditField, StreamPresetModalState, format_with_cursor};
+use crate::state::{ActiveView, EditField, StreamPresetModalState};
 use crate::theme;
 
 pub fn render_devices(
     app: &FluxDeskApp,
     snap: &UiSnapshot,
+    window: &Window,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
     let mut root = div().flex().flex_col().gap(px(14.0));
@@ -134,22 +135,15 @@ pub fn render_devices(
     }
 
     // Search + filter + transfer history toolbar
-    let search_focused = app.drafts.focused == Some(EditField::DeviceSearch);
-    let search_display = if app.drafts.device_search.is_empty() {
-        if search_focused {
-            "|".to_string()
-        } else {
-            "搜索设备名称或 IP...".to_string()
-        }
-    } else if search_focused {
-        format_with_cursor(
-            &app.drafts.device_search,
-            app.drafts.cursor,
-            app.drafts.select_all,
-        )
-    } else {
-        app.drafts.device_search.clone()
-    };
+    let search_input = app.input_for(
+        EditField::DeviceSearch,
+        &app.drafts.device_search,
+        "搜索设备名称或 IP...",
+        false,
+        cx,
+    );
+    let search_focused = search_input.read(cx).focus_handle(cx).is_focused(window);
+    let search_input_for_focus = search_input.clone();
 
     let transfer_count = snap.transfers.len();
     let filter_online = app.drafts.device_filter_online;
@@ -164,7 +158,7 @@ pub fn render_devices(
                 div()
                     .id("device-search-input")
                     .w(px(280.0))
-                    .cursor_pointer()
+                    .cursor(CursorStyle::IBeam)
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(8.0))
@@ -178,29 +172,14 @@ pub fn render_devices(
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         cx.stop_propagation();
+                        search_input_for_focus.update(cx, |ti, cx| {
+                            ti.handle_container_mouse_down(event, window, cx);
+                        });
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.drafts.focus_field(EditField::DeviceSearch);
-                        window.focus(&this.focus_handle);
-                        cx.notify();
-                    }))
                     .child(icon("icons/search.svg", 13.0, theme::text_muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.5))
-                            .text_color(if app.drafts.device_search.is_empty() && !search_focused {
-                                theme::text_muted()
-                            } else {
-                                theme::text_primary()
-                            })
-                            .child(search_display),
-                    ),
+                    .child(search_input),
             )
             .child(
                 div()

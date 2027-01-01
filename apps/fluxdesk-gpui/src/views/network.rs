@@ -12,6 +12,7 @@ use crate::theme;
 pub fn render_network(
     app: &FluxDeskApp,
     snap: &UiSnapshot,
+    window: &Window,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
     let mode = app.drafts.node_mode;
@@ -96,6 +97,7 @@ pub fn render_network(
                             false,
                             EditField::NetworkName,
                             app,
+                            window,
                             cx,
                         ))
                         .child(editable_field(
@@ -106,6 +108,7 @@ pub fn render_network(
                             true,
                             EditField::NetworkSecret,
                             app,
+                            window,
                             cx,
                         )),
                 )
@@ -117,6 +120,7 @@ pub fn render_network(
                     false,
                     EditField::Peers,
                     app,
+                    window,
                     cx,
                 ))
                 .child(

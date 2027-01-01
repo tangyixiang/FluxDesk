@@ -12,6 +12,7 @@ use crate::theme;
 pub fn render_settings(
     app: &FluxDeskApp,
     snap: &UiSnapshot,
+    window: &Window,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
     let theme_mode = snap.config.theme_mode;
@@ -97,6 +98,7 @@ pub fn render_settings(
                             false,
                             EditField::DeviceName,
                             app,
+                            window,
                             cx,
                         ))
                         .child(editable_field(
@@ -107,6 +109,7 @@ pub fn render_settings(
                             false,
                             EditField::ServicePort,
                             app,
+                            window,
                             cx,
                         )),
                 )
@@ -267,6 +270,7 @@ pub fn render_settings(
                             false,
                             EditField::Fps,
                             app,
+                            window,
                             cx,
                         ))
                         .child(editable_field(
@@ -277,6 +281,7 @@ pub fn render_settings(
                             false,
                             EditField::Bitrate,
                             app,
+                            window,
                             cx,
                         )),
                 )

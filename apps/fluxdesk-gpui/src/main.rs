@@ -6,6 +6,7 @@ mod backend;
 mod components;
 mod state;
 mod stream;
+mod text_input;
 mod theme;
 mod tray;
 mod views;
@@ -58,7 +59,7 @@ fn open_or_focus_main_window(backend: BackendHandle, keep_alive_in_tray: bool, c
                 false
             });
         }
-        let view = cx.new(|cx| FluxDeskApp::new(backend.clone(), cx));
+        let view = cx.new(|cx| FluxDeskApp::new(backend.clone(), window, cx));
         let focus = view.read(cx).focus_handle.clone();
         window.focus(&focus);
         view
@@ -198,6 +199,7 @@ fn main() {
     });
 
     application.run(move |cx: &mut App| {
+        text_input::register_key_bindings(cx);
         let backend_quit = backend.clone();
         cx.on_app_quit(move |_cx| {
             let backend = backend_quit.clone();

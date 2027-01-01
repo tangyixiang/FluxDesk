@@ -509,6 +509,7 @@ pub fn render_transfer_modal(
 pub fn render_preset_modal(
     app: &FluxDeskApp,
     modal: &StreamPresetModalState,
+    window: &Window,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
     // 临时关闭文字锐利增强选项
@@ -528,9 +529,9 @@ pub fn render_preset_modal(
         .justify_center()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.drafts.preset_modal = None;
-                this.drafts.blur();
+                this.blur_inputs(window);
                 cx.notify();
             }),
         )
@@ -545,9 +546,13 @@ pub fn render_preset_modal(
                 .flex()
                 .flex_col()
                 .gap(px(13.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.blur_inputs(window);
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     div()
                         .text_size(px(15.5))
@@ -577,6 +582,7 @@ pub fn render_preset_modal(
                             false,
                             EditField::PresetWidth,
                             app,
+                            window,
                             cx,
                         ))
                         .child(editable_field(
@@ -587,6 +593,7 @@ pub fn render_preset_modal(
                             false,
                             EditField::PresetHeight,
                             app,
+                            window,
                             cx,
                         )),
                 )
@@ -602,6 +609,7 @@ pub fn render_preset_modal(
                             false,
                             EditField::PresetFps,
                             app,
+                            window,
                             cx,
                         ))
                         .child(editable_field(
@@ -612,6 +620,7 @@ pub fn render_preset_modal(
                             false,
                             EditField::PresetBitrate,
                             app,
+                            window,
                             cx,
                         )),
                 )
@@ -703,9 +712,9 @@ pub fn render_preset_modal(
                                 .border_color(theme::border())
                                 .text_size(px(12.5))
                                 .text_color(theme::text_secondary())
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.drafts.preset_modal = None;
-                                    this.drafts.blur();
+                                    this.blur_inputs(window);
                                     cx.notify();
                                 }))
                                 .child("取消"),
@@ -722,14 +731,14 @@ pub fn render_preset_modal(
                                 .border_color(theme::border_strong())
                                 .text_size(px(12.5))
                                 .text_color(theme::text_primary())
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(m) = this.drafts.preset_modal.take() {
                                         let mut cfg = this.backend.read_snapshot().config;
                                         let preset = m.to_preset(&cfg.stream_defaults);
                                         cfg.device_presets
                                             .insert(m.device.device_id.clone(), preset);
                                         this.backend.send(BackendCommand::SaveConfig(cfg));
-                                        this.drafts.blur();
+                                        this.blur_inputs(window);
                                     }
                                     cx.notify();
                                 }))
@@ -747,7 +756,7 @@ pub fn render_preset_modal(
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_on_accent())
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(m) = this.drafts.preset_modal.take() {
                                         let mut cfg = this.backend.read_snapshot().config;
                                         let preset = m.to_preset(&cfg.stream_defaults);
@@ -758,7 +767,7 @@ pub fn render_preset_modal(
                                             device: m.device,
                                             preset: Some(preset),
                                         });
-                                        this.drafts.blur();
+                                        this.blur_inputs(window);
                                     }
                                     cx.notify();
                                 }))

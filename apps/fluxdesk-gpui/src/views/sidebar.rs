@@ -352,9 +352,9 @@ fn nav_item(
         .flex()
         .items_center()
         .justify_between()
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
             this.active_view = target;
-            this.drafts.blur();
+            this.blur_inputs(window);
             cx.notify();
         }))
         .child(

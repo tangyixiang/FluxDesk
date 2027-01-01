@@ -1,7 +1,7 @@
 use gpui::*;
 
 use crate::app::FluxDeskApp;
-use crate::state::{EditField, format_with_cursor};
+use crate::state::EditField;
 use crate::theme;
 
 pub fn panel() -> Div {
@@ -78,18 +78,12 @@ pub fn editable_field(
     masked: bool,
     field: EditField,
     app: &FluxDeskApp,
+    window: &Window,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
-    let focused = app.drafts.focused == Some(field);
-    let display = if value.is_empty() {
-        if focused { "|" } else { placeholder }.to_string()
-    } else if masked && !focused {
-        "*".repeat(value.len().min(16))
-    } else if focused {
-        format_with_cursor(value, app.drafts.cursor, app.drafts.select_all)
-    } else {
-        value.to_string()
-    };
+    let input = app.input_for(field, value, placeholder, masked, cx);
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let input_for_focus = input.clone();
 
     div()
         .flex_1()
@@ -106,7 +100,7 @@ pub fn editable_field(
         .child(
             div()
                 .id(id)
-                .cursor_pointer()
+                .cursor(CursorStyle::IBeam)
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(6.0))
@@ -117,22 +111,14 @@ pub fn editable_field(
                 } else {
                     theme::border()
                 })
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.5))
-                .text_color(if value.is_empty() && !focused {
-                    theme::text_muted()
-                } else {
-                    theme::text_primary()
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                .flex()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     cx.stop_propagation();
+                    input_for_focus.update(cx, |ti, cx| {
+                        ti.handle_container_mouse_down(event, window, cx);
+                    });
                 })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.drafts.focus_field(field);
-                    window.focus(&this.focus_handle);
-                    cx.notify();
-                }))
-                .child(display),
+                .child(input),
         )
 }

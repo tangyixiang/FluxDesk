@@ -20,7 +20,7 @@ impl ActiveView {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EditField {
     DeviceSearch,
     NetworkName,
@@ -34,6 +34,23 @@ pub enum EditField {
     PresetHeight,
     PresetFps,
     PresetBitrate,
+}
+
+impl EditField {
+    pub const ALL: &'static [Self] = &[
+        Self::DeviceSearch,
+        Self::NetworkName,
+        Self::NetworkSecret,
+        Self::Peers,
+        Self::DeviceName,
+        Self::ServicePort,
+        Self::Fps,
+        Self::Bitrate,
+        Self::PresetWidth,
+        Self::PresetHeight,
+        Self::PresetFps,
+        Self::PresetBitrate,
+    ];
 }
 
 #[derive(Debug, Clone)]
@@ -108,12 +125,9 @@ impl StreamPresetModalState {
     }
 }
 
-/// Pure presentation-layer form state with Unicode-safe cursor editing.
+/// Pure presentation-layer form state.
 #[derive(Debug, Clone)]
 pub struct FormDrafts {
-    pub focused: Option<EditField>,
-    pub cursor: usize,
-    pub select_all: bool,
     pub device_search: String,
     pub device_filter_online: bool,
     pub alert_dismissed: bool,
@@ -138,9 +152,6 @@ pub struct FormDrafts {
 impl FormDrafts {
     pub fn from_config(cfg: &AppConfig) -> Self {
         Self {
-            focused: None,
-            cursor: 0,
-            select_all: false,
             device_search: String::new(),
             device_filter_online: false,
             alert_dismissed: false,
@@ -163,20 +174,6 @@ impl FormDrafts {
         }
     }
 
-    pub fn focus_field(&mut self, field: EditField) {
-        self.focused = Some(field);
-        self.select_all = false;
-        self.cursor = self
-            .field_value(field)
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
-    }
-
-    pub fn blur(&mut self) {
-        self.focused = None;
-        self.select_all = false;
-    }
-
     pub fn select_node_mode(&mut self, mode: EasyTierNodeMode, saved_et: &EasyTierConfig) {
         self.node_mode = mode;
         self.peers = match mode {
@@ -184,10 +181,6 @@ impl FormDrafts {
             EasyTierNodeMode::SelfHosted => saved_et.custom_peers.join(", "),
             EasyTierNodeMode::Hybrid => saved_et.effective_peers().join(", "),
         };
-        if self.focused == Some(EditField::Peers) {
-            self.cursor = self.peers.chars().count();
-            self.select_all = false;
-        }
     }
 
     pub fn apply_network_to_config(&self, cfg: &mut AppConfig) {
@@ -256,164 +249,36 @@ impl FormDrafts {
         }
     }
 
-    pub fn focused_value(&self) -> Option<&str> {
-        self.field_value(self.focused?)
-    }
-
-    fn focused_mut(&mut self) -> Option<&mut String> {
-        match self.focused? {
-            EditField::DeviceSearch => Some(&mut self.device_search),
-            EditField::NetworkName => Some(&mut self.network_name),
-            EditField::NetworkSecret => Some(&mut self.network_secret),
-            EditField::Peers => Some(&mut self.peers),
-            EditField::DeviceName => Some(&mut self.device_name),
-            EditField::ServicePort => Some(&mut self.service_port),
-            EditField::Fps => Some(&mut self.fps),
-            EditField::Bitrate => Some(&mut self.bitrate),
-            EditField::PresetWidth => self.preset_modal.as_mut().map(|m| &mut m.width),
-            EditField::PresetHeight => self.preset_modal.as_mut().map(|m| &mut m.height),
-            EditField::PresetFps => self.preset_modal.as_mut().map(|m| &mut m.fps),
-            EditField::PresetBitrate => self.preset_modal.as_mut().map(|m| &mut m.bitrate),
+    pub fn set_field_value(&mut self, field: EditField, value: String) {
+        match field {
+            EditField::DeviceSearch => self.device_search = value,
+            EditField::NetworkName => self.network_name = value,
+            EditField::NetworkSecret => self.network_secret = value,
+            EditField::Peers => self.peers = value,
+            EditField::DeviceName => self.device_name = value,
+            EditField::ServicePort => self.service_port = value,
+            EditField::Fps => self.fps = value,
+            EditField::Bitrate => self.bitrate = value,
+            EditField::PresetWidth => {
+                if let Some(m) = self.preset_modal.as_mut() {
+                    m.width = value;
+                }
+            }
+            EditField::PresetHeight => {
+                if let Some(m) = self.preset_modal.as_mut() {
+                    m.height = value;
+                }
+            }
+            EditField::PresetFps => {
+                if let Some(m) = self.preset_modal.as_mut() {
+                    m.fps = value;
+                }
+            }
+            EditField::PresetBitrate => {
+                if let Some(m) = self.preset_modal.as_mut() {
+                    m.bitrate = value;
+                }
+            }
         }
     }
-
-    pub fn insert_text(&mut self, text: &str) -> bool {
-        let mut cursor = self.cursor;
-        let select_all = self.select_all;
-        let Some(target) = self.focused_mut() else {
-            return false;
-        };
-        if select_all {
-            target.clear();
-            cursor = 0;
-        }
-        let byte_idx = char_to_byte_index(target, cursor);
-        target.insert_str(byte_idx, text);
-        self.cursor = cursor + text.chars().count();
-        self.select_all = false;
-        true
-    }
-
-    pub fn backspace(&mut self) -> bool {
-        let mut cursor = self.cursor;
-        let select_all = self.select_all;
-        let Some(target) = self.focused_mut() else {
-            return false;
-        };
-        if select_all {
-            target.clear();
-            self.cursor = 0;
-            self.select_all = false;
-            return true;
-        }
-        let len = target.chars().count();
-        cursor = cursor.min(len);
-        if cursor == 0 {
-            return false;
-        }
-        let start = char_to_byte_index(target, cursor - 1);
-        let end = char_to_byte_index(target, cursor);
-        target.replace_range(start..end, "");
-        self.cursor = cursor - 1;
-        true
-    }
-
-    pub fn delete_forward(&mut self) -> bool {
-        let mut cursor = self.cursor;
-        let select_all = self.select_all;
-        let Some(target) = self.focused_mut() else {
-            return false;
-        };
-        if select_all {
-            target.clear();
-            self.cursor = 0;
-            self.select_all = false;
-            return true;
-        }
-        let len = target.chars().count();
-        cursor = cursor.min(len);
-        if cursor >= len {
-            return false;
-        }
-        let start = char_to_byte_index(target, cursor);
-        let end = char_to_byte_index(target, cursor + 1);
-        target.replace_range(start..end, "");
-        self.cursor = cursor;
-        true
-    }
-
-    pub fn clear_focused(&mut self) -> bool {
-        let Some(target) = self.focused_mut() else {
-            return false;
-        };
-        target.clear();
-        self.cursor = 0;
-        self.select_all = false;
-        true
-    }
-
-    pub fn move_left(&mut self) -> bool {
-        if self.focused.is_none() {
-            return false;
-        }
-        self.select_all = false;
-        self.cursor = self.cursor.saturating_sub(1);
-        true
-    }
-
-    pub fn move_right(&mut self) -> bool {
-        let Some(val) = self.focused_value() else {
-            return false;
-        };
-        let len = val.chars().count();
-        self.select_all = false;
-        self.cursor = (self.cursor + 1).min(len);
-        true
-    }
-
-    pub fn move_home(&mut self) -> bool {
-        if self.focused.is_none() {
-            return false;
-        }
-        self.select_all = false;
-        self.cursor = 0;
-        true
-    }
-
-    pub fn move_end(&mut self) -> bool {
-        let Some(len) = self.focused_value().map(|val| val.chars().count()) else {
-            return false;
-        };
-        self.select_all = false;
-        self.cursor = len;
-        true
-    }
-
-    pub fn mark_select_all(&mut self) -> bool {
-        let Some(len) = self.focused_value().map(|val| val.chars().count()) else {
-            return false;
-        };
-        self.cursor = len;
-        self.select_all = len > 0;
-        true
-    }
-}
-
-pub fn format_with_cursor(value: &str, cursor: usize, select_all: bool) -> String {
-    if select_all && !value.is_empty() {
-        return format!("[{value}]");
-    }
-    let idx = char_to_byte_index(value, cursor);
-    let mut out = String::with_capacity(value.len() + 1);
-    out.push_str(&value[..idx]);
-    out.push('|');
-    out.push_str(&value[idx..]);
-    out
-}
-
-fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(byte_idx, _)| byte_idx)
-        .unwrap_or(s.len())
 }
