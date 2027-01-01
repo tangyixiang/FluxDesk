@@ -1,0 +1,44 @@
+FluxDesk Proprietary Software License
+Copyright (c) 2025-2027 FluxDesk. All rights reserved.
+
+This software and associated documentation files (the "Software") are
+proprietary and confidential to FluxDesk.
+
+1. Grant of License
+Subject to a valid commercial license agreement or authorized evaluation
+grant from FluxDesk, you are granted a limited, non-exclusive,
+non-transferable, revocable license to install and execute the Software
+in compiled binary form solely for your permitted internal or personal use.
+
+2. Restrictions
+Except as expressly permitted by applicable mandatory law or the terms of
+separately licensed third-party components documented in
+THIRD_PARTY_LICENSES.txt, you may not:
+  (a) copy, modify, adapt, translate, or create derivative works of the
+      Software;
+  (b) reverse engineer, decompile, disassemble, or otherwise attempt to
+      derive the source code of the proprietary portions of the Software;
+  (c) redistribute, sublicense, rent, lease, lend, sell, or otherwise
+      transfer the Software to any third party without prior written
+      authorization from FluxDesk;
+  (d) remove, obscure, or alter any copyright, trademark, or proprietary
+      notices contained in the Software.
+
+3. Third-Party Open Source Components
+The Software incorporates or distributes certain third-party open-source
+components, including components licensed under LGPL-2.1, LGPL-3.0,
+Apache-2.0, MIT, BSD, ISC, Zlib, and MPL-2.0. Nothing in this License
+restricts any rights granted to you under the respective licenses of those
+third-party components, including the right to replace dynamically linked
+LGPL libraries or standalone LGPL sidecar executables with compatible
+versions. See THIRD_PARTY_LICENSES.txt for complete notices, license
+terms, and source code availability.
+
+4. Disclaimer of Warranty and Limitation of Liability
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+IN NO EVENT SHALL FLUXDESK OR ITS LICENSORS BE LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR
+OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.

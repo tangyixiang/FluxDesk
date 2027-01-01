@@ -6,11 +6,9 @@ use anyhow::{Context, Result, bail};
 use fluxdesk_platform::{ManagedChild, configure_background_command};
 use fluxdesk_proto::PortProtocol;
 use serde::{Deserialize, Serialize};
-use tracing::info;
-#[cfg(unix)]
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::config::EasyTierConfig;
+use crate::config::{BinaryOverrides, EasyTierConfig};
 use crate::runtime::fs_util::{find_binary_recursive, find_near_executable};
 use crate::transport::PortForwardBackend;
 
@@ -361,7 +359,7 @@ impl PortForwardBackend for EasyTierSupervisor {
     }
 }
 
-/// If a peer URI (e.g. `tcp://public.easytier.top:11010`) uses a domain name while a proxy TUN
+/// If a peer URI (e.g. `tcp://relay.example.com:11010`) uses a domain name while a proxy TUN
 /// with Fake-IP DNS is active, resolve its real IPv4 directly over the physical interface so
 /// `easytier-core --bind-device true` never attempts to connect to `198.18.0.0/15`.
 fn resolve_peer_uri_via_physical_dns(uri: &str) -> String {
@@ -388,6 +386,55 @@ fn resolve_peer_uri_via_physical_dns(uri: &str) -> String {
     }
 }
 
+/// Check whether `candidate` resolves to an existing regular file strictly inside `base_dir`.
+pub fn is_path_within_dir(base_dir: &Path, candidate: &Path) -> bool {
+    let (Ok(base_canon), Ok(cand_canon)) = (
+        std::fs::canonicalize(base_dir),
+        std::fs::canonicalize(candidate),
+    ) else {
+        return false;
+    };
+    cand_canon.is_file() && cand_canon.starts_with(&base_canon)
+}
+
+/// Whether external `BinaryOverrides` paths outside the protected FluxDesk install directory
+/// must be rejected (always enforced in release builds and under `LocalSystem` service context).
+pub fn enforce_strict_binary_overrides() -> bool {
+    cfg!(not(debug_assertions)) || fluxdesk_platform::is_running_as_system()
+}
+
+/// Validate a single configured binary override path under the active privilege/build policy.
+pub fn is_allowed_binary_override(candidate: &Path) -> bool {
+    if !enforce_strict_binary_overrides() {
+        return candidate.is_file();
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(install_dir) = exe.parent() else {
+        return false;
+    };
+    is_path_within_dir(install_dir, candidate)
+}
+
+/// Validate `BinaryOverrides` before persisting or applying them inside privileged service IPC.
+pub fn validate_binary_overrides(overrides: &BinaryOverrides) -> Result<()> {
+    for (label, opt) in [
+        ("easytier_core", overrides.easytier_core.as_deref()),
+        ("easytier_cli", overrides.easytier_cli.as_deref()),
+    ] {
+        if let Some(path) = opt {
+            if !is_allowed_binary_override(path) {
+                bail!(
+                    "安全策略拒绝安装目录外的组件路径 ({label}: {})",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn locate_easytier_binaries(
     managed_root: &Path,
     override_core: Option<&Path>,
@@ -404,15 +451,24 @@ pub fn locate_easytier_binaries(
         "easytier-cli"
     };
 
-    let core = override_core
-        .filter(|p| p.exists())
-        .map(Path::to_path_buf)
+    let safe_override = |opt: Option<&Path>, label: &str| -> Option<PathBuf> {
+        let p = opt?;
+        if is_allowed_binary_override(p) {
+            Some(p.to_path_buf())
+        } else {
+            warn!(
+                "ignoring untrusted EasyTier binary override for {label}: {}",
+                p.display()
+            );
+            None
+        }
+    };
+
+    let core = safe_override(override_core, "easytier_core")
         .or_else(|| find_near_executable("easytier", core_name))
         .or_else(|| find_binary_recursive(managed_root, core_name));
 
-    let cli = override_cli
-        .filter(|p| p.exists())
-        .map(Path::to_path_buf)
+    let cli = safe_override(override_cli, "easytier_cli")
         .or_else(|| find_near_executable("easytier", cli_name))
         .or_else(|| find_binary_recursive(managed_root, cli_name));
 
@@ -548,7 +604,35 @@ fn terminate_unix_process(pid: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stale_easytier_pid;
+    use super::{is_path_within_dir, parse_stale_easytier_pid};
+
+    #[test]
+    fn path_containment_rejects_external_and_traversal_binaries() {
+        let base = std::env::temp_dir().join(format!(
+            "fluxdesk-override-test-{}",
+            std::process::id()
+        ));
+        let install = base.join("install");
+        let runtime_dir = install.join("runtime").join("easytier");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let good_bin = runtime_dir.join("easytier-core.exe");
+        let evil_bin = outside.join("evil.exe");
+        std::fs::write(&good_bin, b"ok").unwrap();
+        std::fs::write(&evil_bin, b"evil").unwrap();
+
+        assert!(is_path_within_dir(&install, &good_bin));
+        assert!(!is_path_within_dir(&install, &evil_bin));
+        assert!(!is_path_within_dir(
+            &install,
+            &install.join("..").join("outside").join("evil.exe")
+        ));
+        assert!(!is_path_within_dir(&install, &runtime_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn matches_orphaned_fluxdesk_easytier_process() {

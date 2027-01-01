@@ -42,6 +42,7 @@ BEGIN
             VALUE "FileDescription",  "FluxDesk Command Line Utility"
             VALUE "FileVersion",      "0.5.0.0"
             VALUE "InternalName",     "fluxdesk-cli"
+            VALUE "LegalCopyright",   "Copyright (c) 2025-2027 FluxDesk. All rights reserved."
             VALUE "OriginalFilename", "fluxdesk-cli.exe"
             VALUE "ProductName",      "FluxDesk"
             VALUE "ProductVersion",   "0.5.0.0"

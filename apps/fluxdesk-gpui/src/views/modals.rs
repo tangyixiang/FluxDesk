@@ -4,10 +4,141 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::app::FluxDeskApp;
-use crate::backend::{BackendCommand, UiSnapshot};
+use crate::backend::{AccessPasswordPrompt, BackendCommand, UiSnapshot};
 use crate::components::{badge, editable_field, toggle_pill};
 use crate::state::{EditField, StreamPresetModalState};
 use crate::theme;
+
+pub fn render_access_password_modal(
+    app: &FluxDeskApp,
+    prompt: &AccessPasswordPrompt,
+    window: &Window,
+    cx: &mut Context<FluxDeskApp>,
+) -> impl IntoElement {
+    let device = prompt.device.clone();
+    let pending = prompt.pending.clone();
+    let hostname = prompt.device.hostname.clone();
+    let message = prompt.message.clone();
+
+    let card = div()
+        .w(px(380.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_strong())
+        .rounded(px(14.0))
+        .p(px(20.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(15.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(format!("访问密码 · {hostname}")),
+                )
+                .child(
+                    div()
+                        .id("auth-modal-close")
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(theme::text_secondary())
+                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.drafts.connect_access_password.clear();
+                            this.backend
+                                .send(BackendCommand::DismissAccessPasswordPrompt);
+                            cx.notify();
+                        }))
+                        .child("关闭"),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(theme::text_secondary())
+                .child(message),
+        )
+        .child(editable_field(
+            "field-connect-access-pw",
+            "访问密码",
+            "输入受控端访问密码",
+            &app.drafts.connect_access_password,
+            true,
+            EditField::ConnectAccessPassword,
+            app,
+            window,
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("auth-modal-cancel")
+                        .cursor_pointer()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(theme::bg_subtle())
+                        .text_size(px(12.5))
+                        .text_color(theme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.drafts.connect_access_password.clear();
+                            this.backend
+                                .send(BackendCommand::DismissAccessPasswordPrompt);
+                            cx.notify();
+                        }))
+                        .child("取消"),
+                )
+                .child(
+                    div()
+                        .id("auth-modal-submit")
+                        .cursor_pointer()
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(theme::accent())
+                        .hover(|s| s.bg(theme::accent_hover()))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_on_accent())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let pw = this.drafts.connect_access_password.trim().to_string();
+                            if pw.is_empty() {
+                                return;
+                            }
+                            this.drafts.connect_access_password.clear();
+                            this.backend.send(BackendCommand::SubmitAccessPassword {
+                                device: device.clone(),
+                                password: pw,
+                                pending: pending.clone(),
+                            });
+                            cx.notify();
+                        }))
+                        .child("确认"),
+                ),
+        );
+
+    div()
+        .absolute()
+        .inset_0()
+        .bg(theme::modal_backdrop())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(card)
+}
 
 pub fn render_power_modal(
     app: &FluxDeskApp,

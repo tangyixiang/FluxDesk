@@ -28,6 +28,9 @@ pub enum EditField {
     Peers,
     DeviceName,
     ServicePort,
+    HostAccessPassword,
+    TrustedDeviceId,
+    ConnectAccessPassword,
     Fps,
     Bitrate,
     PresetWidth,
@@ -44,6 +47,9 @@ impl EditField {
         Self::Peers,
         Self::DeviceName,
         Self::ServicePort,
+        Self::HostAccessPassword,
+        Self::TrustedDeviceId,
+        Self::ConnectAccessPassword,
         Self::Fps,
         Self::Bitrate,
         Self::PresetWidth,
@@ -142,6 +148,9 @@ pub struct FormDrafts {
     pub peers: String,
     pub device_name: String,
     pub service_port: String,
+    pub host_access_password: String,
+    pub trusted_device_id: String,
+    pub connect_access_password: String,
     pub transport_mode: TransportMode,
     pub video_codec: String,
     pub fps: String,
@@ -166,6 +175,9 @@ impl FormDrafts {
             peers: cfg.easytier.effective_peers().join(", "),
             device_name: cfg.device_name.clone().unwrap_or_default(),
             service_port: cfg.host.service_port.to_string(),
+            host_access_password: String::new(),
+            trusted_device_id: String::new(),
+            connect_access_password: String::new(),
             transport_mode: cfg.host.transport_mode,
             video_codec: cfg.stream_defaults.video_codec.clone(),
             fps: cfg.stream_defaults.fps.to_string(),
@@ -219,6 +231,9 @@ impl FormDrafts {
         };
         cfg.host.service_port = service_port;
         cfg.host.transport_mode = self.transport_mode;
+        if !self.host_access_password.trim().is_empty() {
+            cfg.host.set_access_password(&self.host_access_password);
+        }
         Ok(())
     }
 
@@ -240,6 +255,9 @@ impl FormDrafts {
             EditField::Peers => Some(&self.peers),
             EditField::DeviceName => Some(&self.device_name),
             EditField::ServicePort => Some(&self.service_port),
+            EditField::HostAccessPassword => Some(&self.host_access_password),
+            EditField::TrustedDeviceId => Some(&self.trusted_device_id),
+            EditField::ConnectAccessPassword => Some(&self.connect_access_password),
             EditField::Fps => Some(&self.fps),
             EditField::Bitrate => Some(&self.bitrate),
             EditField::PresetWidth => self.preset_modal.as_ref().map(|m| m.width.as_str()),
@@ -257,6 +275,9 @@ impl FormDrafts {
             EditField::Peers => self.peers = value,
             EditField::DeviceName => self.device_name = value,
             EditField::ServicePort => self.service_port = value,
+            EditField::HostAccessPassword => self.host_access_password = value,
+            EditField::TrustedDeviceId => self.trusted_device_id = value,
+            EditField::ConnectAccessPassword => self.connect_access_password = value,
             EditField::Fps => self.fps = value,
             EditField::Bitrate => self.bitrate = value,
             EditField::PresetWidth => {

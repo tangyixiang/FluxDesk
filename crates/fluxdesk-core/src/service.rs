@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,8 +24,9 @@ use crate::control::TransferRecord;
 use crate::discovery::{DeviceSnapshot, LanDiscovery, merge_discovered_devices};
 use crate::identity_store::{load_existing_identity, load_or_create_identity};
 use crate::mux::{
-    CloseReason, ControlServer, ControlSession, DEFAULT_RECONNECT_GRACE, HostMediaChannel,
-    HostSessionCoordinator, MediaUdpServer, receive_file_over_tcp,
+    CloseReason, ControlServer, ControlSession, DEFAULT_RECONNECT_GRACE, HostAccessPolicy,
+    HostMediaChannel, HostSessionCoordinator, MediaUdpServer, PeerAuthMethod,
+    receive_file_over_tcp,
 };
 use crate::negotiation::build_profile_ladder;
 use crate::pipeline::{
@@ -94,6 +96,7 @@ pub struct FluxDeskEngine {
     active_host_graceful_end: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     active_host_clipboard_channel: ClipboardChannelSlot,
     last_host_negotiated: Arc<Mutex<Option<LastHostNegotiation>>>,
+    peer_access_passwords: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl FluxDeskEngine {
@@ -122,7 +125,33 @@ impl FluxDeskEngine {
             active_host_graceful_end: Arc::new(Mutex::new(None)),
             active_host_clipboard_channel: Arc::new(Mutex::new(None)),
             last_host_negotiated: Arc::new(Mutex::new(None)),
+            peer_access_passwords: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Cache a remote host's access password in process memory only (never persisted in config.toml).
+    pub fn set_peer_access_password(&self, device_id: &str, password: &str) {
+        if let Ok(mut map) = self.peer_access_passwords.write() {
+            let trimmed = password.trim();
+            if trimmed.is_empty() {
+                map.remove(device_id);
+            } else {
+                map.insert(device_id.to_string(), trimmed.to_string());
+            }
+        }
+    }
+
+    pub fn clear_peer_access_password(&self, device_id: &str) {
+        if let Ok(mut map) = self.peer_access_passwords.write() {
+            map.remove(device_id);
+        }
+    }
+
+    pub fn peer_access_password(&self, device_id: &str) -> Option<String> {
+        self.peer_access_passwords
+            .read()
+            .ok()
+            .and_then(|map| map.get(device_id).cloned())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -360,12 +389,24 @@ impl FluxDeskEngine {
             });
             let caps_for_handler = Arc::clone(&caps_builder);
 
-            let srv = ControlServer::start(
+            let policy_builder = Arc::new({
+                let cfg_arc = Arc::clone(&config_for_ctrl);
+                move || {
+                    cfg_arc
+                        .read()
+                        .map(|c| HostAccessPolicy::from(&c.host))
+                        .unwrap_or_default()
+                }
+            });
+            let policy_for_handler = Arc::clone(&policy_builder);
+
+            let srv = ControlServer::start_with_policy(
                 &self.identity,
                 &hostname,
                 cfg.host.service_port,
                 cfg.easytier.network_name.clone(),
                 cfg.easytier.network_secret.clone(),
+                policy_builder,
                 caps_builder,
                 Arc::new(move |sess| {
                     let coord = Arc::clone(&coord_for_ctrl);
@@ -381,6 +422,7 @@ impl FluxDeskEngine {
                     let transfers_dir = transfers_dir_for_ctrl.clone();
                     let media_srv = Arc::clone(&media_srv_for_handler);
                     let local_caps = caps_for_handler();
+                    let access_policy = policy_for_handler();
                     let (take_over, initial_privacy, host_compat_mode, stun_servers) = take_over_cfg
                         .read()
                         .map(|c| {
@@ -397,6 +439,7 @@ impl FluxDeskEngine {
                             sess,
                             media_srv,
                             local_caps,
+                            access_policy,
                             take_over,
                             initial_privacy,
                             host_compat_mode,
@@ -572,6 +615,7 @@ impl FluxDeskEngine {
         let forward_backend = self
             .current_easytier()
             .map(|et| et as Arc<Mutex<dyn PortForwardBackend>>);
+        let access_password = self.peer_access_password(&device.device_id);
         send_power_action_to_peer(
             &self.identity,
             device,
@@ -579,6 +623,7 @@ impl FluxDeskEngine {
             &cfg,
             self.build_local_capabilities(),
             forward_backend,
+            access_password.as_deref(),
         )
         .await
     }
@@ -588,6 +633,7 @@ impl FluxDeskEngine {
         let forward_backend = self
             .current_easytier()
             .map(|et| et as Arc<Mutex<dyn PortForwardBackend>>);
+        let access_password = self.peer_access_password(&device.device_id);
         let events_tx = self.events_tx.clone();
         send_file_to_peer(
             &self.identity,
@@ -596,6 +642,7 @@ impl FluxDeskEngine {
             &cfg,
             self.build_local_capabilities(),
             forward_backend,
+            access_password.as_deref(),
             move |rec| {
                 let _ = events_tx.send(EngineEvent::TransferUpdated(rec));
             },
@@ -618,6 +665,7 @@ impl FluxDeskEngine {
             .get(&device.device_id)
             .cloned()
             .unwrap_or_else(|| cfg.stream_defaults.clone());
+        let access_password = self.peer_access_password(&device.device_id);
         promote_stream_to_lan(
             &self.identity,
             device,
@@ -629,6 +677,7 @@ impl FluxDeskEngine {
             Arc::clone(&self.active_sessions),
             frame_sink,
             cursor_sink,
+            access_password.as_deref(),
         )
         .await
     }
@@ -660,6 +709,7 @@ impl FluxDeskEngine {
         let forward_backend = self
             .current_easytier()
             .map(|et| et as Arc<Mutex<dyn PortForwardBackend>>);
+        let access_password = self.peer_access_password(&device.device_id);
         start_stream_session(
             &self.identity,
             device,
@@ -670,6 +720,7 @@ impl FluxDeskEngine {
             Arc::clone(&self.active_sessions),
             frame_sink,
             cursor_sink,
+            access_password.as_deref(),
         )
         .await
     }
@@ -787,11 +838,31 @@ fn build_capabilities_with_probe(
     }
 }
 
+fn is_session_authorized_under_policy(sess: &ControlSession, policy: &HostAccessPolicy) -> bool {
+    if policy.is_device_trusted(&sess.verified_peer_device_id) {
+        return true;
+    }
+    if policy.has_access_password() {
+        return sess.auth_method == PeerAuthMethod::AccessPassword;
+    }
+    if sess.auth_method == PeerAuthMethod::OpenLan && policy.require_auth_on_lan {
+        return false;
+    }
+    matches!(
+        sess.auth_method,
+        PeerAuthMethod::TrustedDevice
+            | PeerAuthMethod::AccessPassword
+            | PeerAuthMethod::MeshSecret
+            | PeerAuthMethod::OpenLan
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_incoming_control_session(
     mut sess: ControlSession,
     media_srv: Arc<MediaUdpServer>,
     local_caps: NodeCapabilities,
+    access_policy: HostAccessPolicy,
     take_over: bool,
     initial_privacy_screen: bool,
     host_compat_mode: bool,
@@ -824,6 +895,43 @@ async fn handle_incoming_control_session(
             return;
         }
     };
+
+    if !is_session_authorized_under_policy(&sess, &access_policy) {
+        warn!(
+            target: LOG_SESSION,
+            "rejected unauthorized incoming control action from {peer_name} ({peer_id})"
+        );
+        let denied = "未通过受控端访问鉴权".to_string();
+        match first_msg {
+            ControlMessage::PrepareStream { session_id, .. } => {
+                let _ = sess
+                    .send_control(&ControlMessage::StreamFailed {
+                        session_id,
+                        reason: denied,
+                    })
+                    .await;
+            }
+            ControlMessage::FileOffer { transfer_id, .. } => {
+                let _ = sess
+                    .send_control(&ControlMessage::FileAccept {
+                        transfer_id,
+                        accepted: false,
+                        reason: Some(denied),
+                    })
+                    .await;
+            }
+            ControlMessage::PowerAction { .. } => {
+                let _ = sess
+                    .send_control(&ControlMessage::PowerActionResult {
+                        ok: false,
+                        reason: Some(denied),
+                    })
+                    .await;
+            }
+            _ => {}
+        }
+        return;
+    }
     match first_msg {
         ControlMessage::FileOffer {
             transfer_id,
@@ -1455,12 +1563,42 @@ mod tests {
                     },
                     CodecCapability {
                         codec: VideoCodec::H264,
-                        backend: MediaBackend::FfmpegOpenH264,
+                        backend: MediaBackend::FfmpegAmf,
+                        is_hardware: true,
+                        max_width: 3840,
+                        max_height: 2160,
+                        max_fps: 60,
+                        priority: 22,
+                        supports_yuv444: false,
+                    },
+                    CodecCapability {
+                        codec: VideoCodec::H264,
+                        backend: MediaBackend::FfmpegQsv,
+                        is_hardware: true,
+                        max_width: 3840,
+                        max_height: 2160,
+                        max_fps: 60,
+                        priority: 24,
+                        supports_yuv444: false,
+                    },
+                    CodecCapability {
+                        codec: VideoCodec::H264,
+                        backend: MediaBackend::FfmpegMf,
+                        is_hardware: true,
+                        max_width: 1920,
+                        max_height: 1200,
+                        max_fps: 60,
+                        priority: 35,
+                        supports_yuv444: false,
+                    },
+                    CodecCapability {
+                        codec: VideoCodec::Vp9,
+                        backend: MediaBackend::FfmpegVpx,
                         is_hardware: false,
                         max_width: 1920,
                         max_height: 1200,
                         max_fps: 30,
-                        priority: 90,
+                        priority: 95,
                         supports_yuv444: false,
                     },
                 ],
@@ -1484,6 +1622,16 @@ mod tests {
                         max_fps: 30,
                         priority: 85,
                         supports_yuv444: true,
+                    },
+                    CodecCapability {
+                        codec: VideoCodec::Vp9,
+                        backend: MediaBackend::FfmpegSw,
+                        is_hardware: false,
+                        max_width: 1920,
+                        max_height: 1200,
+                        max_fps: 30,
+                        priority: 90,
+                        supports_yuv444: false,
                     },
                 ],
                 ..Default::default()

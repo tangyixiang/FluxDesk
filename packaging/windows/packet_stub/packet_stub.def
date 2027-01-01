@@ -1,0 +1,13 @@
+LIBRARY Packet
+EXPORTS
+    PacketAllocatePacket
+    PacketCloseAdapter
+    PacketFreePacket
+    PacketGetAdapterNames
+    PacketInitPacket
+    PacketOpenAdapter
+    PacketReceivePacket
+    PacketSendPacket
+    PacketSetBuff
+    PacketSetHwFilter
+    PacketSetMinToCopy

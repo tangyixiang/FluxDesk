@@ -7,7 +7,7 @@
 - `crates/fluxdesk-proto`：Ed25519 设备身份与双向 mTLS、Protocol v4 信令、24 字节定长媒体数据包头与键鼠/音频/遥测契约。
 - `crates/fluxdesk-platform`：凭据管理、显示器与虚拟屏控制、权限与防火墙检查、物理 LAN IP 过滤与子进程托管。
 - `crates/fluxdesk-capture`：Windows DXGI Desktop Duplication / WGC 自适应采集与 macOS ScreenCaptureKit 零拷贝采集及独立光标抓取。
-- `crates/fluxdesk-codec`：Windows 统一 LGPL FFmpeg 管线（NVENC / AMF / QSV / MediaFoundation / OpenH264 / VP9 + D3D11VA 硬解）与 macOS VideoToolbox 硬编硬解，配合独立子进程真探测与缓存。
+- `crates/fluxdesk-codec`：Windows 原生硬件编码（NVENC / AMF / oneVPL QSV）配合动态链接 LGPL FFmpeg（D3D11VA 硬解 / MediaFoundation / VP9 / 软件解码）与 macOS VideoToolbox 硬编硬解，配合独立子进程真探测与缓存。
 - `crates/fluxdesk-media` / `crates/fluxdesk-input` / `crates/fluxdesk-audio`：自适应码率（ABR）、NACK/RS-FEC 恢复、HID 跨端键鼠映射、WASAPI / CoreAudio Process Tap 音频与 Opus 编解码。
 - `crates/fluxdesk-core`：双平面传输引擎（`control_tcp` + `media_udp`）、EasyTier 托管、mDNS 局域网发现、动态协商降级与剪贴板/文件传输。
 - `crates/fluxdesk-service`：Windows Session 0 SCM 服务与 macOS `launchd` 守护进程管理。
@@ -38,6 +38,12 @@ EASYTIER_DIR=/path/to/easytier-macos-aarch64 bash packaging/macos/bundle.sh
 
 ```powershell
 $env:FFMPEG_DIR="D:\code\FluxDesk\third_party\ffmpeg-lgpl-win64"
-$env:EASYTIER_DIR="D:\code\FluxDesk\third_party\easytier-windows-x86_64"
+$env:EASYTIER_DIR="D:\code\FluxDesk\sidecar\easytier"
 powershell -ExecutionPolicy Bypass -File packaging/windows/package.ps1
 ```
+
+## 许可与版权
+
+Copyright (c) 2025-2027 FluxDesk. All rights reserved.
+
+FluxDesk 为闭源商业软件，使用条款见 [LICENSE](LICENSE)。随包分发或使用的第三方开源组件许可与源码获取说明见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。

@@ -37,6 +37,8 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS/runtime/easytier"
 
 cp "$ROOT_DIR/packaging/macos/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$ROOT_DIR/assets/icons/fluxdesk.icns" "$APP_BUNDLE/Contents/Resources/fluxdesk.icns"
+cp "$ROOT_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
+cp "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_LICENSES.txt"
 cp "$ROOT_DIR/target/release/fluxdesk-gpui" "$APP_BUNDLE/Contents/MacOS/fluxdesk-gpui"
 cp "$ROOT_DIR/target/release/fluxdesk-cli" "$APP_BUNDLE/Contents/MacOS/fluxdesk-cli"
 

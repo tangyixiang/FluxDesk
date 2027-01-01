@@ -20,6 +20,9 @@ pub fn render_settings(
     let autostart_enabled = snap.autostart_enabled;
     let auto_vdisp = snap.config.host.auto_virtual_display;
     let enable_privacy = snap.config.host.enable_privacy_screen;
+    let require_auth_on_lan = snap.config.host.require_auth_on_lan;
+    let has_access_password = snap.config.host.has_access_password();
+    let trusted_device_ids = snap.config.host.trusted_device_ids.clone();
     let compat_mode = snap.config.host.compat_mode;
     // 临时关闭文字锐利增强选项
     // let sharpen = snap.config.stream_defaults.sharpen;
@@ -158,6 +161,177 @@ pub fn render_settings(
                     },
                     cx,
                 ))
+                .child(host_toggle_row(
+                    "toggle-lan-auth",
+                    "局域网连接需要鉴权",
+                    require_auth_on_lan,
+                    move |this, _, _, cx| {
+                        let mut cfg = this.backend.read_snapshot().config;
+                        cfg.host.require_auth_on_lan = !require_auth_on_lan;
+                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .items_end()
+                        .gap(px(8.0))
+                        .child(editable_field(
+                            "field-host-access-pw",
+                            "访问密码",
+                            if has_access_password {
+                                "已设置（留空保持不变）"
+                            } else {
+                                "未设置（输入新密码后点击保存）"
+                            },
+                            &app.drafts.host_access_password,
+                            true,
+                            EditField::HostAccessPassword,
+                            app,
+                            window,
+                            cx,
+                        ))
+                        .when(has_access_password, |el| {
+                            el.child(
+                                div()
+                                    .id("clear-host-access-pw-btn")
+                                    .cursor_pointer()
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme::bg_surface())
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .hover(|s| s.bg(theme::bg_surface_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::text_secondary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let mut cfg = this.backend.read_snapshot().config;
+                                        cfg.host.clear_access_password();
+                                        this.drafts.host_access_password.clear();
+                                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                                        cx.notify();
+                                    }))
+                                    .child("清除密码"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(8.0))
+                                .child(editable_field(
+                                    "field-trusted-dev-id",
+                                    "受信任设备白名单",
+                                    "输入对端设备 ID 后添加",
+                                    &app.drafts.trusted_device_id,
+                                    false,
+                                    EditField::TrustedDeviceId,
+                                    app,
+                                    window,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .id("add-trusted-dev-btn")
+                                        .cursor_pointer()
+                                        .h(px(34.0))
+                                        .px(px(12.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border())
+                                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dev_id =
+                                                this.drafts.trusted_device_id.trim().to_string();
+                                            if dev_id.is_empty() {
+                                                return;
+                                            }
+                                            let mut cfg = this.backend.read_snapshot().config;
+                                            if cfg.host.add_trusted_device(&dev_id) {
+                                                this.drafts.trusted_device_id.clear();
+                                                this.backend.send(BackendCommand::SaveConfig(cfg));
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("添加"),
+                                ),
+                        )
+                        .when(!trusted_device_ids.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(trusted_device_ids.into_iter().enumerate().map(
+                                        |(idx, dev_id)| {
+                                            let remove_id = dev_id.clone();
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme::bg_subtle())
+                                                .border_1()
+                                                .border_color(theme::border())
+                                                .text_size(px(11.5))
+                                                .text_color(theme::text_secondary())
+                                                .child(dev_id)
+                                                .child(
+                                                    div()
+                                                        .id(("remove-trusted-dev", idx))
+                                                        .cursor_pointer()
+                                                        .text_color(theme::text_muted())
+                                                        .hover(|s| s.text_color(theme::red_text()))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut cfg = this
+                                                                    .backend
+                                                                    .read_snapshot()
+                                                                    .config;
+                                                                if cfg
+                                                                    .host
+                                                                    .remove_trusted_device(
+                                                                        &remove_id,
+                                                                    )
+                                                                {
+                                                                    this.backend.send(
+                                                                        BackendCommand::SaveConfig(
+                                                                            cfg,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("移除"),
+                                                )
+                                        },
+                                    )),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .flex()
@@ -218,7 +392,10 @@ pub fn render_settings(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut cfg = this.backend.read_snapshot().config;
                                 match this.drafts.apply_host_to_config(&mut cfg) {
-                                    Ok(()) => this.backend.send(BackendCommand::SaveConfig(cfg)),
+                                    Ok(()) => {
+                                        this.drafts.host_access_password.clear();
+                                        this.backend.send(BackendCommand::SaveConfig(cfg));
+                                    }
                                     Err(msg) => this.backend.send(BackendCommand::ReportError(msg)),
                                 }
                                 cx.notify();
@@ -574,6 +751,90 @@ fn render_system_checks(snap: &UiSnapshot, cx: &mut Context<FluxDeskApp>) -> imp
                                     cx.notify();
                                 }))
                                 .child("打开日志目录"),
+                        ),
+                ),
+        )
+        // About & Licenses
+        .child(
+            panel()
+                .gap(px(10.0))
+                .child(panel_title("关于与许可"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(format!("FluxDesk v{}", env!("CARGO_PKG_VERSION"))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme::text_muted())
+                                        .child("Copyright (c) 2025-2027 FluxDesk. All rights reserved."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("open-license-btn")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border())
+                                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.backend
+                                                .send(BackendCommand::OpenLicenseDoc("LICENSE"));
+                                            cx.notify();
+                                        }))
+                                        .child("软件许可"),
+                                )
+                                .child(
+                                    div()
+                                        .id("open-third-party-licenses-btn")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border())
+                                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.backend.send(BackendCommand::OpenLicenseDoc(
+                                                "THIRD_PARTY_LICENSES.txt",
+                                            ));
+                                            cx.notify();
+                                        }))
+                                        .child("第三方开源许可"),
+                                ),
                         ),
                 ),
         )

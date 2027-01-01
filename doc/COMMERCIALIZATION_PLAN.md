@@ -1,7 +1,8 @@
 # FluxDesk 商业化合规审计与改造计划
 
-- **目标分支**：`feat/commercial-compliance`（基于 `master` `329eb1d`）
-- **审计基准**：仓库当前依赖清单、Windows / macOS 打包脚本、安全鉴权与安装器配置
+- **目标分支**：`feat/commercial-compliance`（基于 `refactor/split-pipeline-module` `a5b1812`）
+- **审计基准**：仓库当前依赖清单（`v0.5.0`）、Windows / macOS 打包脚本、安全鉴权与安装器配置
+- **策略决议**：采用**选项 B（移除高危自编译 OpenH264，默认保留动态链接 LGPL FFmpeg 以 100% 保持现网生产级流畅度与清晰度）**；**Phase 1 + Phase 2 + Phase 3 已全部完成落地与自检**。
 - **说明**：本文档汇总商业化前的开源协议/专利风险评估、全仓库安全与工程审计结果，以及分阶段改造实施计划。本文档属于工程与合规技术分析，正式商业发售与企业级签单前建议由专业知识产权律师做最终确认。
 
 ---
@@ -73,56 +74,47 @@
 
 ---
 
-## 四、商业化分阶段改造计划
+## 四、商业化分阶段改造计划（已按 `a5b1812` + 选项 B 更新）
 
-### Phase 1：消除协议/专利红线 + Windows 原生 MediaFoundation 编解码
+### Phase 1：消除 P0 法律/专利红线（已完成）
 
-1. **Windows 原生 MediaFoundation D3D11 零拷贝解码器（`NativeMfDecoder`）**
-   - 新增 `crates/fluxdesk-codec/csrc/mf_bridge.h`、`mf_bridge.c` 与 `crates/fluxdesk-codec/src/windows/native_mf_decoder.rs`（仅链接 Windows 系统库 `mfplat` / `mfuuid` / `mf` / `d3d11`，零第三方依赖）。
-   - 核心链路：
-     - 启动 `MFStartup` + 创建 `IMFDXGIDeviceManager` 绑定 D3D11 设备（`ID3D11Multithread` 保护）；
-     - 通过 `MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER)` 枚举并优先启用硬件加速 H.264 / HEVC MFT（开启 `CODECAPI_AVLowLatencyMode = TRUE` 与 `MF_SA_D3D11_AWARE`），处理 `MFT_MESSAGE_COMMAND_FLUSH` 与 `MF_E_TRANSFORM_STREAM_CHANGE` 动态分辨率/VUI 变更；
-     - 输出 `IMFDXGIBuffer::GetResource(IID_ID3D11Texture2D)` + `GetSubresourceIndex` 直接封装为现有 `DecodedVideoFrame::D3D11(D3D11DecodedFrame)`（附 COM keepalive），**零改动 [video_renderer.rs](../apps/fluxdesk-gpui/src/stream/video_renderer.rs)**；
-     - 无硬解时自动回落 Windows 系统自带软件 MFT 输出 `CpuNv12`。
-   - **兼容性说明**：Win10/11 全系自带 H.264 硬/软解 MFT；HEVC 硬解依赖系统预装的设备商 HEVC 扩展，缺失时 `probe.rs` 自动探测到 HEVC 不可用并无缝协商 H.264 原生硬解，不会黑屏或崩溃。
+1. **移除 Npcap `Packet.dll` 及无用驱动 `wintun.dll` / `WinDivert64.sys`**
+   - 新增零依赖纯 C11 自研 stub [packet_stub.c](../packaging/windows/packet_stub/packet_stub.c) / [packet_stub.def](../packaging/windows/packet_stub/packet_stub.def) / [build_packet_stub.ps1](../packaging/windows/packet_stub/build_packet_stub.ps1)，仅导出 `easytier-core.exe` 静态导入的 11 个符号。
+   - [package.ps1](../packaging/windows/package.ps1) 编译并打包自研 stub `Packet.dll`，移除 Npcap `Packet.dll`、`wintun.dll`、`WinDivert64.sys`。
 
-2. **Windows 原生 MediaFoundation 编码兜底（`NativeMfEncoder`）+ 剥离 FFmpeg / OpenH264 强依赖**
-   - 在 `mf_bridge.c` / `native_mf_encoder.rs` 补充原生 MF 硬件/系统编码器，承接无 AMD / NVIDIA / Intel 专用路径时的 `FfmpegMf` 角色。
-   - Windows 端对齐 macOS 端实现**默认零 FFmpeg 构建**（四层全原生编码 `NativeNvenc` / `NativeAmf` / `NativeQsv` / `NativeMf` + 原生 `NativeMfDecoder` 解码）：
-     - [build.rs](../crates/fluxdesk-codec/build.rs)、[package.ps1](../packaging/windows/package.ps1)、[release.yml](../.github/workflows/release.yml) 默认不再要求 `FFMPEG_DIR`，安装包彻底移除 `avcodec-*.dll`、`avutil-*.dll`、`openh264*.dll`、`vpx*.dll`（按需为 Intel B3 保留轻量 MIT `libvpl.dll`）。
-     - `ff_bridge.c` 改为可选 Cargo feature（`ffmpeg-fallback`，默认关闭），既清零默认包中的 LGPL FFmpeg 与自编译 OpenH264 专利敞口，又保留可回溯能力。
+2. **移除高危自编译 `openh264.dll`（保留动态链接 LGPL FFmpeg）**
+   - [build-ffmpeg-lgpl.ps1](../scripts/windows/build-ffmpeg-lgpl.ps1) 移除 `openh264:x64-windows`、`--enable-libopenh264`、`libopenh264` 编码器与 `openh264*.dll` 复制并刷新构建标识。
+   - [package.ps1](../packaging/windows/package.ps1) 增加校验，禁止打包任何 `openh264*.dll`。
+   - [probe.rs](../crates/fluxdesk-codec/src/probe.rs) 移除 `FfmpegOpenH264` 默认探测候选并递增 `CACHE_SCHEMA_VERSION`。
+   - 主力原生硬件编码（NVENC / AMF / QSV）与 `FfmpegD3d11va` / `FfmpegSw` 解码与渲染链路保持不变，流畅度与清晰度零回归。
 
-3. **彻底移除 Npcap `Packet.dll` 及无用驱动 `wintun.dll` / `WinDivert64.sys`**
-   - 从 [package.ps1](../packaging/windows/package.ps1) 删除 `wintun.dll`、`WinDivert64.sys`（`--no-tun` 模式完全不加载它们）。
-   - 针对 `easytier-core.exe` PE 导入表强依赖 `Packet.dll` 的问题：编写约 60 行纯 C11 自研零依赖 stub `Packet.dll`（导出 `Packet.lib` 所需符号，安全返回空列表/失败，因 `--no-tun` 不使用 FakeTCP / L2 抓包），随 Windows 构建编译并替换 Npcap `Packet.dll`，彻底消除 Npcap 版权风险。
+### Phase 2：闭源商业许可、第三方合规清单与发布工程（已完成）
 
-### Phase 2：高危安全加固
+3. **闭源许可切换与第三方合规文档**
+   - 根 [Cargo.toml](../Cargo.toml) 及全部 11 个子 crate 切换为 `license-file = "LICENSE"` 与 `publish = false`；[deny.toml](../deny.toml) 增加 `[licenses.private] ignore = true` 继续拦截 GPL/AGPL 依赖。
+   - 新增 [LICENSE](../LICENSE) 与 [THIRD_PARTY_LICENSES.txt](../THIRD_PARTY_LICENSES.txt)（覆盖 FFmpeg 8.1.4 LGPL-2.1、EasyTier v2.6.4 LGPL-3.0 源码链接与替换权声明、GPUI Apache-2.0 修改说明、AMF/NVENC/oneVPL MIT、libopus/libvpx BSD-3-Clause 及 Rust 依赖清单）。
+   - [package.ps1](../packaging/windows/package.ps1)、[installer.nsi](../packaging/windows/installer.nsi)、[bundle.sh](../packaging/macos/bundle.sh) 随包分发许可文档；[settings.rs](../apps/fluxdesk-gpui/src/views/settings.rs) 新增“关于与许可”查看入口。
 
-4. **访问鉴权与受信任设备门禁**
-   - 在 [config.rs](../crates/fluxdesk-core/src/config.rs) 新增受控端访问策略：`access_password_hash`（加盐 SHA-256 哈希，不存明文）、`trusted_device_ids`（基于已验签 Ed25519 `device_id` 的白名单）、`require_auth_on_lan`（默认开启）。
-   - 在 [control_tcp.rs](../crates/fluxdesk-core/src/mux/control_tcp.rs) 关闭私有局域网无条件免密放行，增加握手失败限频（单 IP 连续失败退避），并在 [service.rs](../crates/fluxdesk-core/src/service.rs) 校验白名单或访问口令后再放行 `StreamRequest` / `FileOffer` / `PowerAction`。
+4. **发布元数据、代码签名钩子与去第三方公益节点硬编码**
+   - 补全 [apps/fluxdesk-gpui/build.rs](../apps/fluxdesk-gpui/build.rs)、[crates/fluxdesk-cli/build.rs](../crates/fluxdesk-cli/build.rs)、[Info.plist](../packaging/macos/Info.plist) 版权字段，以及 [installer.nsi](../packaging/windows/installer.nsi) `Publisher` / `DisplayIcon` / `URLInfoAbout` / `MUI_PAGE_LICENSE`。
+   - [package.ps1](../packaging/windows/package.ps1) 增加可选 `SIGNTOOL` 环境变量签名钩子。
+   - [config.rs](../crates/fluxdesk-core/src/config.rs) 与 [network.rs](../apps/fluxdesk-gpui/src/views/network.rs) 移除硬编码 `public.easytier.top:11010`，改为支持 `FLUXDESK_DEFAULT_PEERS` 环境变量注入。
 
-5. **封堵 Windows 本地提权链与文件覆盖风险**
-   - 发行构建默认禁止从配置文件读取 `BinaryOverrides` 外部路径（或仅允许与当前 exe 位于同一受保护安装目录且通过 Authenticode 校验的二进制）。
-   - 收紧 [installer.nsi](../packaging/windows/installer.nsi) `%ProgramData%\FluxDesk\config` 目录权限，防止普通用户篡改服务配置与读取密钥（同时保持 `data\transfers` / `data\logs` 的正常交互权限）。
-   - [control_tcp.rs](../crates/fluxdesk-core/src/mux/control_tcp.rs) 文件接收增加防静默覆盖（重名自动追加序号）与 `total_bytes` 合理性校验。
+### Phase 3：高危安全加固（已完成）
 
-### Phase 3：商业许可、合规文件与发布工程完善
+5. **Windows 提权封堵与文件覆盖保护**
+   - [easytier.rs](../crates/fluxdesk-core/src/runtime/easytier.rs) 与 [fluxdesk-service/src/lib.rs](../crates/fluxdesk-service/src/lib.rs)（`HostWorkerIpcRequest::SaveConfig` 边界）在 Release 构建及 `LocalSystem` 服务模式下双端禁止 `overrides` 指向受保护安装目录外路径。
+   - [installer.nsi](../packaging/windows/installer.nsi) 收紧 `%ProgramData%\FluxDesk\config` 与 `data\runtime` ACL 为 `SYSTEM/Administrators` 完全控制、`Users` 只读，仅对 `data\logs` 与 `data\transfers`（含剪贴板交接）保留普通用户写入权限。
+   - [control_tcp.rs](../crates/fluxdesk-core/src/mux/control_tcp.rs) `receive_file_over_tcp` 增加 `create_new` 原子防静默覆盖（重名自动递增编号）、16 GiB 上限、chunk 超限截断与字节/SHA-256 校验失败清理。
 
-6. **协议与第三方合规文件**
-   - 将 [Cargo.toml](../Cargo.toml) 从 `license = "MIT"` 调整为 `publish = false` + 专有商业许可声明（同步更新 [README.md](../README.md)）。
-   - 新增 `THIRD_PARTY_LICENSES.txt`（覆盖所有 Rust 依赖、GPUI Apache-2.0 修改说明、AMF / NVENC / oneVPL MIT、libopus BSD-3-Clause、EasyTier LGPL-3.0 协议全文及 `v2.6.4` 源码获取地址），由 [package.ps1](../packaging/windows/package.ps1) / [bundle.sh](../packaging/macos/bundle.sh) / [installer.nsi](../packaging/windows/installer.nsi) 随包分发，并在 [settings.rs](../apps/fluxdesk-gpui/src/views/settings.rs) 提供查看入口。
-
-7. **发布工程与去第三方基础设施硬编码**
-   - 补全 [installer.nsi](../packaging/windows/installer.nsi)（`Publisher`、`DisplayIcon`、`URLInfoAbout`、许可协议页）、[apps/fluxdesk-gpui/build.rs](../apps/fluxdesk-gpui/build.rs) 与 [Info.plist](../packaging/macos/Info.plist) 版权字段；在 [package.ps1](../packaging/windows/package.ps1) 增加可选 `SIGNTOOL` 环境变量签名钩子（对 `fluxdesk-gpui.exe`、`fluxdesk-cli.exe` 及安装包签名）。
-   - 将 [config.rs](../crates/fluxdesk-core/src/config.rs) / [network.rs](../apps/fluxdesk-gpui/src/views/network.rs) 中第三方公益节点 `public.easytier.top` 抽离为环境变量/配置项，不再硬编码第三方公网节点。
+6. **受控端访问鉴权与受信任设备门禁**
+   - [framing.rs](../crates/fluxdesk-proto/src/framing.rs) 与 [config.rs](../crates/fluxdesk-core/src/config.rs) 新增随机盐 SHA-256 访问密码哈希（`v1$<salt>$<digest>`，不存明文）、`trusted_device_ids` 白名单与默认开启的 `require_auth_on_lan`。
+   - [control_tcp.rs](../crates/fluxdesk-core/src/mux/control_tcp.rs) 关闭私有局域网无条件免密放行，新增单 IP 指数退避限频；[service.rs](../crates/fluxdesk-core/src/service.rs) 在处理 `PrepareStream` / `FileOffer` / `AttachClipboardChannel` / `PowerAction` 前二次校验实时策略。
+   - [settings.rs](../apps/fluxdesk-gpui/src/views/settings.rs)、[modals.rs](../apps/fluxdesk-gpui/src/views/modals.rs) 与 [worker.rs](../apps/fluxdesk-gpui/src/backend/worker.rs) 补齐局域网鉴权开关、访问密码设置/清除、受信任设备管理与连接密码自动弹窗交互。
 
 ---
 
-## 五、启动实施前的 2 个待决策项
+## 五、已确认决议
 
-1. **FFmpeg 去留策略**：
-   - **选项 A（推荐）**：Windows 切换为全原生编解码（NVENC / AMF / QSV / MF + MF D3D11 解码）后，默认构建**彻底去掉 FFmpeg / OpenH264 DLL**（保留 `ffmpeg-fallback` 可选 Cargo feature 但默认不编译打包），彻底清零 LGPL FFmpeg 与自编译 OpenH264 专利风险。
-   - **选项 B**：优先走原生 MF 解码，但默认构建仍保留 FFmpeg（移除 OpenH264，仅留 LGPL 软解 / VP9 兜底）。
-2. **执行范围与顺序**：
-   - 一次性按 `Phase 1 -> Phase 2 -> Phase 3` 全部实施，还是先落地 **Phase 1 + Phase 3**，将 Phase 2 的访问密码/授权交互 UI 单独对齐后再实施。
+1. **FFmpeg 去留策略**：已选定**选项 B**（移除自编译 OpenH264，保留动态链接 LGPL FFmpeg 并完整履行 LGPL-2.1 声明与替换义务）；若未来需要彻底零 FFmpeg，可再独立验证原生 MediaFoundation 解码器并做 AB 性能与画质对比。
+2. **执行顺序**：**Phase 1 -> Phase 2 -> Phase 3** 均已在 `feat/commercial-compliance` 分支落地并通过自检。

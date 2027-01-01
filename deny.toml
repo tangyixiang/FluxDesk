@@ -1,5 +1,5 @@
 # Cargo-deny license and advisory compliance configuration for FluxDesk.
-# Ensures no GPL / AGPL transitive dependencies enter the MIT-licensed workspace.
+# Ensures no GPL / AGPL transitive dependencies enter the proprietary commercial workspace.
 
 [graph]
 all-features = false
@@ -23,6 +23,9 @@ allow = [
     "Unlicense",
 ]
 exceptions = []
+
+[licenses.private]
+ignore = true
 
 [bans]
 multiple-versions = "allow"

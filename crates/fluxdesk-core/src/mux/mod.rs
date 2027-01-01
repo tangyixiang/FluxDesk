@@ -5,7 +5,9 @@ pub mod stun;
 
 pub use control_tcp::{
     ControlServer, ControlSession, ControlSessionAcceptHandler, FILE_TRANSFER_BANDWIDTH_RATIO,
-    connect_control_session, receive_file_over_tcp, send_file_over_tcp,
+    HostAccessPolicy, MAX_FILE_TRANSFER_BYTES, PeerAuthMethod, connect_control_session,
+    connect_control_session_with_password, evaluate_peer_authorization, receive_file_over_tcp,
+    send_file_over_tcp,
 };
 pub use media_udp::{
     ClientMediaChannel, HostMediaChannel, HostMediaSender, MEDIA_AEAD_OVERHEAD, MediaCipher,

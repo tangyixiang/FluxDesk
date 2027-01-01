@@ -114,8 +114,8 @@ pub fn render_network(
                 )
                 .child(editable_field(
                     "field-peers",
-                    "节点地址（可选，多个以逗号分隔）",
-                    "例如 tcp://public.easytier.top:11010",
+                    "节点地址（多个以逗号分隔）",
+                    "例如 tcp://relay.example.com:11010",
                     &app.drafts.peers,
                     false,
                     EditField::Peers,

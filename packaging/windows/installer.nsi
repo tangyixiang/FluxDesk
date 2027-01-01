@@ -3,6 +3,8 @@ Unicode True
 !include "MUI2.nsh"
 
 !define APP_NAME "FluxDesk"
+!define APP_PUBLISHER "FluxDesk"
+!define APP_URL "https://fluxdesk.io"
 !define APP_EXE "fluxdesk-gpui.exe"
 !define APP_CLI "fluxdesk-cli.exe"
 !ifndef APP_VERSION
@@ -25,6 +27,7 @@ SetCompressor /SOLID lzma
 !define MUI_ICON "..\..\assets\icons\fluxdesk.ico"
 !define MUI_UNICON "..\..\assets\icons\fluxdesk.ico"
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "..\..\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
@@ -91,17 +94,27 @@ Section "FluxDesk Core" SecCore
   nsExec::ExecToLog 'taskkill /F /IM easytier-core.exe'
   Sleep 1500
 
-  ; Prepare shared ProgramData directories writable by both LocalSystem service and standard users.
+  ; Prepare shared ProgramData directories with least-privilege ACLs:
+  ; - config & data\runtime: SYSTEM/Administrators full control, standard Users read-only
+  ;   (blocks low-privilege tampering with config.toml, secrets.json, or EasyTier sidecar).
+  ; - data\logs & data\transfers (including clipboard handoff): Users modify access.
+  CreateDirectory "$APPDATA\${APP_NAME}"
   CreateDirectory "$APPDATA\${APP_NAME}\config"
   CreateDirectory "$APPDATA\${APP_NAME}\data"
   CreateDirectory "$APPDATA\${APP_NAME}\data\logs"
   CreateDirectory "$APPDATA\${APP_NAME}\data\runtime"
   CreateDirectory "$APPDATA\${APP_NAME}\data\transfers"
-  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}" /grant *S-1-5-32-545:(OI)(CI)M /T /C'
+  CreateDirectory "$APPDATA\${APP_NAME}\data\transfers\clipboard"
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\config" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-32-545:(OI)(CI)RX /T /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\runtime" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r *S-1-5-32-545:(OI)(CI)RX /T /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\logs" /grant *S-1-5-32-545:(OI)(CI)M /T /C'
+  nsExec::ExecToLog 'icacls "$APPDATA\${APP_NAME}\data\transfers" /grant *S-1-5-32-545:(OI)(CI)M /T /C'
 
   SetOutPath "$INSTDIR"
   File "${DIST_DIR}\${APP_EXE}"
   File "${DIST_DIR}\${APP_CLI}"
+  File "${DIST_DIR}\LICENSE"
+  File "${DIST_DIR}\THIRD_PARTY_LICENSES.txt"
   File /nonfatal "${DIST_DIR}\*.dll"
 
   SetOutPath "$INSTDIR\runtime\easytier"
@@ -120,6 +133,9 @@ Section "FluxDesk Core" SecCore
   SetRegView 64
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "InstallLocation" "$INSTDIR"
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}" "NoModify" 1
@@ -162,6 +178,8 @@ Section "Uninstall"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_CLI}"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD_PARTY_LICENSES.txt"
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\runtime"

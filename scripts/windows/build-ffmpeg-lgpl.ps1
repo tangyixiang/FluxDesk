@@ -24,7 +24,7 @@ $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
 
 $NvCodecHeadersTag = "n11.1.5.3"
 $NvCodecHeadersVersion = "11.1.5.3"
-$BuildStamp = "$FfmpegVersion-nv$NvCodecHeadersVersion-mf"
+$BuildStamp = "$FfmpegVersion-nv$NvCodecHeadersVersion-mf-noopenh264"
 
 $VersionStamp = Join-Path $OutDir ".ffmpeg-version"
 $InstalledVersion = if (Test-Path $VersionStamp) { (Get-Content $VersionStamp -Raw).Trim() } else { "" }
@@ -43,7 +43,6 @@ Write-Host "Installing LGPL/BSD codec dependencies via vcpkg (x64-windows)..."
 & $VcpkgExe install `
     --vcpkg-root=$VcpkgRoot `
     --triplet=x64-windows `
-    openh264:x64-windows `
     libvpx:x64-windows `
     libvpl:x64-windows `
     amd-amf:x64-windows
@@ -166,8 +165,8 @@ if ! "$MsysSrc/configure" \
   --disable-programs --disable-doc --disable-everything \
   --disable-network --disable-avdevice --disable-avformat --disable-avfilter --disable-swresample --disable-swscale \
   --enable-d3d11va --enable-nvenc --enable-amf --enable-libvpl --enable-mediafoundation \
-  --enable-libopenh264 --enable-libvpx \
-  --enable-encoder=h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,h264_mf,hevc_mf,libopenh264,libvpx_vp9 \
+  --enable-libvpx \
+  --enable-encoder=h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,h264_mf,hevc_mf,libvpx_vp9 \
   --enable-decoder=h264,hevc,vp9,libvpx_vp9 \
   --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2 \
   --enable-parser=h264,hevc,vp9 \
@@ -202,7 +201,7 @@ $OutLib = Join-Path $OutDir "lib"
 Get-ChildItem -Path $OutBin -Filter "*.lib" -ErrorAction SilentlyContinue | ForEach-Object {
     Copy-Item $_.FullName $OutLib -Force
 }
-foreach ($ExtraDllPattern in @("openh264*.dll", "vpx*.dll", "libvpl*.dll", "vpl*.dll")) {
+foreach ($ExtraDllPattern in @("vpx*.dll", "libvpl*.dll", "vpl*.dll")) {
     Get-ChildItem -Path $VcpkgBin -Filter $ExtraDllPattern -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item $_.FullName $OutBin -Force
     }

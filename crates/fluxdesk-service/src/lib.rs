@@ -264,6 +264,17 @@ pub async fn run_host_worker() -> Result<()> {
                         }
                     }
                     HostWorkerIpcRequest::SaveConfig { config: new_cfg } => {
+                        if let Err(err) =
+                            fluxdesk_core::runtime::easytier::validate_binary_overrides(
+                                &new_cfg.overrides,
+                            )
+                        {
+                            return HostWorkerIpcResponse {
+                                ok: false,
+                                message: err.to_string(),
+                                state: None,
+                            };
+                        }
                         rt_handle.block_on(async {
                             let mut eng = engine_ipc.write().await;
                             let needs_reload = {

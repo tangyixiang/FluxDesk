@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use fluxdesk_platform::LOG_TRANSFER;
 use fluxdesk_proto::{
-    ControlMessage, DeviceIdentity, DisplayInfo, InputEvent, NodeCapabilities, OsKind,
-    PowerActionKind, StreamProfile, StreamRequestSpec, VideoCodec,
+    AUTH_PASSWORD_REQUIRED_PREFIX, ControlMessage, DeviceIdentity, DisplayInfo, InputEvent,
+    NodeCapabilities, OsKind, PowerActionKind, StreamProfile, StreamRequestSpec, VideoCodec,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -18,7 +18,7 @@ use crate::control::TransferRecord;
 use crate::control::clipboard::spawn_clipboard_watcher_controlled;
 use crate::discovery::DeviceSnapshot;
 use crate::mux::{
-    ClientMediaChannel, ControlSession, connect_control_session, send_file_over_tcp,
+    ClientMediaChannel, ControlSession, connect_control_session_with_password, send_file_over_tcp,
 };
 use crate::negotiation::supports_mutual_yuv444;
 use crate::pipeline::{
@@ -190,6 +190,7 @@ pub async fn send_power_action_to_peer(
     cfg: &AppConfig,
     local_caps: NodeCapabilities,
     forward_backend: Option<Arc<Mutex<dyn PortForwardBackend>>>,
+    access_password: Option<&str>,
 ) -> Result<()> {
     let (_guard, mut sess, _endpoint) = connect_transport_parallel(
         identity,
@@ -198,6 +199,7 @@ pub async fn send_power_action_to_peer(
         local_caps,
         forward_backend,
         false,
+        access_password,
     )
     .await?;
 
@@ -232,6 +234,7 @@ pub async fn start_stream_session(
     active_sessions: Arc<Mutex<usize>>,
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
+    access_password: Option<&str>,
 ) -> Result<ActiveStreamSession> {
     let (stream_guard, mut control_session, mut endpoint) = connect_transport_parallel(
         identity,
@@ -240,6 +243,7 @@ pub async fn start_stream_session(
         local_caps.clone(),
         forward_backend.clone(),
         true,
+        access_password,
     )
     .await?;
 
@@ -316,6 +320,7 @@ pub async fn start_stream_session(
         local_caps.clone(),
         cfg.easytier.network_name.clone(),
         cfg.easytier.network_secret.clone(),
+        access_password.map(str::to_string),
         session_id.clone(),
     );
 
@@ -466,6 +471,7 @@ pub async fn promote_stream_to_lan(
     active_sessions: Arc<Mutex<usize>>,
     frame_sink: DecodedFrameSink,
     cursor_sink: CursorShapeSink,
+    access_password: Option<&str>,
 ) -> Result<ActiveStreamSession> {
     let lan_addr: SocketAddr = format!("{lan_ipv4}:{}", device.service_port)
         .parse()
@@ -477,7 +483,7 @@ pub async fn promote_stream_to_lan(
     };
     let mut control_session = tokio::time::timeout(
         Duration::from_millis(800),
-        connect_control_session(
+        connect_control_session_with_password(
             identity,
             expected_peer,
             lan_addr,
@@ -485,6 +491,7 @@ pub async fn promote_stream_to_lan(
             local_caps.clone(),
             &cfg.easytier.network_name,
             &cfg.easytier.network_secret,
+            access_password,
         ),
     )
     .await
@@ -548,6 +555,7 @@ pub async fn promote_stream_to_lan(
         local_caps.clone(),
         cfg.easytier.network_name.clone(),
         cfg.easytier.network_secret.clone(),
+        access_password.map(str::to_string),
         session_id.to_string(),
     );
 
@@ -681,13 +689,14 @@ fn spawn_client_clipboard_channel_connector(
     local_caps: NodeCapabilities,
     network_name: String,
     network_secret: String,
+    access_password: Option<String>,
     session_id: String,
 ) -> mpsc::UnboundedReceiver<ControlSession> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let connect_res = tokio::time::timeout(
             Duration::from_secs(5),
-            connect_control_session(
+            connect_control_session_with_password(
                 &identity,
                 expected_peer,
                 control_addr,
@@ -695,6 +704,7 @@ fn spawn_client_clipboard_channel_connector(
                 local_caps,
                 &network_name,
                 &network_secret,
+                access_password.as_deref(),
             ),
         )
         .await;
@@ -731,6 +741,7 @@ fn spawn_client_clipboard_channel_connector(
 }
 
 /// Send a file over a dedicated background mTLS-TCP connection (paced <= 20% bandwidth quota).
+#[allow(clippy::too_many_arguments)]
 pub async fn send_file_to_peer<F>(
     identity: &DeviceIdentity,
     device: &DeviceSnapshot,
@@ -738,6 +749,7 @@ pub async fn send_file_to_peer<F>(
     cfg: &AppConfig,
     local_caps: NodeCapabilities,
     forward_backend: Option<Arc<Mutex<dyn PortForwardBackend>>>,
+    access_password: Option<&str>,
     on_progress: F,
 ) -> Result<TransferRecord>
 where
@@ -750,6 +762,7 @@ where
         local_caps,
         forward_backend,
         false,
+        access_password,
     )
     .await?;
     send_file_over_tcp(
@@ -770,6 +783,7 @@ async fn connect_transport_parallel(
     local_caps: NodeCapabilities,
     forward_backend: Option<Arc<Mutex<dyn PortForwardBackend>>>,
     open_media_udp: bool,
+    access_password: Option<&str>,
 ) -> Result<(ForwardSessionGuard, ControlSession, StreamEndpoint)> {
     let remote_port = device.service_port;
     let expected_peer = if device.device_id.starts_with("et-") {
@@ -791,7 +805,7 @@ async fn connect_transport_parallel(
         && forward_backend.is_some();
 
     if let Some(addr) = lan_addr {
-        let lan_fut = connect_control_session(
+        let lan_fut = connect_control_session_with_password(
             identity,
             expected_peer.clone(),
             addr,
@@ -799,6 +813,7 @@ async fn connect_transport_parallel(
             local_caps.clone(),
             &cfg.easytier.network_name,
             &cfg.easytier.network_secret,
+            access_password,
         );
 
         if !has_easytier {
@@ -830,7 +845,11 @@ async fn connect_transport_parallel(
                 ));
             }
             Ok(Err(lan_err)) => {
-                warn!("LAN direct TCP probe failed ({lan_err:#}); falling back to EasyTier");
+                let err_text = format!("{lan_err:#}");
+                if err_text.contains(AUTH_PASSWORD_REQUIRED_PREFIX) {
+                    return Err(lan_err);
+                }
+                warn!("LAN direct TCP probe failed ({err_text}); falling back to EasyTier");
             }
             Err(_) => {
                 if let (Some(vip), Some(backend)) = (&device.virtual_ipv4, forward_backend.clone())
@@ -848,7 +867,7 @@ async fn connect_transport_parallel(
                     };
                     if let Ok((et_guard, local_tcp, local_udp)) = et_open {
                         if let Ok(et_tcp_addr) = local_tcp.parse::<SocketAddr>() {
-                            let et_fut = connect_control_session(
+                            let et_fut = connect_control_session_with_password(
                                 identity,
                                 expected_peer.clone(),
                                 et_tcp_addr,
@@ -856,6 +875,7 @@ async fn connect_transport_parallel(
                                 local_caps.clone(),
                                 &cfg.easytier.network_name,
                                 &cfg.easytier.network_secret,
+                                access_password,
                             );
                             tokio::pin!(et_fut);
                             tokio::select! {
@@ -928,7 +948,7 @@ async fn connect_transport_parallel(
     let et_tcp_addr: SocketAddr = local_tcp
         .parse()
         .with_context(|| format!("invalid EasyTier local TCP address {local_tcp}"))?;
-    let sess = connect_control_session(
+    let sess = connect_control_session_with_password(
         identity,
         expected_peer,
         et_tcp_addr,
@@ -936,6 +956,7 @@ async fn connect_transport_parallel(
         local_caps,
         &cfg.easytier.network_name,
         &cfg.easytier.network_secret,
+        access_password,
     )
     .await?;
     let route = match device.route {

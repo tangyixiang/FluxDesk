@@ -2,13 +2,26 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use fluxdesk_proto::DEFAULT_SERVICE_PORT;
+use fluxdesk_proto::{DEFAULT_SERVICE_PORT, hash_access_password};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[
-    "udp://public.easytier.top:11010",
-    "tcp://public.easytier.top:11010",
-];
+pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[];
+
+/// Resolve default relay peers from runtime or compile-time `FLUXDESK_DEFAULT_PEERS`
+/// (comma/semicolon/newline separated) without hardcoding third-party public nodes.
+pub fn resolve_default_public_peers() -> Vec<String> {
+    let raw = std::env::var("FLUXDESK_DEFAULT_PEERS")
+        .ok()
+        .or_else(|| option_env!("FLUXDESK_DEFAULT_PEERS").map(str::to_string));
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -54,10 +67,7 @@ impl Default for EasyTierConfig {
             network_name: String::new(),
             network_secret: String::new(),
             node_mode: EasyTierNodeMode::Public,
-            public_peers: DEFAULT_PUBLIC_EASYTIER_PEERS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            public_peers: resolve_default_public_peers(),
             custom_peers: Vec::new(),
             rpc_portal_port: 15888,
             listener_port: 11010,
@@ -113,6 +123,16 @@ pub struct HostConfig {
     /// When empty, built-in low-latency public STUN endpoints are used automatically.
     #[serde(default)]
     pub stun_servers: Vec<String>,
+    /// Require authentication (trusted device whitelist, host access password, or EasyTier mesh
+    /// secret) for direct private LAN connections. Enabled by default to prevent open-LAN takeover.
+    #[serde(default = "default_true")]
+    pub require_auth_on_lan: bool,
+    /// Salted SHA-256 hash (`v1$<salt>$<digest>`) of the optional host access password.
+    #[serde(default)]
+    pub access_password_hash: Option<String>,
+    /// Verified Ed25519 `device_id`s explicitly trusted to access this host.
+    #[serde(default)]
+    pub trusted_device_ids: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -130,7 +150,53 @@ impl Default for HostConfig {
             enable_privacy_screen: false,
             compat_mode: false,
             stun_servers: Vec::new(),
+            require_auth_on_lan: true,
+            access_password_hash: None,
+            trusted_device_ids: Vec::new(),
         }
+    }
+}
+
+impl HostConfig {
+    pub fn has_access_password(&self) -> bool {
+        self.access_password_hash
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+    }
+
+    pub fn set_access_password(&mut self, plaintext: &str) {
+        let trimmed = plaintext.trim();
+        if trimmed.is_empty() {
+            self.access_password_hash = None;
+        } else {
+            self.access_password_hash = Some(hash_access_password(trimmed));
+        }
+    }
+
+    pub fn clear_access_password(&mut self) {
+        self.access_password_hash = None;
+    }
+
+    pub fn is_device_trusted(&self, device_id: &str) -> bool {
+        self.trusted_device_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(device_id))
+    }
+
+    pub fn add_trusted_device(&mut self, device_id: &str) -> bool {
+        let normalized = device_id.trim().to_ascii_lowercase();
+        if normalized.is_empty() || self.is_device_trusted(&normalized) {
+            return false;
+        }
+        self.trusted_device_ids.push(normalized);
+        true
+    }
+
+    pub fn remove_trusted_device(&mut self, device_id: &str) -> bool {
+        let before = self.trusted_device_ids.len();
+        self.trusted_device_ids
+            .retain(|id| !id.eq_ignore_ascii_case(device_id.trim()));
+        self.trusted_device_ids.len() != before
     }
 }
 
@@ -272,5 +338,45 @@ impl AppConfig {
         std::fs::write(path, encoded)
             .with_context(|| format!("failed to write config {}", path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_public_peers_has_no_hardcoded_third_party_nodes() {
+        assert!(DEFAULT_PUBLIC_EASYTIER_PEERS.is_empty());
+        let cfg = EasyTierConfig::default();
+        assert!(
+            cfg.public_peers
+                .iter()
+                .all(|p| !p.contains("public.easytier.top")),
+            "default public peers must not hardcode public.easytier.top"
+        );
+    }
+
+    #[test]
+    fn host_access_policy_defaults_and_mutations() {
+        let mut host = HostConfig::default();
+        assert!(host.require_auth_on_lan);
+        assert!(!host.has_access_password());
+        assert!(host.trusted_device_ids.is_empty());
+
+        host.set_access_password("my-lan-pass");
+        assert!(host.has_access_password());
+        let hash = host.access_password_hash.as_deref().unwrap();
+        assert!(fluxdesk_proto::verify_access_password("my-lan-pass", hash));
+        assert!(!hash.contains("my-lan-pass"));
+
+        assert!(host.add_trusted_device("  AbCd1234  "));
+        assert!(!host.add_trusted_device("abcd1234"));
+        assert!(host.is_device_trusted("ABCD1234"));
+        assert!(host.remove_trusted_device("abcd1234"));
+        assert!(!host.is_device_trusted("abcd1234"));
+
+        host.clear_access_password();
+        assert!(!host.has_access_password());
     }
 }

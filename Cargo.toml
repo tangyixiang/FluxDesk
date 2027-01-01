@@ -17,8 +17,9 @@ members = [
 [workspace.package]
 version = "0.5.0"
 edition = "2024"
-license = "MIT"
-authors = ["FluxDesk Contributors"]
+license-file = "LICENSE"
+publish = false
+authors = ["FluxDesk"]
 
 [workspace.dependencies]
 anyhow = "1"

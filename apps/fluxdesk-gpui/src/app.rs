@@ -35,7 +35,12 @@ impl FluxDeskApp {
         let mut input_subscriptions = Vec::with_capacity(EditField::ALL.len());
         for &field in EditField::ALL {
             let initial = drafts.field_value(field).unwrap_or_default().to_string();
-            let masked = field == EditField::NetworkSecret;
+            let masked = matches!(
+                field,
+                EditField::NetworkSecret
+                    | EditField::HostAccessPassword
+                    | EditField::ConnectAccessPassword
+            );
             let entity = cx.new(|cx| TextInput::new(initial, "", masked, window, cx));
             let sub = cx.subscribe_in(&entity, window, move |this, _, event, window, cx| {
                 match event {
@@ -463,6 +468,12 @@ impl Render for FluxDeskApp {
 
         if let Some(device) = &self.drafts.power_modal_device {
             root = root.child(modals::render_power_modal(self, device, cx));
+        }
+
+        if let Some(prompt) = &snap.access_password_prompt {
+            root = root.child(modals::render_access_password_modal(
+                self, prompt, window, cx,
+            ));
         }
 
         root

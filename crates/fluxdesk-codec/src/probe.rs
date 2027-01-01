@@ -16,7 +16,7 @@ use crate::bitstream::{
 };
 use crate::{DecoderConfig, EncoderConfig, create_decoder, create_encoder};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 9;
+pub const CACHE_SCHEMA_VERSION: u32 = 10;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(12);
 const SMOKE_ENCODE_TIMEOUT: Duration = Duration::from_millis(2000);
 
@@ -374,7 +374,6 @@ fn all_platform_backends() -> &'static [MediaBackend] {
             MediaBackend::FfmpegAmf,
             MediaBackend::FfmpegQsv,
             MediaBackend::FfmpegMf,
-            MediaBackend::FfmpegOpenH264,
             MediaBackend::FfmpegVpx,
             MediaBackend::FfmpegD3d11va,
             MediaBackend::FfmpegSw,
@@ -491,7 +490,6 @@ fn encoder_candidates() -> &'static [(VideoCodec, MediaBackend, bool, u8)] {
             (VideoCodec::H264, MediaBackend::FfmpegQsv, true, 24),
             (VideoCodec::Hevc, MediaBackend::FfmpegMf, true, 30),
             (VideoCodec::H264, MediaBackend::FfmpegMf, true, 35),
-            (VideoCodec::H264, MediaBackend::FfmpegOpenH264, false, 90),
             (VideoCodec::Vp9, MediaBackend::FfmpegVpx, false, 95),
         ]
     }
@@ -918,5 +916,19 @@ mod tests {
         if let Some(c) = res {
             assert_eq!(c.schema_version, CACHE_SCHEMA_VERSION);
         }
+    }
+
+    #[test]
+    fn default_windows_candidates_exclude_openh264() {
+        assert!(
+            !all_platform_backends().contains(&MediaBackend::FfmpegOpenH264),
+            "FfmpegOpenH264 must not be in default probe backends"
+        );
+        assert!(
+            encoder_candidates()
+                .iter()
+                .all(|(_, backend, _, _)| *backend != MediaBackend::FfmpegOpenH264),
+            "FfmpegOpenH264 must not be in default encoder candidates"
+        );
     }
 }

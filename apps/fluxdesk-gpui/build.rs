@@ -61,6 +61,7 @@ BEGIN
             VALUE "FileDescription",  "FluxDesk Remote Desktop"
             VALUE "FileVersion",      "0.5.0.0"
             VALUE "InternalName",     "FluxDesk"
+            VALUE "LegalCopyright",   "Copyright (c) 2025-2027 FluxDesk. All rights reserved."
             VALUE "OriginalFilename", "fluxdesk-gpui.exe"
             VALUE "ProductName",      "FluxDesk"
             VALUE "ProductVersion",   "0.5.0.0"

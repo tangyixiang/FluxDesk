@@ -22,8 +22,9 @@ pub use discovery_meta::{
     strip_local_suffix,
 };
 pub use framing::{
-    MAX_FRAME_SIZE, compute_auth_proof, decode_frame, encode_frame, read_frame, verify_auth_proof,
-    write_frame,
+    AUTH_PASSWORD_REQUIRED_PREFIX, MAX_FRAME_SIZE, compute_auth_proof, decode_frame, encode_frame,
+    encode_hello_auth_proof, hash_access_password, parse_hello_auth_proof, read_frame,
+    verify_access_password, verify_auth_proof, write_frame,
 };
 pub use identity::{
     DeviceIdentity, TlsIdentityMaterial, device_id_from_cert_der, device_id_from_public_key,

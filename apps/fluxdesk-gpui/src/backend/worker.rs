@@ -23,7 +23,9 @@ use fluxdesk_service::{
 use tokio::sync::{Notify, RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
-use crate::backend::types::{ActiveStreamSummary, BackendCommand, UiSnapshot};
+use crate::backend::types::{
+    AccessPasswordPrompt, ActiveStreamSummary, BackendCommand, PendingAuthAction, UiSnapshot,
+};
 use crate::stream::{ActiveStreamMeta, StreamBridge};
 
 const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
@@ -106,6 +108,7 @@ impl BackendHandle {
                         active_streams: Vec::new(),
                         connecting_device_ids: Vec::new(),
                         incoming_host_session: None,
+                        access_password_prompt: None,
                         autostart_enabled: is_autostart_enabled(),
                         system_service_status: initial_service_status,
                     };
@@ -756,8 +759,19 @@ async fn dispatch_command(
                         }
                     }
                     Err(e) => {
-                        error!(target: LOG_SESSION, "connect failed for {name}: {e:#}");
-                        set_error(&snap, format!("连接 {name} 失败: {e:#}"));
+                        if let Some(prompt_msg) = extract_auth_password_prompt(&e) {
+                            let eng = eng_arc.read().await;
+                            eng.clear_peer_access_password(&device.device_id);
+                            open_access_password_prompt(
+                                &snap,
+                                device,
+                                prompt_msg,
+                                PendingAuthAction::Connect { preset },
+                            );
+                        } else {
+                            error!(target: LOG_SESSION, "connect failed for {name}: {e:#}");
+                            set_error(&snap, format!("连接 {name} 失败: {e:#}"));
+                        }
                     }
                 }
             });
@@ -852,7 +866,20 @@ async fn dispatch_command(
                             format!("{} 已发送至 {name} (SHA256 已校验)", rec.file_name),
                         );
                     }
-                    Err(e) => set_error(&snap, format!("发送文件失败: {e}")),
+                    Err(e) => {
+                        if let Some(prompt_msg) = extract_auth_password_prompt(&e) {
+                            let eng = eng_arc.read().await;
+                            eng.clear_peer_access_password(&device.device_id);
+                            open_access_password_prompt(
+                                &snap,
+                                device,
+                                prompt_msg,
+                                PendingAuthAction::SendFile { path },
+                            );
+                        } else {
+                            set_error(&snap, format!("发送文件失败: {e}"));
+                        }
+                    }
                 }
             });
         }
@@ -906,6 +933,63 @@ async fn dispatch_command(
                 Err(e) => set_error(&snap_err, format!("打开日志目录失败: {e}")),
             }
         }
+        BackendCommand::OpenLicenseDoc(file_name) => {
+            let snap_err = Arc::clone(snapshot);
+            let res = tokio::task::spawn_blocking(move || {
+                let path = resolve_bundled_doc(file_name).ok_or_else(|| {
+                    anyhow::anyhow!("未找到许可文件 {file_name}")
+                })?;
+                open_file(&path)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => set_error(&snap_err, format!("打开许可文件失败: {e}")),
+                Err(e) => set_error(&snap_err, format!("打开许可文件失败: {e}")),
+            }
+        }
+        BackendCommand::SubmitAccessPassword {
+            device,
+            password,
+            pending,
+        } => {
+            if let Ok(mut s) = snapshot.lock() {
+                s.access_password_prompt = None;
+                s.last_error = None;
+                s.revision = s.revision.wrapping_add(1);
+            }
+            {
+                let eng = engine.read().await;
+                eng.set_peer_access_password(&device.device_id, &password);
+            }
+            let retry_cmd = match pending {
+                PendingAuthAction::Connect { preset } => BackendCommand::ConnectDevice {
+                    device,
+                    preset,
+                },
+                PendingAuthAction::SendFile { path } => BackendCommand::SendFile { device, path },
+                PendingAuthAction::SendPower { action } => {
+                    BackendCommand::SendPowerAction { device, action }
+                }
+            };
+            Box::pin(dispatch_command(
+                retry_cmd,
+                engine,
+                snapshot,
+                active_streams,
+                stream_bridges,
+                reconnecting_sessions,
+                connecting_devices,
+            ))
+            .await;
+        }
+        BackendCommand::DismissAccessPasswordPrompt => {
+            if let Ok(mut s) = snapshot.lock() {
+                s.access_password_prompt = None;
+                s.status_message = None;
+                s.revision = s.revision.wrapping_add(1);
+            }
+        }
         BackendCommand::SendPowerAction { device, action } => {
             let eng_arc = Arc::clone(engine);
             let snap = Arc::clone(snapshot);
@@ -926,7 +1010,20 @@ async fn dispatch_command(
                         );
                         set_status(&snap, format!("已向 {name} 发送{label}指令"));
                     }
-                    Err(e) => set_error(&snap, format!("向 {name} 发送{label}失败: {e:#}")),
+                    Err(e) => {
+                        if let Some(prompt_msg) = extract_auth_password_prompt(&e) {
+                            let eng = eng_arc.read().await;
+                            eng.clear_peer_access_password(&device.device_id);
+                            open_access_password_prompt(
+                                &snap,
+                                device,
+                                prompt_msg,
+                                PendingAuthAction::SendPower { action },
+                            );
+                        } else {
+                            set_error(&snap, format!("向 {name} 发送{label}失败: {e:#}"));
+                        }
+                    }
                 }
             });
         }
@@ -1820,6 +1917,57 @@ async fn refresh_snapshot(
             s.revision = s.revision.wrapping_add(1);
         }
     }
+}
+
+fn extract_auth_password_prompt(err: &anyhow::Error) -> Option<String> {
+    let text = format!("{err:#}");
+    let idx = text.find(fluxdesk_proto::AUTH_PASSWORD_REQUIRED_PREFIX)?;
+    let msg = text[idx + fluxdesk_proto::AUTH_PASSWORD_REQUIRED_PREFIX.len()..].trim();
+    Some(if msg.is_empty() {
+        "受控端已启用访问密码，请输入访问密码".to_string()
+    } else {
+        msg.to_string()
+    })
+}
+
+fn open_access_password_prompt(
+    snapshot: &Arc<Mutex<UiSnapshot>>,
+    device: DeviceSnapshot,
+    message: String,
+    pending: PendingAuthAction,
+) {
+    if let Ok(mut s) = snapshot.lock() {
+        s.last_error = None;
+        s.status_message = None;
+        s.access_password_prompt = Some(AccessPasswordPrompt {
+            device,
+            message,
+            pending,
+        });
+        s.revision = s.revision.wrapping_add(1);
+    }
+}
+
+fn resolve_bundled_doc(file_name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidates = [
+                dir.join(file_name),
+                dir.join("../Resources").join(file_name),
+                dir.join("../..").join(file_name),
+            ];
+            for path in candidates {
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    let cwd_candidate = std::path::PathBuf::from(file_name);
+    if cwd_candidate.is_file() {
+        return Some(cwd_candidate);
+    }
+    None
 }
 
 fn set_status(snapshot: &Arc<Mutex<UiSnapshot>>, msg: impl Into<String>) {
