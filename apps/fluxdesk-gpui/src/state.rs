@@ -44,7 +44,8 @@ pub struct StreamPresetModalState {
     pub fps: String,
     pub bitrate: String,
     pub video_codec: String,
-    pub sharpen: bool,
+    // 临时关闭文字锐利增强选项
+    // pub sharpen: bool,
     pub clipboard_sync: bool,
     pub enable_audio: bool,
     pub fullscreen: bool,
@@ -60,7 +61,8 @@ impl StreamPresetModalState {
             fps: preset.fps.to_string(),
             bitrate: preset.bitrate_kbps.to_string(),
             video_codec: preset.video_codec.clone(),
-            sharpen: preset.sharpen,
+            // 临时关闭文字锐利增强选项
+            // sharpen: preset.sharpen,
             clipboard_sync: preset.clipboard_sync,
             enable_audio: preset.enable_audio,
             fullscreen: preset.fullscreen,
@@ -89,7 +91,9 @@ impl StreamPresetModalState {
             out.bitrate_kbps = v.clamp(1000, 150000);
         }
         out.video_codec = self.video_codec.clone();
-        out.sharpen = self.sharpen;
+        // 临时关闭文字锐利增强，强制保持默认关闭
+        // out.sharpen = self.sharpen;
+        out.sharpen = false;
         out.clipboard_sync = self.clipboard_sync;
         out.enable_audio = self.enable_audio;
         out.fullscreen = self.fullscreen;

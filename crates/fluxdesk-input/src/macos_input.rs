@@ -388,7 +388,15 @@ impl InputInjector for MacOsInputInjector {
                 button,
                 pressed,
             } => {
-                self.move_abs_pos(display_id, x, y);
+                let bounds = self.display_bounds(display_id);
+                let pt = normalized_abs_to_cg_point(bounds, x, y);
+                let moved = (pt.x - self.last_pos.x).abs() >= 0.5
+                    || (pt.y - self.last_pos.y).abs() >= 0.5;
+                if moved {
+                    self.move_abs_pos(display_id, x, y);
+                } else {
+                    self.last_pos = pt;
+                }
                 self.post_mouse_button(button, pressed);
             }
             InputEvent::MouseWheel { dx, dy } => unsafe {

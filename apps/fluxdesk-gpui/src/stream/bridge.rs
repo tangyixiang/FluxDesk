@@ -29,7 +29,8 @@ pub struct ActiveStreamMeta {
     pub supports_yuv444: bool,
     pub game_mode: bool,
     pub scale_mode: VideoScaleMode,
-    pub sharpen: bool,
+    // 临时关闭文字锐利增强选项
+    // pub sharpen: bool,
     pub srgb_color_space: bool,
     pub route_label: String,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
@@ -136,7 +137,9 @@ impl StreamBridge {
         if let Some(ref m) = meta {
             self.game_mode.store(m.game_mode, Ordering::Relaxed);
             self.scale_mode.store(m.scale_mode.to_u8(), Ordering::Relaxed);
-            self.sharpen.store(m.sharpen, Ordering::Relaxed);
+            // 临时关闭文字锐利增强，强制保持关闭状态
+            // self.sharpen.store(m.sharpen, Ordering::Relaxed);
+            self.sharpen.store(false, Ordering::Relaxed);
             self.srgb_color_space
                 .store(m.srgb_color_space, Ordering::Relaxed);
             let apply_gamma_22 = m.remote_os != OsKind::MacOs;
@@ -217,14 +220,15 @@ impl StreamBridge {
         self.sharpen.load(Ordering::Relaxed)
     }
 
-    pub fn set_sharpen(&self, enabled: bool) {
-        self.sharpen.store(enabled, Ordering::Relaxed);
-        if let Ok(mut g) = self.video_renderer.lock() {
-            if let Some(r) = g.as_mut() {
-                r.set_sharpen(enabled);
-            }
-        }
-    }
+    // 临时关闭文字锐利增强选项
+    // pub fn set_sharpen(&self, enabled: bool) {
+    //     self.sharpen.store(enabled, Ordering::Relaxed);
+    //     if let Ok(mut g) = self.video_renderer.lock() {
+    //         if let Some(r) = g.as_mut() {
+    //             r.set_sharpen(enabled);
+    //         }
+    //     }
+    // }
 
     pub fn srgb_color_space(&self) -> bool {
         self.srgb_color_space.load(Ordering::Relaxed)
@@ -637,7 +641,8 @@ mod tests {
             supports_yuv444: false,
             game_mode: false,
             scale_mode: VideoScaleMode::Contain,
-            sharpen: false,
+            // 临时关闭文字锐利增强选项
+            // sharpen: false,
             srgb_color_space: false,
             route_label: "LAN".to_string(),
             input_tx,

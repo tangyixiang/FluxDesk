@@ -81,7 +81,8 @@ pub struct StreamViewport {
     is_fullscreen: bool,
     game_mode: bool,
     scale_mode: VideoScaleMode,
-    sharpen: bool,
+    // 临时关闭文字锐利增强选项
+    // sharpen: bool,
     srgb_color_space: bool,
     match_client_resolution: bool,
     selected_native_res: bool,
@@ -494,7 +495,8 @@ impl StreamViewport {
 
         let game_mode = meta.game_mode;
         let scale_mode = meta.scale_mode;
-        let sharpen = meta.sharpen;
+        // 临时关闭文字锐利增强选项
+        // let sharpen = meta.sharpen;
         let srgb_color_space = meta.srgb_color_space;
         let audio_muted = meta.audio_muted.load(Ordering::Relaxed);
         let clipboard_sync = meta.clipboard_enabled.load(Ordering::Relaxed);
@@ -557,7 +559,8 @@ impl StreamViewport {
             is_fullscreen: window.is_fullscreen(),
             game_mode,
             scale_mode,
-            sharpen,
+            // 临时关闭文字锐利增强选项
+            // sharpen,
             srgb_color_space,
             match_client_resolution,
             selected_native_res,
@@ -1004,11 +1007,12 @@ impl StreamViewport {
         self.persist_device_preset();
     }
 
-    fn toggle_sharpen(&mut self) {
-        self.sharpen = !self.sharpen;
-        self.bridge.set_sharpen(self.sharpen);
-        self.persist_device_preset();
-    }
+    // 临时关闭文字锐利增强选项
+    // fn toggle_sharpen(&mut self) {
+    //     self.sharpen = !self.sharpen;
+    //     self.bridge.set_sharpen(self.sharpen);
+    //     self.persist_device_preset();
+    // }
 
     #[cfg(target_os = "macos")]
     fn toggle_srgb_color_space(&mut self) {
@@ -1052,7 +1056,9 @@ impl StreamViewport {
         preset.bitrate_kbps = self.desired_bitrate_kbps;
         preset.swap_cmd_ctrl = !self.game_mode;
         preset.scale_mode = self.scale_mode;
-        preset.sharpen = self.sharpen;
+        // 临时关闭文字锐利增强，强制保持默认关闭
+        // preset.sharpen = self.sharpen;
+        preset.sharpen = false;
         preset.srgb_color_space = self.srgb_color_space;
         preset.fullscreen = self.is_fullscreen;
         preset.match_client_resolution = self.match_client_resolution;
@@ -2347,15 +2353,16 @@ impl StreamViewport {
                 }),
             ));
         }
-        let col = col.child(pop_toggle_row(
-            "文字锐利增强",
-            "pop-sharpen",
-            self.sharpen,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_sharpen();
-                cx.notify();
-            }),
-        ));
+        // 临时关闭文字锐利增强选项
+        // let col = col.child(pop_toggle_row(
+        //     "文字锐利增强",
+        //     "pop-sharpen",
+        //     self.sharpen,
+        //     cx.listener(|this, _, _, cx| {
+        //         this.toggle_sharpen();
+        //         cx.notify();
+        //     }),
+        // ));
         #[cfg(target_os = "macos")]
         let col = col.child(pop_toggle_row(
             "标准 sRGB 色域",

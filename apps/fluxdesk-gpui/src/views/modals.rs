@@ -511,7 +511,8 @@ pub fn render_preset_modal(
     modal: &StreamPresetModalState,
     cx: &mut Context<FluxDeskApp>,
 ) -> impl IntoElement {
-    let sharpen = modal.sharpen;
+    // 临时关闭文字锐利增强选项
+    // let sharpen = modal.sharpen;
     let clip_sync = modal.clipboard_sync;
     let enable_audio = modal.enable_audio;
     let use_virtual = modal.use_virtual_display;
@@ -622,18 +623,19 @@ pub fn render_preset_modal(
                         .pt(px(6.0))
                         .border_t_1()
                         .border_color(theme::border())
-                        .child(modal_toggle_row(
-                            "文字锐利增强",
-                            "preset-sharpen",
-                            sharpen,
-                            |this, _, _, cx| {
-                                if let Some(m) = &mut this.drafts.preset_modal {
-                                    m.sharpen = !m.sharpen;
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        ))
+                        // 临时关闭文字锐利增强选项
+                        // .child(modal_toggle_row(
+                        //     "文字锐利增强",
+                        //     "preset-sharpen",
+                        //     sharpen,
+                        //     |this, _, _, cx| {
+                        //         if let Some(m) = &mut this.drafts.preset_modal {
+                        //             m.sharpen = !m.sharpen;
+                        //         }
+                        //         cx.notify();
+                        //     },
+                        //     cx,
+                        // ))
                         .child(modal_toggle_row(
                             "同步剪切板",
                             "preset-clip",

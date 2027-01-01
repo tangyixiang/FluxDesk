@@ -683,7 +683,8 @@ async fn dispatch_command(
                     });
                     let game_mode = !effective_preset.swap_cmd_ctrl;
                     let scale_mode = effective_preset.scale_mode;
-                    let sharpen = effective_preset.sharpen;
+                    // 临时关闭文字锐利增强，强制默认关闭，避免旧配置残留开启
+                    // let sharpen = effective_preset.sharpen;
                     let srgb_color_space = effective_preset.srgb_color_space;
                     let r = match preset {
                         Some(ref p) => {
@@ -692,10 +693,12 @@ async fn dispatch_command(
                         }
                         None => eng.connect_device(&device, frame_sink, cursor_sink).await,
                     };
-                    r.map(|s| (s, game_mode, scale_mode, sharpen, srgb_color_space))
+                    // r.map(|s| (s, game_mode, scale_mode, sharpen, srgb_color_space))
+                    r.map(|s| (s, game_mode, scale_mode, srgb_color_space))
                 };
                 match res {
-                    Ok((session, game_mode, scale_mode, sharpen, srgb_color_space)) => {
+                    // Ok((session, game_mode, scale_mode, sharpen, srgb_color_space)) => {
+                    Ok((session, game_mode, scale_mode, srgb_color_space)) => {
                         let codec = session.negotiated.codec;
                         let w = session.negotiated.encode_width;
                         let h = session.negotiated.encode_height;
@@ -715,7 +718,8 @@ async fn dispatch_command(
                             supports_yuv444: session.supports_yuv444,
                             game_mode,
                             scale_mode,
-                            sharpen,
+                            // 临时关闭文字锐利增强选项
+                            // sharpen,
                             srgb_color_space,
                             route_label: route_label.clone(),
                             input_tx: session.input_tx.clone(),
@@ -1113,7 +1117,8 @@ fn reconcile_active_stream_routes(
                     supports_yuv444: new_session.supports_yuv444,
                     game_mode: prev_game_mode,
                     scale_mode: bridge.scale_mode(),
-                    sharpen: bridge.sharpen(),
+                    // 临时关闭文字锐利增强选项
+                    // sharpen: bridge.sharpen(),
                     srgb_color_space: bridge.srgb_color_space(),
                     route_label: new_route_label.clone(),
                     input_tx: new_session.input_tx.clone(),
@@ -1404,7 +1409,8 @@ fn start_in_place_reconnect(
                         supports_yuv444: new_session.supports_yuv444,
                         game_mode,
                         scale_mode: bridge.scale_mode(),
-                        sharpen: bridge.sharpen(),
+                        // 临时关闭文字锐利增强选项
+                        // sharpen: bridge.sharpen(),
                         srgb_color_space: bridge.srgb_color_space(),
                         route_label: new_route_label.clone(),
                         input_tx: new_session.input_tx.clone(),

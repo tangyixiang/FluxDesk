@@ -20,7 +20,8 @@ pub fn render_settings(
     let auto_vdisp = snap.config.host.auto_virtual_display;
     let enable_privacy = snap.config.host.enable_privacy_screen;
     let compat_mode = snap.config.host.compat_mode;
-    let sharpen = snap.config.stream_defaults.sharpen;
+    // 临时关闭文字锐利增强选项
+    // let sharpen = snap.config.stream_defaults.sharpen;
     let clip_sync = snap.config.stream_defaults.clipboard_sync;
     let enable_audio = snap.config.stream_defaults.enable_audio;
     let active_codec = app.drafts.video_codec.as_str();
@@ -279,18 +280,19 @@ pub fn render_settings(
                             cx,
                         )),
                 )
-                .child(host_toggle_row(
-                    "toggle-sharpen",
-                    "文字锐利增强",
-                    sharpen,
-                    move |this, _, _, cx| {
-                        let mut cfg = this.backend.read_snapshot().config;
-                        cfg.stream_defaults.sharpen = !sharpen;
-                        this.backend.send(BackendCommand::SaveConfig(cfg));
-                        cx.notify();
-                    },
-                    cx,
-                ))
+                // 临时关闭文字锐利增强选项
+                // .child(host_toggle_row(
+                //     "toggle-sharpen",
+                //     "文字锐利增强",
+                //     sharpen,
+                //     move |this, _, _, cx| {
+                //         let mut cfg = this.backend.read_snapshot().config;
+                //         cfg.stream_defaults.sharpen = !sharpen;
+                //         this.backend.send(BackendCommand::SaveConfig(cfg));
+                //         cx.notify();
+                //     },
+                //     cx,
+                // ))
                 .child(host_toggle_row(
                     "toggle-compat-mode",
                     "默认使用兼容模式",
