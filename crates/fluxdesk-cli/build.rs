@@ -7,7 +7,7 @@ mod rc_helper {
 
 const CLI_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.5.0.0" processorArchitecture="amd64" name="io.fluxdesk.FluxDeskCLI" type="win32"/>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="io.fluxdesk.FluxDeskCLI" type="win32"/>
   <description>FluxDesk CLI</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -26,8 +26,8 @@ const CLI_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="y
 
 const CLI_VERSION_INFO_RC: &str = r#"
 1 VERSIONINFO
-FILEVERSION     0,5,0,0
-PRODUCTVERSION  0,5,0,0
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -40,12 +40,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "FluxDesk"
             VALUE "FileDescription",  "FluxDesk Command Line Utility"
-            VALUE "FileVersion",      "0.5.0.0"
+            VALUE "FileVersion",      "1.0.0.0"
             VALUE "InternalName",     "fluxdesk-cli"
             VALUE "LegalCopyright",   "Copyright (c) 2025-2027 FluxDesk. All rights reserved."
             VALUE "OriginalFilename", "fluxdesk-cli.exe"
             VALUE "ProductName",      "FluxDesk"
-            VALUE "ProductVersion",   "0.5.0.0"
+            VALUE "ProductVersion",   "1.0.0.0"
         END
     END
     BLOCK "VarFileInfo"

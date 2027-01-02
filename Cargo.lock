@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-audio"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "audiopus",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-capture"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-cli"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-codec"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-core"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-gpui"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-input"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "fluxdesk-platform",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-media"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "fluxdesk-proto",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-platform"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-proto"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdesk-service"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "fluxdesk-core",
