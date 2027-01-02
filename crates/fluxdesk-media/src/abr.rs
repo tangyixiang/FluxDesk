@@ -145,6 +145,9 @@ pub struct AbrController {
     last_probe_at: Option<Instant>,
     last_backoff_at: Option<Instant>,
     in_congestion_episode: bool,
+    consecutive_congested_ticks: u8,
+    congestion_started_at: Option<Instant>,
+    pre_burst_bitrate_kbps: Option<u32>,
     kalman: KalmanDelayFilter,
 }
 
@@ -180,6 +183,9 @@ impl AbrController {
             last_probe_at: None,
             last_backoff_at: None,
             in_congestion_episode: false,
+            consecutive_congested_ticks: 0,
+            congestion_started_at: None,
+            pre_burst_bitrate_kbps: None,
             kalman: KalmanDelayFilter::new(),
         }
     }
@@ -218,6 +224,9 @@ impl AbrController {
         self.last_backoff_at = None;
         self.zero_loss_since = None;
         self.in_congestion_episode = false;
+        self.consecutive_congested_ticks = 0;
+        self.congestion_started_at = None;
+        self.pre_burst_bitrate_kbps = None;
         self.current.bitrate_kbps = target_kbps.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
         self.current.fps = self.base_fps;
         self.current.resolution_scale_pct = 100;
@@ -237,6 +246,9 @@ impl AbrController {
         self.last_backoff_at = Some(now);
         self.zero_loss_since = None;
         self.in_congestion_episode = true;
+        self.consecutive_congested_ticks = 3;
+        self.congestion_started_at = Some(now);
+        self.pre_burst_bitrate_kbps = None;
     }
 
     pub fn estimated_delay_gradient_us(&self) -> f64 {
@@ -267,7 +279,22 @@ impl AbrController {
 
         if congested {
             self.zero_loss_since = None;
-            let reduction = if loss_rate >= 0.10 {
+            let pre_burst = *self
+                .pre_burst_bitrate_kbps
+                .get_or_insert(self.current.bitrate_kbps);
+            self.consecutive_congested_ticks = self.consecutive_congested_ticks.saturating_add(1);
+            let started = *self.congestion_started_at.get_or_insert(now);
+            let congestion_dur = now.saturating_duration_since(started);
+            // Distinguish brief 1-2 tick radio/ISP blackholes (zero queueing delay, no saturated
+            // link cap) from sustained congestion so isolated 150-300 ms drops dip gently without
+            // anchoring a 6-second soft ceiling lock.
+            let is_sustained = self.consecutive_congested_ticks >= 3
+                || congestion_dur >= Duration::from_millis(500)
+                || bw_state == BandwidthState::Overusing
+                || estimated_link_kbps.is_some();
+            let reduction = if !is_sustained {
+                0.90
+            } else if loss_rate >= 0.10 {
                 0.78
             } else if loss_rate >= 0.06 {
                 0.86
@@ -294,19 +321,27 @@ impl AbrController {
             } else if self.current.bitrate_kbps > headroom_cap {
                 self.current.bitrate_kbps = headroom_cap.max(self.min_bitrate_kbps);
             }
-            if !self.in_congestion_episode || estimated_link_kbps.is_some() {
-                let anchor = self.current.bitrate_kbps.max(self.min_bitrate_kbps);
-                self.soft_ceiling_kbps = Some(
-                    self.soft_ceiling_kbps
-                        .map_or(anchor, |prev| prev.min(anchor)),
-                );
+            if is_sustained {
+                if !self.in_congestion_episode || estimated_link_kbps.is_some() {
+                    let anchor = if estimated_link_kbps.is_some() {
+                        self.current.bitrate_kbps
+                    } else {
+                        ((pre_burst as f32) * 0.80) as u32
+                    }
+                    .clamp(self.min_bitrate_kbps, headroom_cap);
+                    self.soft_ceiling_kbps = Some(
+                        self.soft_ceiling_kbps
+                            .map_or(anchor, |prev| prev.min(anchor)),
+                    );
+                }
+                self.in_congestion_episode = true;
+                self.congestion_hold_until = Some(now + Duration::from_secs(6));
+                self.last_probe_at = Some(now);
             }
-            self.in_congestion_episode = true;
-            self.congestion_hold_until = Some(now + Duration::from_secs(6));
-            self.last_probe_at = Some(now);
 
             let step_cooldown = Duration::from_secs(2);
-            if self.current.bitrate_kbps <= self.min_bitrate_kbps + 1_500
+            if is_sustained
+                && self.current.bitrate_kbps <= self.min_bitrate_kbps + 1_500
                 && now.duration_since(self.last_step_change) >= step_cooldown
             {
                 if self.current.fps > 45 {
@@ -332,6 +367,9 @@ impl AbrController {
 
         if loss_rate < 0.01 && bw_state != BandwidthState::Overusing && self.kalman.estimate_us() < 3_500.0 {
             self.in_congestion_episode = false;
+            self.consecutive_congested_ticks = 0;
+            self.congestion_started_at = None;
+            self.pre_burst_bitrate_kbps = None;
             let start = *self.zero_loss_since.get_or_insert(now);
             if now.duration_since(start) >= Duration::from_millis(600) {
                 let fast_cap = self
@@ -511,5 +549,46 @@ mod tests {
         // New 6 Mbps floor is enforced on subsequent direct P2P backoff.
         abr.force_backoff_bitrate(3_000, t0 + Duration::from_secs(1));
         assert_eq!(abr.current().bitrate_kbps, 6_000);
+    }
+
+    #[test]
+    fn isolated_burst_blackhole_does_not_lock_soft_ceiling_and_recovers_fast() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::with_floor(16_000, 16_000, 60, 4_000, false);
+
+        // Single 200ms burst blackhole (45% loss, 0 queueing delay, no link cap) dips gently
+        // without anchoring a 6-second soft ceiling lock.
+        let d_burst = abr.on_feedback(0.45, 0.0, t0 + Duration::from_millis(200));
+        assert!(
+            d_burst.bitrate_kbps >= 14_000,
+            "isolated 1-tick burst should dip gently, got {} kbps",
+            d_burst.bitrate_kbps
+        );
+        assert_eq!(
+            abr.soft_ceiling_kbps(),
+            None,
+            "isolated 1-tick burst must not lock soft_ceiling_kbps"
+        );
+
+        // Clean feedback rebounds back to 16 Mbps within ~1.5s.
+        let mut d = d_burst;
+        let mut t = t0 + Duration::from_millis(200);
+        for _ in 0..8 {
+            t += Duration::from_millis(250);
+            d = abr.on_feedback(0.0, 0.0, t);
+        }
+        assert_eq!(d.bitrate_kbps, 16_000);
+
+        // Sustained congestion (4 consecutive ticks spanning >= 600ms) DOES anchor soft_ceiling.
+        for step in 1..=4 {
+            t += Duration::from_millis(220);
+            d = abr.on_feedback(0.12, 0.0, t);
+            let _ = step;
+        }
+        assert!(d.bitrate_kbps < 14_000);
+        assert!(
+            abr.soft_ceiling_kbps().is_some(),
+            "sustained congestion must anchor soft_ceiling_kbps"
+        );
     }
 }

@@ -101,6 +101,19 @@ impl OsKind {
     }
 }
 
+/// Adaptive quality strategy balancing sharpness and smoothness in Stage C.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamQualityMode {
+    /// Dynamically balance resolution, bitrate, and FPS from network and client decode feedback.
+    #[default]
+    Auto,
+    /// Prioritize high FPS and low latency; downscale earlier under load.
+    Smooth,
+    /// Lock native resolution and prioritize sharpness; only back off bitrate under severe congestion.
+    Sharp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
@@ -332,6 +345,7 @@ pub struct TelemetryStats {
     pub rtt_ms: f32,
     pub loss_rate_pct: f32,
     pub fec_recovery_pct: f32,
+    pub fec_overhead_pct: f32,
     pub bitrate_kbps: u32,
     pub fps: u16,
     pub encoder_backend: String,
@@ -440,6 +454,9 @@ pub enum ControlMessage {
         fps: u16,
         bitrate_kbps: u32,
     },
+    SetQualityMode {
+        mode: StreamQualityMode,
+    },
     SwitchDisplay {
         display_id: String,
     },
@@ -456,6 +473,8 @@ pub enum ControlMessage {
         fec_recovery_pct: f32,
         delay_gradient_us: i32,
         delivered_kbps: u32,
+        decode_p50_us: u32,
+        render_p50_us: u32,
     },
     SessionPreempted {
         session_id: String,

@@ -19,6 +19,7 @@ pub enum MediaDatagramType {
     TwccFeedback = 9,
     MediaPing = 10,
     MediaPong = 11,
+    MouseWheel = 12,
 }
 
 impl MediaDatagramType {
@@ -36,6 +37,7 @@ impl MediaDatagramType {
             9 => Some(Self::TwccFeedback),
             10 => Some(Self::MediaPing),
             11 => Some(Self::MediaPong),
+            12 => Some(Self::MouseWheel),
             _ => None,
         }
     }
@@ -295,7 +297,7 @@ pub struct FastPliDatagram {
     pub last_good_frame_id: Option<u32>,
 }
 
-/// Decoded receiver TWCC/GCC congestion feedback datagram.
+/// Decoded receiver TWCC/GCC congestion + client decode-pressure feedback datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TwccFeedbackDatagram {
     pub session_epoch: u32,
@@ -305,6 +307,8 @@ pub struct TwccFeedbackDatagram {
     pub delivered_kbps: u32,
     pub highest_transport_seq: u32,
     pub rtt_us: u32,
+    pub decode_p50_us: u32,
+    pub render_p50_us: u32,
 }
 
 pub fn encode_audio_datagram(
@@ -453,6 +457,52 @@ pub fn decode_mouse_abs_datagram_stamped(buf: &[u8]) -> Option<(u32, u32, u16, u
     Some((hdr.session_epoch, display_id, x, y, hdr.capture_ts_us))
 }
 
+pub fn encode_mouse_wheel_datagram(
+    session_epoch: u32,
+    seq: u32,
+    dx: i16,
+    dy: i16,
+    ts_us: u32,
+) -> [u8; MEDIA_DATAGRAM_HEADER_LEN + 4] {
+    let hdr = MediaDatagramHeader::new(
+        MediaDatagramType::MouseWheel,
+        false,
+        true,
+        session_epoch,
+        seq,
+        0,
+        1,
+        0,
+        ts_us,
+        4,
+        0,
+    );
+    let mut out = [0u8; MEDIA_DATAGRAM_HEADER_LEN + 4];
+    let mut hdr_bytes = [0u8; MEDIA_DATAGRAM_HEADER_LEN];
+    hdr.encode_into(&mut hdr_bytes);
+    out[..MEDIA_DATAGRAM_HEADER_LEN].copy_from_slice(&hdr_bytes);
+    out[MEDIA_DATAGRAM_HEADER_LEN..MEDIA_DATAGRAM_HEADER_LEN + 2]
+        .copy_from_slice(&dx.to_le_bytes());
+    out[MEDIA_DATAGRAM_HEADER_LEN + 2..MEDIA_DATAGRAM_HEADER_LEN + 4]
+        .copy_from_slice(&dy.to_le_bytes());
+    out
+}
+
+/// Decode a mouse wheel datagram returning `(session_epoch, seq, dx, dy, ts_us)`.
+pub fn decode_mouse_wheel_datagram(buf: &[u8]) -> Option<(u32, u32, i16, i16, u32)> {
+    if buf.len() < MEDIA_DATAGRAM_HEADER_LEN + 4 {
+        return None;
+    }
+    let hdr = MediaDatagramHeader::decode(&buf[..MEDIA_DATAGRAM_HEADER_LEN]).ok()?;
+    if hdr.packet_type() != Some(MediaDatagramType::MouseWheel) {
+        return None;
+    }
+    let b = &buf[MEDIA_DATAGRAM_HEADER_LEN..];
+    let dx = i16::from_le_bytes([b[0], b[1]]);
+    let dy = i16::from_le_bytes([b[2], b[3]]);
+    Some((hdr.session_epoch, hdr.frame_id, dx, dy, hdr.capture_ts_us))
+}
+
 pub fn encode_media_hello(session_epoch: u32, nonce: u32) -> [u8; MEDIA_DATAGRAM_HEADER_LEN] {
     let hdr = MediaDatagramHeader::new(
         MediaDatagramType::MediaHello,
@@ -574,6 +624,8 @@ pub fn decode_fast_pli_datagram(buf: &[u8]) -> Option<FastPliDatagram> {
 pub fn encode_twcc_feedback_datagram(
     fb: TwccFeedbackDatagram,
 ) -> [u8; MEDIA_DATAGRAM_HEADER_LEN + 12] {
+    let decode_ticks_100us = (fb.decode_p50_us / 100).min(u32::from(u16::MAX)) as u16;
+    let render_ticks_100us = (fb.render_p50_us / 100).min(u32::from(u16::MAX)) as u16;
     let hdr = MediaDatagramHeader::new_block(
         MediaDatagramType::TwccFeedback,
         false,
@@ -584,10 +636,10 @@ pub fn encode_twcc_feedback_datagram(
         fb.highest_transport_seq,
         fb.loss_rate_bps,
         fb.fec_recovery_bps,
-        0,
+        decode_ticks_100us,
         fb.rtt_us,
         12,
-        0,
+        render_ticks_100us,
         0,
     );
     let mut out = [0u8; MEDIA_DATAGRAM_HEADER_LEN + 12];
@@ -620,6 +672,8 @@ pub fn decode_twcc_feedback_datagram(buf: &[u8]) -> Option<TwccFeedbackDatagram>
         delivered_kbps: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
         highest_transport_seq: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
         rtt_us: hdr.capture_ts_us,
+        decode_p50_us: u32::from(hdr.parity_shards) * 100,
+        render_p50_us: u32::from(hdr.fec_group_id) * 100,
     })
 }
 
@@ -718,6 +772,17 @@ mod tests {
             Some((512, 2, 12345, 54321, 999))
         );
 
+        let wheel = encode_mouse_wheel_datagram(7, 42, -120, 240, 88_123);
+        assert_eq!(
+            decode_mouse_wheel_datagram(&wheel),
+            Some((7, 42, -120, 240, 88_123))
+        );
+
+        let pong = encode_media_pong(5, 2, 777);
+        let hdr_pong = MediaDatagramHeader::decode(&pong).unwrap();
+        assert_eq!(hdr_pong.packet_type(), Some(MediaDatagramType::MediaPong));
+        assert_eq!(hdr_pong.session_epoch, 5);
+
         let nack = FastNackDatagram {
             session_epoch: 7,
             frame_id: 88,
@@ -738,6 +803,8 @@ mod tests {
             delivered_kbps: 24_500,
             highest_transport_seq: 42_000,
             rtt_us: 19_200,
+            decode_p50_us: 14_300,
+            render_p50_us: 700,
         };
         assert_eq!(
             decode_twcc_feedback_datagram(&encode_twcc_feedback_datagram(fb)),

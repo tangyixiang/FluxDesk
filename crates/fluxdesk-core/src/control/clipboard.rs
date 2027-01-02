@@ -471,8 +471,14 @@ pub fn spawn_clipboard_watcher_controlled(
                     continue;
                 }
                 if !was_enabled {
-                    was_enabled = true;
-                    last_win_seq = None;
+                    // Seed current Windows clipboard sequence number as baseline so pre-existing
+                    // clipboard content is never auto-synced unsolicited on connect.
+                    let seq = windows_clipboard_sequence_number();
+                    if seq != 0 {
+                        was_enabled = true;
+                        last_win_seq = Some(seq);
+                    }
+                    continue;
                 }
 
                 let origin = origin_device_id.clone();
@@ -522,10 +528,30 @@ pub fn spawn_clipboard_watcher_controlled(
         let mut ticker = tokio::time::interval(Duration::from_millis(600));
         let mut last_file_meta_sig: Option<String> = None;
         let mut last_win_seq: Option<u32> = None;
+        let mut was_enabled = false;
         loop {
             ticker.tick().await;
             if !enabled.load(Ordering::Relaxed) {
+                was_enabled = false;
                 last_win_seq = None;
+                continue;
+            }
+            if !was_enabled {
+                // Seed current OS clipboard state as baseline on session start / re-enable so
+                // pre-existing clipboard files or text are never auto-synced unsolicited.
+                if let Ok((base_hash, base_meta)) =
+                    tokio::task::spawn_blocking(capture_clipboard_baseline).await
+                {
+                    was_enabled = true;
+                    last_file_meta_sig = base_meta;
+                    if let Some(sha) = base_hash {
+                        if let Ok(mut g) = shared_hash.lock() {
+                            if g.is_none() {
+                                *g = Some(sha);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let origin = origin_device_id.clone();
@@ -559,6 +585,29 @@ pub fn spawn_clipboard_watcher_controlled(
             }
         }
     })
+}
+
+/// Capture the current OS clipboard identity as a baseline on non-Windows hosts without reading
+/// file contents or encoding PNGs, so pre-existing clipboard items are never auto-synced on connect.
+#[cfg(not(target_os = "windows"))]
+fn capture_clipboard_baseline() -> (Option<String>, Option<String>) {
+    let Ok(mut cb) = arboard::Clipboard::new() else {
+        return (None, None);
+    };
+    if let Ok(file_paths) = cb.get().file_list() {
+        if !file_paths.is_empty() {
+            return (None, Some(compute_file_list_meta_sig(&file_paths)));
+        }
+    }
+    if let Ok(content) = cb.get_text() {
+        return (Some(hex::encode(Sha256::digest(content.as_bytes()))), None);
+    }
+    if let Ok(img) = cb.get_image() {
+        if img.width > 0 && img.height > 0 && img.bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+            return (Some(hex::encode(Sha256::digest(img.bytes.as_ref()))), None);
+        }
+    }
+    (None, None)
 }
 
 fn read_clipboard_payload(

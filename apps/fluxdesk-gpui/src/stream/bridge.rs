@@ -27,6 +27,7 @@ pub struct ActiveStreamMeta {
     pub remote_privacy_supported: bool,
     pub remote_display_match_supported: bool,
     pub supports_yuv444: bool,
+    pub supports_hw_yuv444: bool,
     pub game_mode: bool,
     pub scale_mode: VideoScaleMode,
     // 临时关闭文字锐利增强选项
@@ -639,6 +640,7 @@ mod tests {
             remote_privacy_supported: false,
             remote_display_match_supported: false,
             supports_yuv444: false,
+            supports_hw_yuv444: false,
             game_mode: false,
             scale_mode: VideoScaleMode::Contain,
             // 临时关闭文字锐利增强选项

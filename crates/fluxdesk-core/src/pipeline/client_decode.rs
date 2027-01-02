@@ -18,6 +18,7 @@ use super::{CONSECUTIVE_ERROR_FALLBACK_THRESHOLD, smooth_rtt_ms};
 pub(super) fn spawn_client_decode_worker(
     route: RouteKind,
     shared_rtt_us: Arc<AtomicU32>,
+    shared_decode_us: Arc<AtomicU32>,
     decode_hud: Arc<Mutex<LiveStreamHudStats>>,
     decode_frame_sink: DecodedFrameSink,
     decoder_factory: DecoderFactory,
@@ -61,11 +62,18 @@ pub(super) fn spawn_client_decode_worker(
                         *consecutive_decode_errors = 0;
                         *last_decoded_frame_id = Some(frame_id);
                         let dec_us = t0.elapsed().as_micros() as u32;
+                        let prev_dec = shared_decode_us.load(Ordering::Relaxed);
+                        let smoothed_dec_us = if prev_dec == 0 {
+                            dec_us
+                        } else {
+                            ((u64::from(prev_dec) * 3 + u64::from(dec_us)) / 4) as u32
+                        };
+                        shared_decode_us.store(smoothed_dec_us, Ordering::Relaxed);
                         if let Ok(mut hud) = decode_hud.lock() {
                             if hud.route.is_none() {
                                 hud.route = Some(route);
                             }
-                            hud.local_decode_us = dec_us;
+                            hud.local_decode_us = smoothed_dec_us;
                             let sample = (shared_rtt_us.load(Ordering::Relaxed) as f32) / 1000.0;
                             hud.stats.rtt_ms = smooth_rtt_ms(hud.stats.rtt_ms, sample);
                         }
@@ -173,6 +181,7 @@ pub(super) fn spawn_client_decode_worker(
                     Ok(ClientDecodeCmd::Reconfig { epoch, profile }) => {
                         // Strict synchronous teardown before instantiating new decoder.
                         decoder = None;
+                        shared_decode_us.store(0, Ordering::Relaxed);
                         worker_epoch = epoch;
                         worker_tier = profile.tier_index;
                         awaiting_keyframe = true;

@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
-use fluxdesk_media::{AbrController, AbrDecision, min_bitrate_for_route};
-use fluxdesk_proto::{MediaBackend, StreamProfile};
+use fluxdesk_media::{
+    AbrController, AbrDecision, compute_fec_overhead_ratio, min_bitrate_for_route,
+    video_bitrate_for_wire_budget,
+};
+use fluxdesk_proto::{MediaBackend, StreamProfile, StreamQualityMode};
 
 use crate::transport::RouteKind;
 
@@ -13,17 +16,55 @@ pub(super) enum HostAbrAction {
     Resolution { width: u32, height: u32, fps: u16, bitrate_kbps: u32 },
 }
 
+/// Resolve discrete even-aligned resolution rungs (`100 -> 67 -> 50`) without shrinking below 720p.
+pub(super) fn resolve_scaled_dimensions(base_w: u32, base_h: u32, scale_pct: u8) -> (u32, u32) {
+    if scale_pct >= 100 {
+        return (base_w, base_h);
+    }
+    if scale_pct >= 60 {
+        if base_w == 3840 && base_h == 2160 {
+            return (2560, 1440);
+        }
+        if base_w == 2560 && base_h == 1440 {
+            return (1920, 1080);
+        }
+        let w = ((base_w * 2 / 3) & !1).clamp(1280.min(base_w), base_w);
+        let h = ((base_h * 2 / 3) & !1).clamp(720.min(base_h), base_h);
+        return (w, h);
+    }
+    if base_w == 3840 && base_h == 2160 {
+        return (1920, 1080);
+    }
+    if base_w == 2560 && base_h == 1440 {
+        return (1280, 720);
+    }
+    let w = ((base_w / 2) & !1).clamp(1280.min(base_w), base_w);
+    let h = ((base_h / 2) & !1).clamp(720.min(base_h), base_h);
+    (w, h)
+}
+
 pub(super) struct HostAbrState {
     pub(super) abr: AbrController,
     pub(super) last_decision: AbrDecision,
     base_width: u32,
     base_height: u32,
+    quality_mode: StreamQualityMode,
+    active_scale_pct: u8,
+    client_decode_ms_ema: f32,
+    client_render_ms_ema: f32,
+    decode_pressure_since: Option<Instant>,
+    net_pressure_since: Option<Instant>,
+    scale_recover_since: Option<Instant>,
+    last_res_change_at: Instant,
     epoch_started_at: Instant,
     is_lan_direct: bool,
+    is_direct_p2p: bool,
+    clean_direct_since: Option<Instant>,
     is_mobile_peer: bool,
     baseline_rtt_ms: Option<f32>,
     rtt_inflated_since: Option<Instant>,
     consecutive_rtt_inflated: u8,
+    smoothed_fec_loss: f32,
     pub(super) last_feedback_at: Instant,
     applied_enc_bitrate_kbps: u32,
     last_enc_rate_update_at: Instant,
@@ -42,6 +83,7 @@ impl HostAbrState {
         now: Instant,
     ) -> Self {
         let is_lan_direct = matches!(route, RouteKind::LanDirect);
+        let is_direct_p2p = matches!(route, RouteKind::DirectUdpP2p);
         let is_mobile_peer = matches!(
             profile.client_backend,
             MediaBackend::AndroidMediacodec | MediaBackend::IosVt
@@ -61,12 +103,23 @@ impl HostAbrState {
             last_decision,
             base_width: profile.encode_width,
             base_height: profile.encode_height,
+            quality_mode: StreamQualityMode::Auto,
+            active_scale_pct: 100,
+            client_decode_ms_ema: 0.0,
+            client_render_ms_ema: 0.0,
+            decode_pressure_since: None,
+            net_pressure_since: None,
+            scale_recover_since: None,
+            last_res_change_at: now,
             epoch_started_at: now,
             is_lan_direct,
+            is_direct_p2p,
+            clean_direct_since: None,
             is_mobile_peer,
             baseline_rtt_ms: None,
             rtt_inflated_since: None,
             consecutive_rtt_inflated: 0,
+            smoothed_fec_loss: 0.0,
             last_feedback_at: now,
             applied_enc_bitrate_kbps: last_decision.bitrate_kbps,
             last_enc_rate_update_at: now,
@@ -77,6 +130,33 @@ impl HostAbrState {
         self.is_mobile_peer = is_mobile_peer;
     }
 
+    pub(super) fn set_quality_mode(
+        &mut self,
+        mode: StreamQualityMode,
+        now: Instant,
+    ) -> Option<HostAbrAction> {
+        self.quality_mode = mode;
+        self.decode_pressure_since = None;
+        self.net_pressure_since = None;
+        self.scale_recover_since = None;
+        if mode == StreamQualityMode::Sharp && self.active_scale_pct < 100 {
+            self.active_scale_pct = 100;
+            self.last_res_change_at = now;
+            return Some(HostAbrAction::Resolution {
+                width: self.base_width,
+                height: self.base_height,
+                fps: self.last_decision.fps,
+                bitrate_kbps: self.last_decision.bitrate_kbps,
+            });
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_scale_pct(&self) -> u8 {
+        self.active_scale_pct
+    }
+
     pub(super) fn on_direct_udp_promoted(
         &mut self,
         lan_direct: bool,
@@ -84,6 +164,8 @@ impl HostAbrState {
         now: Instant,
     ) -> u32 {
         self.set_lan_direct(lan_direct);
+        self.is_direct_p2p = !lan_direct;
+        self.clean_direct_since = None;
         let direct_floor = min_bitrate_for_route(
             self.base_width,
             self.base_height,
@@ -100,8 +182,15 @@ impl HostAbrState {
         self.baseline_rtt_ms = None;
         self.rtt_inflated_since = None;
         self.consecutive_rtt_inflated = 0;
+        self.smoothed_fec_loss = 0.0;
         self.last_feedback_at = now;
         self.last_decision.bitrate_kbps
+    }
+
+    pub(super) fn on_direct_udp_reverted(&mut self) {
+        self.set_lan_direct(false);
+        self.is_direct_p2p = false;
+        self.clean_direct_since = None;
     }
 
     pub(super) fn set_lan_direct(&mut self, lan_direct: bool) {
@@ -143,12 +232,40 @@ impl HostAbrState {
         self.last_decision = self.abr.current();
         self.base_width = profile.encode_width;
         self.base_height = profile.encode_height;
+        self.active_scale_pct = 100;
+        self.client_decode_ms_ema = 0.0;
+        self.client_render_ms_ema = 0.0;
+        self.decode_pressure_since = None;
+        self.net_pressure_since = None;
+        self.scale_recover_since = None;
+        self.last_res_change_at = now;
         self.epoch_started_at = now;
         self.rtt_inflated_since = None;
         self.consecutive_rtt_inflated = 0;
+        self.clean_direct_since = None;
+        self.smoothed_fec_loss = 0.0;
         self.last_feedback_at = now;
         self.applied_enc_bitrate_kbps = profile.bitrate_kbps;
         self.last_enc_rate_update_at = now;
+    }
+
+    /// Compute the smoothed FEC overhead ratio (`0.0..=0.50`) used to conserve total wire
+    /// bandwidth (`enc_bitrate_kbps * (1 + fec_ratio) <= wire_budget_kbps`).
+    pub(super) fn budget_fec_overhead_ratio(&self, is_wan: bool, rtt_ms: f32) -> f32 {
+        compute_fec_overhead_ratio(false, self.smoothed_fec_loss, is_wan, rtt_ms)
+    }
+
+    /// Compute the encoder bitrate target corresponding to `wire_budget_kbps` after reserving
+    /// active FEC parity overhead so encoded video + FEC stays within the pacer budget.
+    pub(super) fn encoder_bitrate_for_wire_budget(
+        &self,
+        wire_budget_kbps: u32,
+        is_wan: bool,
+        rtt_ms: f32,
+    ) -> u32 {
+        let fec_ratio = self.budget_fec_overhead_ratio(is_wan, rtt_ms);
+        let enc_floor = min_bitrate_for_route(self.base_width, self.base_height, !is_wan) / 2;
+        video_bitrate_for_wire_budget(wire_budget_kbps, fec_ratio, enc_floor.max(1_500))
     }
 
     pub(super) fn note_encoder_recreated(&mut self, bitrate_kbps: u32, now: Instant) {
@@ -161,8 +278,7 @@ impl HostAbrState {
         self.abr.force_backoff_bitrate(clamped_kbps, now);
         self.last_decision.bitrate_kbps = self.abr.current().bitrate_kbps;
         self.epoch_started_at = now;
-        self.applied_enc_bitrate_kbps = self.last_decision.bitrate_kbps;
-        self.last_enc_rate_update_at = now;
+        self.clean_direct_since = None;
     }
 
     pub(super) fn should_update_encoder_rate(&self, target_kbps: u32, now: Instant) -> bool {
@@ -271,8 +387,58 @@ impl HostAbrState {
         manual_override: bool,
         now: Instant,
     ) -> Option<HostAbrAction> {
+        self.on_feedback_with_telemetry(
+            loss_rate_pct,
+            delay_gradient_us,
+            delivered_kbps,
+            rtt_ms,
+            0,
+            0,
+            manual_override,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_feedback_with_telemetry(
+        &mut self,
+        loss_rate_pct: f32,
+        delay_gradient_us: i32,
+        delivered_kbps: u32,
+        rtt_ms: f32,
+        client_decode_us: u32,
+        client_render_us: u32,
+        manual_override: bool,
+        now: Instant,
+    ) -> Option<HostAbrAction> {
         self.last_feedback_at = now;
+        if client_decode_us > 0 {
+            let sample = (client_decode_us as f32) / 1000.0;
+            self.client_decode_ms_ema = if self.client_decode_ms_ema <= 0.0 {
+                sample
+            } else {
+                self.client_decode_ms_ema * 0.65 + sample * 0.35
+            };
+        }
+        if client_render_us > 0 {
+            let sample = (client_render_us as f32) / 1000.0;
+            self.client_render_ms_ema = if self.client_render_ms_ema <= 0.0 {
+                sample
+            } else {
+                self.client_render_ms_ema * 0.65 + sample * 0.35
+            };
+        }
         let loss_ratio = (loss_rate_pct / 100.0).clamp(0.0, 1.0);
+        // Smooth loss for FEC-vs-video budget partitioning so a single 200ms burst blackhole
+        // does not thrash encoder rate, while sustained loss quickly reserves FEC headroom.
+        self.smoothed_fec_loss = if loss_ratio > self.smoothed_fec_loss {
+            self.smoothed_fec_loss * 0.5 + loss_ratio * 0.5
+        } else if loss_ratio < 0.01 {
+            let decayed = self.smoothed_fec_loss * 0.65;
+            if decayed < 0.005 { 0.0 } else { decayed }
+        } else {
+            self.smoothed_fec_loss * 0.8 + loss_ratio * 0.2
+        };
         let (base_rtt, rtt_inflated, rtt_severe) = self.update_rtt_baseline(rtt_ms);
         let sustained_rtt_inflated = if rtt_inflated {
             self.consecutive_rtt_inflated = self.consecutive_rtt_inflated.saturating_add(1);
@@ -303,20 +469,159 @@ impl HostAbrState {
             return None;
         }
 
-        // If a session started on a conservative relay ceiling (e.g. 8 Mbps) and later
-        // hot-upgraded to low-RTT direct P2P (<= 12 ms), lift the ABR ceiling so rapid 2K
-        // scrolling has sufficient bitrate headroom instead of stalling hardware encoders.
-        if !self.is_lan_direct
-            && !manual_override
-            && rtt_ms > 0.0
-            && base_rtt <= 12.0
-            && !rtt_inflated
-            && loss_ratio < 0.01
-        {
-            let pixels = u64::from(self.base_width) * u64::from(self.base_height);
-            let direct_ceiling = if pixels >= 2560 * 1440 { 20_000 } else { 12_000 };
-            if self.abr.max_bitrate_kbps() < direct_ceiling {
-                self.abr.set_max_bitrate_kbps(direct_ceiling);
+        // On a verified direct UDP P2P link, qualify higher bitrate headroom from sustained clean
+        // delivery (< 0.5% loss, no RTT inflation, base_rtt <= 60ms for >= 3s) rather than a
+        // hardcoded 12ms RTT gate that locked out healthy 13-40ms residential broadband links.
+        if self.is_direct_p2p && !self.is_lan_direct && !manual_override {
+            if rtt_ms > 0.0 && base_rtt <= 60.0 && !rtt_inflated && loss_ratio < 0.005 {
+                let clean_start = *self.clean_direct_since.get_or_insert(now);
+                if now.saturating_duration_since(clean_start) >= Duration::from_secs(3) {
+                    let pixels = u64::from(self.base_width) * u64::from(self.base_height);
+                    let direct_ceiling = if pixels >= 3840 * 2160 {
+                        28_000
+                    } else if pixels >= 2560 * 1440 {
+                        20_000
+                    } else {
+                        12_000
+                    };
+                    if self.abr.max_bitrate_kbps() < direct_ceiling {
+                        self.abr.set_max_bitrate_kbps(direct_ceiling);
+                    }
+                }
+            } else if loss_ratio >= 0.02 || rtt_inflated {
+                self.clean_direct_since = None;
+            }
+        }
+
+        // Stage C: closed-loop dynamic resolution solver balancing client decode/render pressure
+        // and network BPP headroom under Auto / Smooth strategies (Sharp locks native resolution).
+        if !manual_override && self.quality_mode != StreamQualityMode::Sharp {
+            let frame_budget_ms = 1000.0 / f32::from(self.last_decision.fps.max(30));
+            let decode_thresh = if self.quality_mode == StreamQualityMode::Smooth {
+                frame_budget_ms * 0.60
+            } else {
+                frame_budget_ms * 0.72
+            };
+            let decode_overloaded = self.client_decode_ms_ema > decode_thresh
+                || (self.client_decode_ms_ema + self.client_render_ms_ema)
+                    > frame_budget_ms * 0.90;
+
+            let base_pixels = u64::from(self.base_width) * u64::from(self.base_height);
+            let low_bpp_kbps = if base_pixels >= 3840 * 2160 {
+                if self.quality_mode == StreamQualityMode::Smooth {
+                    10_000
+                } else {
+                    7_500
+                }
+            } else if base_pixels >= 2560 * 1440 {
+                if self.quality_mode == StreamQualityMode::Smooth {
+                    6_000
+                } else {
+                    4_500
+                }
+            } else {
+                0
+            };
+            let net_squeezed = low_bpp_kbps > 0
+                && self.last_decision.bitrate_kbps <= low_bpp_kbps
+                && (loss_ratio >= 0.04 || sustained_rtt_inflated);
+
+            let decode_hold = if self.quality_mode == StreamQualityMode::Smooth {
+                Duration::from_millis(1_000)
+            } else {
+                Duration::from_millis(1_500)
+            };
+            let net_hold = if self.quality_mode == StreamQualityMode::Smooth {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(3)
+            };
+
+            let decode_triggered = if decode_overloaded {
+                let since = *self.decode_pressure_since.get_or_insert(now);
+                self.scale_recover_since = None;
+                now.saturating_duration_since(since) >= decode_hold
+            } else {
+                self.decode_pressure_since = None;
+                false
+            };
+            let net_triggered = if net_squeezed {
+                let since = *self.net_pressure_since.get_or_insert(now);
+                self.scale_recover_since = None;
+                now.saturating_duration_since(since) >= net_hold
+            } else {
+                self.net_pressure_since = None;
+                false
+            };
+
+            if (decode_triggered || net_triggered)
+                && self.active_scale_pct > 50
+                && now.saturating_duration_since(self.last_res_change_at) >= Duration::from_secs(4)
+            {
+                let next_scale = if self.active_scale_pct > 67 { 67 } else { 50 };
+                let cur_dims =
+                    resolve_scaled_dimensions(self.base_width, self.base_height, self.active_scale_pct);
+                let next_dims =
+                    resolve_scaled_dimensions(self.base_width, self.base_height, next_scale);
+                if next_dims != cur_dims {
+                    self.active_scale_pct = next_scale;
+                    self.last_res_change_at = now;
+                    self.decode_pressure_since = None;
+                    self.net_pressure_since = None;
+                    self.scale_recover_since = None;
+                    return Some(HostAbrAction::Resolution {
+                        width: next_dims.0,
+                        height: next_dims.1,
+                        fps: self.last_decision.fps,
+                        bitrate_kbps: self.last_decision.bitrate_kbps,
+                    });
+                }
+            }
+
+            if self.active_scale_pct < 100
+                && !decode_overloaded
+                && !net_squeezed
+                && loss_ratio < 0.01
+                && !sustained_rtt_inflated
+            {
+                let next_scale = if self.active_scale_pct < 67 { 67 } else { 100 };
+                let decode_has_headroom = self.client_decode_ms_ema <= frame_budget_ms * 0.40;
+                let recover_kbps = if next_scale == 100 && base_pixels >= 3840 * 2160 {
+                    12_000
+                } else if next_scale >= 67 && base_pixels >= 2560 * 1440 {
+                    8_000
+                } else {
+                    5_000
+                };
+                let recover_hold = if self.quality_mode == StreamQualityMode::Smooth {
+                    Duration::from_secs(12)
+                } else {
+                    Duration::from_secs(8)
+                };
+                if decode_has_headroom && self.last_decision.bitrate_kbps >= recover_kbps {
+                    let since = *self.scale_recover_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= recover_hold
+                        && now.saturating_duration_since(self.last_res_change_at)
+                            >= Duration::from_secs(8)
+                    {
+                        self.active_scale_pct = next_scale;
+                        self.last_res_change_at = now;
+                        self.scale_recover_since = None;
+                        let next_dims = resolve_scaled_dimensions(
+                            self.base_width,
+                            self.base_height,
+                            next_scale,
+                        );
+                        return Some(HostAbrAction::Resolution {
+                            width: next_dims.0,
+                            height: next_dims.1,
+                            fps: self.last_decision.fps,
+                            bitrate_kbps: self.last_decision.bitrate_kbps,
+                        });
+                    }
+                } else {
+                    self.scale_recover_since = None;
+                }
             }
         }
 

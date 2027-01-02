@@ -3,10 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fluxdesk_core::{
-    LiveStreamHudStats, RouteKind, StreamPhase, StreamUiState, VideoScaleMode, backend_cli_name,
-    gpui_key_to_hid_usage,
+    HudMode, LiveStreamHudStats, RouteKind, StreamPhase, StreamUiState, VideoScaleMode,
+    backend_cli_name, gpui_key_to_hid_usage,
 };
-use fluxdesk_proto::{ControlMessage, DisplayInfo, InputEvent, MediaBackend, OsKind, VideoCodec};
+use fluxdesk_proto::{
+    ControlMessage, DisplayInfo, InputEvent, MediaBackend, OsKind, StreamQualityMode, VideoCodec,
+};
 use gpui::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::warn;
@@ -23,9 +25,8 @@ use super::video_renderer::NativeVideoRenderer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlTab {
-    Display,
-    Input,
-    More,
+    Quality,
+    Control,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,16 +47,21 @@ struct OrbDragState {
 }
 
 const ORB_SIZE: f32 = 36.0;
-const ORB_TUCK_OFFSET: f32 = 14.0;
+const ORB_TUCK_OFFSET: f32 = 10.0;
 const ORB_IDLE_TUCK_MS: u64 = 2500;
-const PANEL_WIDTH: f32 = 308.0;
-const QUALITY_PRESETS: &[(&str, u16, u32)] = &[
-    ("流畅", 30, 10_000),
-    ("高清", 60, 20_000),
-    ("超清", 60, 40_000),
-    ("原画", 120, 60_000),
-];
-const BITRATE_OPTIONS_MBPS: &[u32] = &[8, 15, 25, 40, 60, 80];
+const PANEL_WIDTH: f32 = 300.0;
+const BITRATE_OPTIONS_MBPS: &[u32] = &[10, 20, 40, 60];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HudFingerprint {
+    rtt_ms: u32,
+    frm_tenths: u32,
+    fps: u16,
+    bitrate_100kbps: u32,
+    loss_tenths: u32,
+    fec_pct: u32,
+    route_code: u8,
+}
 
 /// Transparent GPUI interactive overlay composited above the native video layer.
 pub struct StreamViewport {
@@ -65,6 +71,9 @@ pub struct StreamViewport {
     meta: ActiveStreamMeta,
     desired_fps: u16,
     desired_bitrate_kbps: u32,
+    quality_mode: StreamQualityMode,
+    manual_bitrate_override: bool,
+    adv_open: bool,
     focus_handle: FocusHandle,
     attachment: Option<StreamInputAttachment>,
     #[cfg(target_os = "macos")]
@@ -77,7 +86,7 @@ pub struct StreamViewport {
     orb_tucked: bool,
     orb_last_active: Instant,
     orb_drag: Option<OrbDragState>,
-    show_hud: bool,
+    hud_mode: HudMode,
     is_fullscreen: bool,
     game_mode: bool,
     scale_mode: VideoScaleMode,
@@ -98,7 +107,7 @@ pub struct StreamViewport {
     suppressed_hotkey_hid: Option<u16>,
     last_modifiers: Modifiers,
     remote_buttons_down: u8,
-    last_hud_fingerprint: (u32, u32, u16, u8),
+    last_hud_fingerprint: HudFingerprint,
     hud: LiveStreamHudStats,
     last_ui_fingerprint: UiFingerprint,
     ui_state: StreamUiState,
@@ -140,11 +149,36 @@ const STANDARD_RES_PRESETS: &[(u32, u32, &str)] = &[
     (1280, 720, "720p"),
 ];
 const SCALE_OPTIONS: &[(&str, VideoScaleMode)] = &[
-    ("适应窗口", VideoScaleMode::Contain),
-    ("1:1 原始像素", VideoScaleMode::Original),
-    ("铺满画面", VideoScaleMode::Cover),
-    ("拉伸", VideoScaleMode::Stretch),
+    ("适应", VideoScaleMode::Contain),
+    ("1:1", VideoScaleMode::Original),
+    ("铺满", VideoScaleMode::Cover),
 ];
+
+fn backend_short_name(b: MediaBackend) -> &'static str {
+    match b {
+        MediaBackend::FfmpegNvenc => "NVENC",
+        MediaBackend::FfmpegAmf => "AMF",
+        MediaBackend::FfmpegQsv => "QSV",
+        MediaBackend::FfmpegMf => "MF",
+        MediaBackend::FfmpegOpenH264 => "OpenH264",
+        MediaBackend::FfmpegVpx => "VP9",
+        MediaBackend::FfmpegD3d11va => "D3D11VA",
+        MediaBackend::FfmpegSw => "SW",
+        MediaBackend::MacosVt => "VT",
+        MediaBackend::AndroidMediacodec => "MediaCodec",
+        MediaBackend::IosVt => "VT",
+    }
+}
+
+fn short_res_tag(w: u32, h: u32) -> String {
+    match (w, h) {
+        (3840, 2160) => "4K".to_string(),
+        (2560, 1440) => "2K".to_string(),
+        (1920, 1080) => "1080p".to_string(),
+        (1280, 720) => "720p".to_string(),
+        _ => format!("{w}x{h}"),
+    }
+}
 
 fn ui_fingerprint(st: &StreamUiState, overlay_visible: bool) -> UiFingerprint {
     let phase = match st.phase {
@@ -237,7 +271,7 @@ fn format_diagnostic_report(meta: &ActiveStreamMeta, st: &StreamUiState) -> Stri
     )
 }
 
-fn hud_fingerprint(hud: &LiveStreamHudStats) -> (u32, u32, u16, u8) {
+fn hud_fingerprint(hud: &LiveStreamHudStats) -> HudFingerprint {
     let route_code = match hud.route {
         Some(RouteKind::LanDirect) => 1,
         Some(RouteKind::DirectUdpP2p) => 2,
@@ -245,12 +279,30 @@ fn hud_fingerprint(hud: &LiveStreamHudStats) -> (u32, u32, u16, u8) {
         Some(RouteKind::EasyTierRelay) => 4,
         Some(RouteKind::Offline) | None => 0,
     };
-    (
-        hud.stats.rtt_ms.round().max(0.0) as u32,
-        hud.stats.bitrate_kbps / 100,
-        hud.stats.fps,
+    let dec_us = if hud.local_decode_us > 0 {
+        hud.local_decode_us
+    } else {
+        hud.stats.decode_p50_us
+    };
+    let ren_us = if hud.local_render_us > 0 {
+        hud.local_render_us
+    } else {
+        hud.stats.render_p50_us
+    };
+    let frm_ms = (hud.stats.capture_p50_us
+        .saturating_add(hud.stats.encode_p50_us)
+        .saturating_add(dec_us)
+        .saturating_add(ren_us)) as f32
+        / 1000.0;
+    HudFingerprint {
+        rtt_ms: hud.stats.rtt_ms.round().max(0.0) as u32,
+        frm_tenths: (frm_ms * 10.0).round().max(0.0) as u32,
+        fps: hud.stats.fps,
+        bitrate_100kbps: hud.stats.bitrate_kbps / 100,
+        loss_tenths: (hud.stats.loss_rate_pct * 10.0).round().max(0.0) as u32,
+        fec_pct: hud.stats.fec_overhead_pct.round().max(0.0) as u32,
         route_code,
-    )
+    }
 }
 
 impl StreamViewport {
@@ -449,7 +501,7 @@ impl StreamViewport {
                             should_notify = true;
                         }
                     }
-                    if view.show_hud || view.panel_open {
+                    if view.hud_mode != HudMode::Off || view.panel_open {
                         if let Some(hud) = view.bridge.snapshot_hud() {
                             let fp = hud_fingerprint(&hud);
                             if fp != view.last_hud_fingerprint {
@@ -502,23 +554,29 @@ impl StreamViewport {
         let clipboard_sync = meta.clipboard_enabled.load(Ordering::Relaxed);
         let manual_pointer_lock = bridge.pointer_lock_manual.load(Ordering::Relaxed);
         let intercept_shortcuts = bridge.intercept_shortcuts.load(Ordering::Relaxed);
-        let (match_client_resolution, selected_native_res, preset_display_id) = backend
-            .snapshot
-            .lock()
-            .ok()
-            .map(|s| {
-                let p = s
-                    .config
-                    .device_presets
-                    .get(&meta.device.device_id)
-                    .unwrap_or(&s.config.stream_defaults);
-                (
-                    meta.remote_display_match_supported && p.match_client_resolution,
-                    p.width.is_none() || p.height.is_none(),
-                    p.display_id.clone(),
-                )
-            })
-            .unwrap_or((false, true, None));
+        let (match_client_resolution, selected_native_res, preset_display_id, quality_mode, hud_mode) =
+            backend
+                .snapshot
+                .lock()
+                .ok()
+                .map(|s| {
+                    let p = s
+                        .config
+                        .device_presets
+                        .get(&meta.device.device_id)
+                        .unwrap_or(&s.config.stream_defaults);
+                    (
+                        meta.remote_display_match_supported && p.match_client_resolution,
+                        p.width.is_none() || p.height.is_none(),
+                        p.display_id.clone(),
+                        p.quality_mode,
+                        s.config.hud_mode,
+                    )
+                })
+                .unwrap_or((false, true, None, StreamQualityMode::Auto, HudMode::Off));
+        if quality_mode != StreamQualityMode::Auto {
+            bridge.send_control_cmd(ControlMessage::SetQualityMode { mode: quality_mode });
+        }
 
         let displays = meta.remote_displays.clone();
         let active_display_id = preset_display_id.or_else(|| {
@@ -543,19 +601,22 @@ impl StreamViewport {
             meta,
             desired_fps,
             desired_bitrate_kbps,
+            quality_mode,
+            manual_bitrate_override: false,
+            adv_open: false,
             focus_handle: cx.focus_handle(),
             attachment,
             #[cfg(target_os = "macos")]
             macos_attachment,
             panel_open: false,
-            active_tab: ControlTab::Display,
+            active_tab: ControlTab::Quality,
             orb_edge: OrbDockEdge::Right,
             orb_ratio: 0.22,
             orb_hovered: false,
             orb_tucked: false,
             orb_last_active: Instant::now(),
             orb_drag: None,
-            show_hud: false,
+            hud_mode,
             is_fullscreen: window.is_fullscreen(),
             game_mode,
             scale_mode,
@@ -576,7 +637,7 @@ impl StreamViewport {
             suppressed_hotkey_hid: None,
             last_modifiers: Modifiers::default(),
             remote_buttons_down: 0,
-            last_hud_fingerprint: (0, 0, 0, 0),
+            last_hud_fingerprint: HudFingerprint::default(),
             hud: LiveStreamHudStats::default(),
             last_ui_fingerprint: initial_ui_fp,
             ui_state: initial_ui_state,
@@ -639,20 +700,55 @@ impl StreamViewport {
         }
     }
 
+    fn is_cross_mac_win(&self) -> bool {
+        matches!(
+            (OsKind::current(), self.meta.remote_os),
+            (OsKind::MacOs, OsKind::Windows) | (OsKind::Windows, OsKind::MacOs)
+        )
+    }
+
     fn estimated_panel_height(&self) -> f32 {
         match self.active_tab {
-            ControlTab::Display => {
+            ControlTab::Quality => {
                 let extra_disp = if self.remote_displays().len() > 1
                     || self.supports_remote_virtual_display()
                 {
-                    58.0
+                    56.0
                 } else {
                     0.0
                 };
-                348.0 + extra_disp
+                let extra_adv = if self.adv_open {
+                    let yuv_h = if self.meta.supports_yuv444 || self.meta.negotiated.yuv444 {
+                        30.0
+                    } else {
+                        0.0
+                    };
+                    let srgb_h = if cfg!(target_os = "macos") { 30.0 } else { 0.0 };
+                    124.0 + yuv_h + srgb_h
+                } else {
+                    0.0
+                };
+                404.0 + extra_disp + extra_adv
             }
-            ControlTab::Input => 256.0,
-            ControlTab::More => 236.0,
+            ControlTab::Control => {
+                let win_keys = if self.meta.remote_os == OsKind::Windows {
+                    90.0
+                } else {
+                    0.0
+                };
+                let privacy_h = if self.meta.remote_privacy_supported {
+                    30.0
+                } else {
+                    0.0
+                };
+                let cmd_ctrl_h = if self.is_cross_mac_win() { 30.0 } else { 0.0 };
+                let perm_h = if !self.bridge.is_accessibility_tap_active() {
+                    24.0
+                } else {
+                    0.0
+                };
+                248.0 + win_keys + privacy_h + cmd_ctrl_h + perm_h
+            }
         }
     }
 
@@ -797,35 +893,32 @@ impl StreamViewport {
         }
     }
 
-    fn apply_quality_preset(&mut self, fps: u16, bitrate_kbps: u32) {
-        let width = if self.selected_native_res {
-            0
-        } else {
-            self.meta.negotiated.encode_width
-        };
-        let height = if self.selected_native_res {
-            0
-        } else {
-            self.meta.negotiated.encode_height
-        };
-        let effective_fps = fps.min(self.active_display_max_fps()).max(15);
-        self.desired_fps = effective_fps;
-        self.desired_bitrate_kbps = bitrate_kbps;
-        self.meta.negotiated.fps = effective_fps;
-        self.meta.negotiated.bitrate_kbps = bitrate_kbps;
+    fn apply_quality_mode(&mut self, mode: StreamQualityMode) {
+        self.quality_mode = mode;
+        self.manual_bitrate_override = false;
         self.bridge
-            .send_control_cmd(ControlMessage::RequestStreamReconfig {
-                width,
-                height,
-                fps: effective_fps,
-                bitrate_kbps,
-            });
-        self.show_notice(format!(
-            "已切换: {}fps · {}Mbps",
-            effective_fps,
-            bitrate_kbps / 1000
-        ));
+            .send_control_cmd(ControlMessage::SetQualityMode { mode });
+        let label = match mode {
+            StreamQualityMode::Auto => "智能均衡",
+            StreamQualityMode::Smooth => "流畅优先",
+            StreamQualityMode::Sharp => "清晰优先",
+        };
+        self.show_notice(format!("自适应策略: {label}"));
         self.persist_device_preset();
+    }
+
+    fn cycle_hud_mode(&mut self) {
+        self.hud_mode = self.hud_mode.next();
+        if self.hud_mode != HudMode::Off {
+            if let Some(hud) = self.bridge.snapshot_hud() {
+                self.last_hud_fingerprint = hud_fingerprint(&hud);
+                self.hud = hud;
+            }
+        }
+        if let Ok(mut cfg) = self.backend.snapshot.lock().map(|s| s.config.clone()) {
+            cfg.hud_mode = self.hud_mode;
+            self.backend.send(BackendCommand::SaveConfig(cfg));
+        }
     }
 
     fn apply_bitrate(&mut self, bitrate_kbps: u32) {
@@ -842,6 +935,7 @@ impl StreamViewport {
         };
         let fps = self.desired_fps.max(15);
         self.desired_bitrate_kbps = clamped;
+        self.manual_bitrate_override = true;
         self.meta.negotiated.bitrate_kbps = clamped;
         self.bridge
             .send_control_cmd(ControlMessage::RequestStreamReconfig {
@@ -850,7 +944,7 @@ impl StreamViewport {
                 fps,
                 bitrate_kbps: clamped,
             });
-        self.show_notice(format!("目标码率已设为 {} Mbps", clamped / 1000));
+        self.show_notice(format!("码率上限: {} Mbps", clamped / 1000));
         self.persist_device_preset();
     }
 
@@ -1062,6 +1156,8 @@ impl StreamViewport {
         preset.srgb_color_space = self.srgb_color_space;
         preset.fullscreen = self.is_fullscreen;
         preset.match_client_resolution = self.match_client_resolution;
+        preset.quality_mode = self.quality_mode;
+        cfg.hud_mode = self.hud_mode;
         cfg.device_presets.insert(device_id, preset);
         self.backend.send(BackendCommand::SaveConfig(cfg));
     }
@@ -1271,13 +1367,7 @@ impl StreamViewport {
                 true
             }
             0x0B => {
-                self.show_hud = !self.show_hud;
-                if self.show_hud {
-                    if let Some(hud) = self.bridge.snapshot_hud() {
-                        self.last_hud_fingerprint = hud_fingerprint(&hud);
-                        self.hud = hud;
-                    }
-                }
+                self.cycle_hud_mode();
                 cx.notify();
                 true
             }
@@ -1378,21 +1468,13 @@ impl StreamViewport {
     fn resolution_options(&self) -> Vec<(String, Option<(u32, u32)>)> {
         let cap_w = self.meta.negotiated.capture_width.max(640);
         let cap_h = self.meta.negotiated.capture_height.max(360);
-        let enc_w = self.meta.negotiated.encode_width.max(640);
-        let enc_h = self.meta.negotiated.encode_height.max(360);
-        let native_label = if self.selected_native_res && (enc_w < cap_w || enc_h < cap_h) {
-            format!("原生 ({cap_w}x{cap_h}→{enc_w}x{enc_h})")
-        } else {
-            format!("原生 ({cap_w}x{cap_h})")
-        };
+        let native_label = format!("原生 {}", short_res_tag(cap_w, cap_h));
         let mut opts = vec![(native_label, None)];
         for &(w, h, label) in STANDARD_RES_PRESETS {
-            // Keep standard 4K/2K/1080p/720p options, skipping presets identical to native
-            // or larger than the host's native display unless virtual display is active.
             if (w == cap_w && h == cap_h) || (w > cap_w && h > cap_h && cap_w < 3840) {
                 continue;
             }
-            opts.push((format!("{label} ({w}x{h})"), Some((w, h))));
+            opts.push((label.to_string(), Some((w, h))));
         }
         opts
     }
@@ -1421,7 +1503,6 @@ impl Render for StreamViewport {
         let cap_ms = self.hud.stats.capture_p50_us as f32 / 1000.0;
         let enc_ms = self.hud.stats.encode_p50_us as f32 / 1000.0;
         let rtt_ms = self.hud.stats.rtt_ms;
-        let one_way_ms = rtt_ms * 0.5;
         let dec_us = if self.hud.local_decode_us > 0 {
             self.hud.local_decode_us
         } else {
@@ -1434,9 +1515,11 @@ impl Render for StreamViewport {
             self.hud.stats.render_p50_us
         };
         let ren_ms = ren_us as f32 / 1000.0;
-        let total_ms = cap_ms + enc_ms + one_way_ms + dec_ms + ren_ms;
+        let frm_ms = cap_ms + enc_ms + dec_ms + ren_ms;
+        let loss_pct = self.hud.stats.loss_rate_pct;
+        let fec_pct = self.hud.stats.fec_overhead_pct;
 
-        let has_telemetry = total_ms > 0.0 || self.hud.stats.fps > 0 || rtt_ms > 0.0;
+        let has_telemetry = frm_ms > 0.0 || self.hud.stats.fps > 0 || rtt_ms > 0.0;
         let fps_display = if self.hud.stats.fps > 0 {
             self.hud.stats.fps
         } else {
@@ -1450,9 +1533,9 @@ impl Render for StreamViewport {
             _ => "直连".to_string(),
         };
         let bar_meta = if has_telemetry {
-            format!("{:.0}ms · {}fps", rtt_ms, fps_display)
+            format!("{:.0}ms · {}fps · loss {:.1}%", rtt_ms, fps_display, loss_pct)
         } else {
-            format!("--ms · {}fps", fps_display)
+            format!("--ms · {}fps · loss --%", fps_display)
         };
         let ((orb_x, orb_y), panel_rect) = self.sync_overlay_rects(window);
 
@@ -1618,15 +1701,22 @@ impl Render for StreamViewport {
             );
         }
 
-        // Magnetic 4-edge floating orb (auto-tucks halfway when idle, pops out on hover/open).
+        // Magnetic 4-edge floating orb (stays clearly discoverable while tucked on edge).
         let orb_opacity = if self.panel_open || self.orb_hovered || self.orb_drag.is_some() {
             1.0
         } else if self.orb_tucked {
-            0.46
+            0.68
         } else {
-            0.84
+            0.90
         };
+        let worst_bad =
+            has_telemetry && (loss_pct >= 5.0 || rtt_ms > 80.0 || frm_ms > 35.0);
+        let worst_warn = has_telemetry
+            && !worst_bad
+            && (loss_pct >= 1.0 || rtt_ms >= 35.0 || frm_ms >= 20.0);
         let status_dot = match self.ui_state.phase {
+            StreamPhase::Streaming if worst_bad => theme::red_text(),
+            StreamPhase::Streaming if worst_warn => theme::amber(),
             StreamPhase::Streaming => theme::green(),
             StreamPhase::Error | StreamPhase::Disconnected => theme::red_text(),
             _ => theme::amber(),
@@ -1722,14 +1812,16 @@ impl Render for StreamViewport {
                 ),
         );
 
-        if let Some([px_x, px_y, px_w, _px_h]) = panel_rect {
+        if let Some([px_x, px_y, px_w, px_h]) = panel_rect {
             root = root.child(self.render_control_panel(
                 px_x,
                 px_y,
                 px_w,
+                px_h,
                 &title,
                 &bar_meta,
                 &route_label,
+                status_dot,
                 cx,
             ));
         }
@@ -1821,54 +1913,20 @@ impl Render for StreamViewport {
             }
         }
 
-        if self.show_hud {
-            let cap_w = self.meta.negotiated.capture_width;
-            let cap_h = self.meta.negotiated.capture_height;
-            let target_mbps = (self.meta.negotiated.bitrate_kbps as f32 / 1000.0).max(1.0);
-            let bitrate_str = if self.hud.stats.bitrate_kbps > 0 {
-                format!(
-                    "{:.1}/{:.0}Mbps",
-                    self.hud.stats.bitrate_kbps as f32 / 1000.0,
-                    target_mbps
-                )
-            } else {
-                format!("--/{:.0}Mbps", target_mbps)
-            };
-            let codec_tag = match self.ui_state.codec {
-                VideoCodec::Hevc => "HEVC",
-                VideoCodec::H264 => "H264",
-                VideoCodec::Vp9 => "VP9",
-            };
-            let rtt_str = if has_telemetry {
-                format!("{:.0}ms", rtt_ms)
-            } else {
-                "--ms".to_string()
-            };
-            let hud_text = format!(
-                "{route_label} · {rtt_str} · {fps_display}fps · {bitrate_str} · {codec_tag} {cap_w}×{cap_h}"
-            );
-            // Click-through single-line mini HUD: never intercepts mouse clicks.
-            let mut hud_box = div()
-                .id("stream-mini-hud")
-                .absolute()
-                .top(px(10.0))
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(99.0))
-                .bg(theme::bg_overlay_pill())
-                .border_1()
-                .border_color(theme::overlay_border())
-                .opacity(0.86)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
-                .child(hud_text);
-            hud_box = if self.orb_edge == OrbDockEdge::Right && self.orb_ratio < 0.15 {
-                hud_box.left(px(12.0))
-            } else {
-                hud_box.right(px(12.0))
-            };
-            root = root.child(hud_box);
+        if self.hud_mode != HudMode::Off {
+            root = root.child(self.render_performance_hud(
+                &route_label,
+                status_dot,
+                has_telemetry,
+                rtt_ms,
+                frm_ms,
+                enc_ms,
+                dec_ms,
+                ren_ms,
+                fps_display,
+                loss_pct,
+                fec_pct,
+            ));
         }
 
         root
@@ -1877,20 +1935,315 @@ impl Render for StreamViewport {
 
 impl StreamViewport {
     #[allow(clippy::too_many_arguments)]
+    fn render_performance_hud(
+        &self,
+        route_label: &str,
+        status_dot: Hsla,
+        has_telemetry: bool,
+        rtt_ms: f32,
+        frm_ms: f32,
+        enc_ms: f32,
+        dec_ms: f32,
+        ren_ms: f32,
+        fps_display: u16,
+        loss_pct: f32,
+        fec_pct: f32,
+    ) -> impl IntoElement {
+        let rtt_color = if !has_telemetry {
+            theme::text_primary()
+        } else if rtt_ms > 80.0 {
+            theme::red_text()
+        } else if rtt_ms >= 35.0 {
+            theme::amber_text()
+        } else {
+            theme::green_text()
+        };
+        let frm_color = if !has_telemetry {
+            theme::text_primary()
+        } else if frm_ms > 35.0 {
+            theme::red_text()
+        } else if frm_ms >= 20.0 {
+            theme::amber_text()
+        } else {
+            theme::green_text()
+        };
+        let loss_color = if !has_telemetry {
+            theme::text_primary()
+        } else if loss_pct >= 5.0 {
+            theme::red_text()
+        } else if loss_pct >= 1.0 {
+            theme::amber_text()
+        } else {
+            theme::green_text()
+        };
+        let target_fps = f32::from(self.desired_fps.max(15));
+        let fps_color = if !has_telemetry {
+            theme::text_primary()
+        } else if f32::from(fps_display) < target_fps * 0.65 {
+            theme::red_text()
+        } else if f32::from(fps_display) < target_fps * 0.88 {
+            theme::amber_text()
+        } else {
+            theme::text_primary()
+        };
+
+        let rtt_val = if has_telemetry {
+            format!("{:.0}", rtt_ms)
+        } else {
+            "--".to_string()
+        };
+        let frm_val = if has_telemetry {
+            if self.hud_mode == HudMode::Detailed {
+                format!("{:.1}", frm_ms)
+            } else {
+                format!("{:.0}", frm_ms)
+            }
+        } else {
+            "--".to_string()
+        };
+        let mbps_val = if self.hud.stats.bitrate_kbps > 0 {
+            format!("{:.1}", self.hud.stats.bitrate_kbps as f32 / 1000.0)
+        } else {
+            "--".to_string()
+        };
+        let target_mbps = (self.meta.negotiated.bitrate_kbps as f32 / 1000.0).max(1.0);
+        let loss_val = if has_telemetry {
+            format!("{:.1}%", loss_pct)
+        } else {
+            "--%".to_string()
+        };
+
+        let sep = || div().text_color(theme::text_muted()).opacity(0.6).child("·");
+
+        let mut hud_wrap = div().id("stream-perf-hud").absolute().top(px(10.0));
+        hud_wrap = if self.orb_edge == OrbDockEdge::Right && self.orb_ratio < 0.16 {
+            hud_wrap.left(px(12.0))
+        } else {
+            hud_wrap.right(px(12.0))
+        };
+
+        if self.hud_mode == HudMode::Compact {
+            return hud_wrap.child(
+                div()
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(99.0))
+                    .bg(theme::bg_overlay_pill())
+                    .border_1()
+                    .border_color(theme::overlay_border())
+                    .opacity(0.92)
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(status_dot))
+                            .child(route_label.to_string()),
+                    )
+                    .child(div().text_color(theme::text_muted()).opacity(0.55).child("|"))
+                    .child(hud_metric_span(rtt_val, "ms", rtt_color))
+                    .child(sep())
+                    .child(hud_metric_span(frm_val, "ms frm", frm_color))
+                    .child(sep())
+                    .child(hud_metric_span(fps_display.to_string(), "FPS", fps_color))
+                    .child(sep())
+                    .child(hud_metric_span(mbps_val, "Mbps", theme::text_primary()))
+                    .child(sep())
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_muted())
+                                    .child("loss"),
+                            )
+                            .child(div().text_color(loss_color).child(loss_val)),
+                    ),
+            );
+        }
+
+        // Detailed 2-row telemetry card matching prototype.
+        let cap_w = self.meta.negotiated.capture_width;
+        let cap_h = self.meta.negotiated.capture_height;
+        let enc_w = self.meta.negotiated.encode_width;
+        let enc_h = self.meta.negotiated.encode_height;
+        let auto_downscaled = self.selected_native_res && (enc_w < cap_w || enc_h < cap_h);
+        let is_sw_decode = self.ui_state.client_backend == MediaBackend::FfmpegSw;
+        let decode_overloaded = is_sw_decode && dec_ms > 16.0;
+        let dec_color = if decode_overloaded {
+            theme::red_text()
+        } else if dec_ms > 12.0 {
+            theme::amber_text()
+        } else {
+            theme::text_secondary()
+        };
+
+        let mode_prefix = match self.quality_mode {
+            StreamQualityMode::Auto => "智能",
+            StreamQualityMode::Smooth => "流畅",
+            StreamQualityMode::Sharp => "清晰",
+        };
+        let (badge_text, badge_bg, badge_fg) = if decode_overloaded && !auto_downscaled {
+            ("解码受限".to_string(), theme::red_soft(), theme::red_text())
+        } else if auto_downscaled {
+            (
+                format!("{mode_prefix} · 自动 {}", short_res_tag(enc_w, enc_h)),
+                theme::amber_soft(),
+                theme::amber_text(),
+            )
+        } else if loss_pct >= 5.0 {
+            (
+                format!("{mode_prefix} · 抗丢包"),
+                theme::amber_soft(),
+                theme::amber_text(),
+            )
+        } else {
+            (
+                mode_prefix.to_string(),
+                theme::accent_soft(),
+                theme::accent(),
+            )
+        };
+
+        let codec_tag = match self.ui_state.codec {
+            VideoCodec::Hevc => "HEVC",
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Vp9 => "VP9",
+        };
+        let chroma = if self.meta.negotiated.yuv444 {
+            "4:4:4"
+        } else {
+            "4:2:0"
+        };
+        let res_detail = if auto_downscaled {
+            format!("{enc_w}x{enc_h} (原生 {})", short_res_tag(cap_w, cap_h))
+        } else {
+            format!("{enc_w}x{enc_h}")
+        };
+        let host_short = backend_short_name(self.ui_state.host_backend);
+        let client_short = backend_short_name(self.ui_state.client_backend);
+
+        hud_wrap.child(
+            div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .bg(theme::bg_overlay())
+                .border_1()
+                .border_color(theme::overlay_border())
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(status_dot))
+                                .child(route_label.to_string()),
+                        )
+                        .child(div().text_color(theme::text_muted()).opacity(0.55).child("|"))
+                        .child(hud_metric_span(rtt_val, "ms", rtt_color))
+                        .child(sep())
+                        .child(hud_metric_span(frm_val, "ms frm", frm_color))
+                        .child(sep())
+                        .child(hud_metric_span(fps_display.to_string(), "FPS", fps_color))
+                        .child(sep())
+                        .child(hud_metric_span(
+                            format!("{mbps_val}/{target_mbps:.0}"),
+                            "Mbps",
+                            theme::text_primary(),
+                        ))
+                        .child(sep())
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_muted())
+                                        .child("loss"),
+                                )
+                                .child(div().text_color(loss_color).child(loss_val)),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(badge_bg)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(badge_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt(px(5.0))
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(px(11.0))
+                        .text_color(theme::text_secondary())
+                        .child(format!("{codec_tag} {chroma}"))
+                        .child(sep())
+                        .child(res_detail)
+                        .child(sep())
+                        .child(format!("编码 {enc_ms:.1}ms {host_short}"))
+                        .child(sep())
+                        .child(
+                            div()
+                                .text_color(dec_color)
+                                .child(format!("解码 {dec_ms:.1}ms {client_short}")),
+                        )
+                        .child(sep())
+                        .child(format!("渲染 {ren_ms:.1}ms"))
+                        .child(sep())
+                        .child(format!("FEC {fec_pct:.0}%")),
+                ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_control_panel(
         &self,
         x: f32,
         y: f32,
         width: f32,
+        max_height: f32,
         title: &str,
         bar_meta: &str,
         route_label: &str,
+        status_dot: Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let body: AnyElement = match self.active_tab {
-            ControlTab::Display => self.render_display_tab(cx).into_any_element(),
-            ControlTab::Input => self.render_input_tab(cx).into_any_element(),
-            ControlTab::More => self.render_more_tab(cx).into_any_element(),
+            ControlTab::Quality => self.render_quality_tab(cx).into_any_element(),
+            ControlTab::Control => self.render_control_tab(cx).into_any_element(),
         };
 
         let tab_btn = |id: &'static str, label: &'static str, tab: ControlTab, active: bool| {
@@ -1938,13 +2291,20 @@ impl StreamViewport {
             VideoCodec::H264 => "H.264",
             VideoCodec::Vp9 => "VP9",
         };
-        let hw_summary = format!(
-            "{route_label} · {codec_tag} ({} → {}) · {}×{}",
-            backend_cli_name(self.ui_state.host_backend),
-            backend_cli_name(self.ui_state.client_backend),
-            self.meta.negotiated.encode_width,
-            self.meta.negotiated.encode_height,
+        let hw_left = format!(
+            "{route_label} · {codec_tag} ({} -> {})",
+            backend_short_name(self.ui_state.host_backend),
+            backend_short_name(self.ui_state.client_backend),
         );
+        let enc_w = self.meta.negotiated.encode_width;
+        let enc_h = self.meta.negotiated.encode_height;
+        let cap_w = self.meta.negotiated.capture_width;
+        let cap_h = self.meta.negotiated.capture_height;
+        let hw_right = if self.selected_native_res && (enc_w < cap_w || enc_h < cap_h) {
+            format!("{enc_w}x{enc_h} (原 {})", short_res_tag(cap_w, cap_h))
+        } else {
+            format!("{enc_w}x{enc_h}")
+        };
 
         div()
             .id("stream-control-panel")
@@ -1952,6 +2312,7 @@ impl StreamViewport {
             .left(px(x))
             .top(px(y))
             .w(px(width))
+            .max_h(px(max_height))
             .p(px(12.0))
             .rounded(px(12.0))
             .bg(theme::bg_overlay())
@@ -1960,6 +2321,7 @@ impl StreamViewport {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(
                 MouseButton::Left,
@@ -1985,7 +2347,7 @@ impl StreamViewport {
                 }),
             )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            // Header: hostname + latency + 4 icon quick actions
+            // Header: hostname + latency/loss + 6 quick icon actions
             .child(
                 div()
                     .flex()
@@ -1996,14 +2358,15 @@ impl StreamViewport {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
+                            .gap(px(1.5))
+                            .min_w_0()
                             .overflow_hidden()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme::green()))
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(status_dot))
                                     .child(
                                         div()
                                             .text_size(px(12.5))
@@ -2015,7 +2378,7 @@ impl StreamViewport {
                             .child(
                                 div()
                                     .pl(px(12.0))
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(theme::text_muted())
                                     .child(bar_meta.to_string()),
                             ),
@@ -2025,13 +2388,14 @@ impl StreamViewport {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .flex_shrink_0()
                             .child(panel_icon_btn(
-                                "pnl-act-fs",
-                                "icons/fullscreen.svg",
-                                self.is_fullscreen,
+                                "pnl-act-hud",
+                                "icons/activity.svg",
+                                self.hud_mode != HudMode::Off,
                                 false,
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_fullscreen(window);
+                                cx.listener(|this, _, _, cx| {
+                                    this.cycle_hud_mode();
                                     cx.notify();
                                 }),
                             ))
@@ -2046,12 +2410,32 @@ impl StreamViewport {
                                 }),
                             ))
                             .child(panel_icon_btn(
+                                "pnl-act-shot",
+                                "icons/camera.svg",
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.capture_screenshot();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(panel_icon_btn(
                                 "pnl-act-send",
                                 "icons/send.svg",
                                 false,
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.prompt_send_files(cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(panel_icon_btn(
+                                "pnl-act-fs",
+                                "icons/fullscreen.svg",
+                                self.is_fullscreen,
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_fullscreen(window);
                                     cx.notify();
                                 }),
                             ))
@@ -2066,7 +2450,7 @@ impl StreamViewport {
                             )),
                     ),
             )
-            // Segmented Tabs
+            // 2-Tab Segmented Switch
             .child(
                 div()
                     .p(px(3.0))
@@ -2078,58 +2462,76 @@ impl StreamViewport {
                     .items_center()
                     .gap(px(3.0))
                     .child(tab_btn(
-                        "tab-display",
-                        "画面",
-                        ControlTab::Display,
-                        self.active_tab == ControlTab::Display,
+                        "tab-quality",
+                        "画质",
+                        ControlTab::Quality,
+                        self.active_tab == ControlTab::Quality,
                     ))
                     .child(tab_btn(
-                        "tab-input",
-                        "操控",
-                        ControlTab::Input,
-                        self.active_tab == ControlTab::Input,
-                    ))
-                    .child(tab_btn(
-                        "tab-more",
-                        "更多",
-                        ControlTab::More,
-                        self.active_tab == ControlTab::More,
+                        "tab-control",
+                        "控制",
+                        ControlTab::Control,
+                        self.active_tab == ControlTab::Control,
                     )),
             )
-            // Active Tab Body
-            .child(body)
+            // Scroll-safe Active Tab Body
+            .child(
+                div()
+                    .id("stream-panel-body-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
             // Compact 1-line real hardware status footer
             .child(
                 div()
                     .pt(px(6.0))
                     .border_t_1()
                     .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
                     .text_size(px(10.5))
                     .text_color(theme::text_muted())
-                    .child(hw_summary),
+                    .child(hw_left)
+                    .child(hw_right),
             )
     }
 
-    fn render_display_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_quality_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let displays = self.remote_displays();
         let has_vdisp = self.supports_remote_virtual_display();
         let show_displays = displays.len() > 1 || has_vdisp;
         let res_opts = self.resolution_options();
         let match_res = self.match_client_resolution;
         let yuv444_active = self.meta.negotiated.yuv444;
+        let is_compat = self.ui_state.compat_mode;
 
-        let max_disp_fps = self.active_display_max_fps();
-        let mut preset_row = div().flex().items_center().gap(px(5.0));
-        for (idx, &(label, fps_val, kbps)) in QUALITY_PRESETS.iter().enumerate() {
-            let eff_fps = fps_val.min(max_disp_fps);
-            let active = self.desired_fps == eff_fps
-                && (i64::from(self.desired_bitrate_kbps) - i64::from(kbps)).abs() <= 3000;
-            preset_row = preset_row.child(
+        let mode_meta = if self.manual_bitrate_override {
+            "手动码率"
+        } else {
+            match self.quality_mode {
+                StreamQualityMode::Auto => "动态平衡",
+                StreamQualityMode::Smooth => "帧率优先",
+                StreamQualityMode::Sharp => "原生清晰",
+            }
+        };
+        let mode_choices = [
+            ("智能", StreamQualityMode::Auto),
+            ("流畅", StreamQualityMode::Smooth),
+            ("清晰", StreamQualityMode::Sharp),
+        ];
+        let mut mode_row = div().flex().items_center().gap(px(5.0));
+        for (idx, &(label, mode_val)) in mode_choices.iter().enumerate() {
+            let active = !self.manual_bitrate_override && self.quality_mode == mode_val;
+            mode_row = mode_row.child(
                 div()
-                    .id(("q-preset", idx))
+                    .id(("q-mode", idx))
                     .flex_1()
                     .cursor_pointer()
-                    .h(px(26.0))
+                    .h(px(28.0))
                     .rounded(px(7.0))
                     .bg(if active {
                         theme::accent_soft()
@@ -2146,11 +2548,11 @@ impl StreamViewport {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.5))
+                    .text_size(px(12.0))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
-                        FontWeight::NORMAL
+                        FontWeight::MEDIUM
                     })
                     .text_color(if active {
                         theme::accent()
@@ -2158,11 +2560,57 @@ impl StreamViewport {
                         theme::text_secondary()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_quality_preset(fps_val, kbps);
+                        this.apply_quality_mode(mode_val);
                         cx.notify();
                     }))
                     .child(label),
             );
+        }
+
+        let mut col = div().flex().flex_col().gap(px(9.0)).child(
+            pop_section_with_meta("自适应策略", mode_meta, theme::accent(), mode_row),
+        );
+
+        if show_displays {
+            let mut disp_chips = div().flex().flex_wrap().gap(px(5.0));
+            for (idx, d) in displays.iter().enumerate() {
+                let tag = short_res_tag(d.width, d.height);
+                let label = if d.is_virtual {
+                    format!("虚拟屏 {tag}")
+                } else if d.is_primary {
+                    format!("主屏 {tag}")
+                } else {
+                    format!("屏 {} {tag}", idx + 1)
+                };
+                let active = self
+                    .active_display_id
+                    .as_deref()
+                    .map(|id| id.eq_ignore_ascii_case(&d.id))
+                    .unwrap_or(idx == 0);
+                let did = d.id.clone();
+                disp_chips = disp_chips.child(chip_btn(
+                    ("pop-disp", idx),
+                    label,
+                    active,
+                    cx.listener(move |this, _, _, cx| {
+                        this.switch_display(idx, did.clone());
+                        cx.notify();
+                    }),
+                ));
+            }
+            if has_vdisp {
+                let v_active = self.active_display_id.as_deref() == Some("__virtual__");
+                disp_chips = disp_chips.child(chip_btn(
+                    "pop-disp-virtual",
+                    "虚拟屏",
+                    v_active,
+                    cx.listener(|this, _, _, cx| {
+                        this.switch_display(0, "__virtual__".to_string());
+                        cx.notify();
+                    }),
+                ));
+            }
+            col = col.child(pop_section("显示器", disp_chips));
         }
 
         let mut res_chips = div().flex().flex_wrap().gap(px(5.0));
@@ -2201,298 +2649,261 @@ impl StreamViewport {
             ));
         }
 
-        let mut fps_chips = div().flex().flex_wrap().gap(px(5.0));
-        for (idx, &fps_val) in FPS_OPTIONS.iter().enumerate() {
+        let max_disp_fps = self.active_display_max_fps();
+        let valid_fps: Vec<u16> = FPS_OPTIONS
+            .iter()
+            .copied()
+            .filter(|&f| f <= max_disp_fps)
+            .collect();
+        let mut fps_row = div().flex().items_center().gap(px(5.0));
+        for (idx, fps_val) in valid_fps.into_iter().enumerate() {
             let active = self.desired_fps == fps_val;
-            fps_chips = fps_chips.child(chip_btn(
-                ("pop-fps", idx),
-                format!("{fps_val} fps"),
-                active,
-                cx.listener(move |this, _, _, cx| {
-                    this.apply_fps(fps_val);
-                    cx.notify();
-                }),
-            ));
-        }
-
-        let mut scale_chips = div().flex().flex_wrap().gap(px(5.0));
-        for (idx, (label, mode_val)) in SCALE_OPTIONS.iter().enumerate() {
-            let m = *mode_val;
-            scale_chips = scale_chips.child(chip_btn(
-                ("pop-scale", idx),
-                *label,
-                self.scale_mode == m,
-                cx.listener(move |this, _, _, cx| {
-                    this.apply_scale_mode(m);
-                    cx.notify();
-                }),
-            ));
-        }
-
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .child(pop_section("画质档位", preset_row));
-
-        if show_displays {
-            let mut disp_chips = div().flex().flex_wrap().gap(px(5.0));
-            for (idx, d) in displays.iter().enumerate() {
-                let label = if d.is_virtual {
-                    format!("虚拟屏 ({}×{})", d.width, d.height)
-                } else if d.is_primary {
-                    format!("主屏 ({}×{})", d.width, d.height)
-                } else {
-                    format!("屏 {} ({}×{})", idx + 1, d.width, d.height)
-                };
-                let active = self
-                    .active_display_id
-                    .as_deref()
-                    .map(|id| id.eq_ignore_ascii_case(&d.id))
-                    .unwrap_or(idx == 0);
-                let did = d.id.clone();
-                disp_chips = disp_chips.child(chip_btn(
-                    ("pop-disp", idx),
-                    label,
+            fps_row = fps_row.child(
+                chip_btn(
+                    ("pop-fps", idx),
+                    format!("{fps_val} fps"),
                     active,
                     cx.listener(move |this, _, _, cx| {
-                        this.switch_display(idx, did.clone());
+                        this.apply_fps(fps_val);
                         cx.notify();
                     }),
-                ));
-            }
-            if has_vdisp {
-                let v_active = self.active_display_id.as_deref() == Some("__virtual__");
-                disp_chips = disp_chips.child(chip_btn(
-                    "pop-disp-virtual",
-                    "虚拟屏",
-                    v_active,
-                    cx.listener(|this, _, _, cx| {
-                        this.switch_display(0, "__virtual__".to_string());
-                        cx.notify();
-                    }),
-                ));
-            }
-            col = col.child(pop_section("显示器", disp_chips));
+                )
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center(),
+            );
         }
 
-        let cur_mbps = (self.desired_bitrate_kbps / 1000).clamp(2, 150);
-        let mut bitrate_chips = div().flex().flex_wrap().items_center().gap(px(5.0));
-        for (idx, &mbps) in BITRATE_OPTIONS_MBPS.iter().enumerate() {
-            let active = cur_mbps == mbps;
-            bitrate_chips = bitrate_chips.child(chip_btn(
-                ("pop-br", idx),
-                format!("{mbps}M"),
-                active,
-                cx.listener(move |this, _, _, cx| {
-                    this.apply_bitrate(mbps * 1000);
-                    cx.notify();
-                }),
-            ));
+        let mut scale_row = div().flex().items_center().gap(px(5.0));
+        for (idx, (label, mode_val)) in SCALE_OPTIONS.iter().enumerate() {
+            let m = *mode_val;
+            scale_row = scale_row.child(
+                chip_btn(
+                    ("pop-scale", idx),
+                    *label,
+                    self.scale_mode == m,
+                    cx.listener(move |this, _, _, cx| {
+                        this.apply_scale_mode(m);
+                        cx.notify();
+                    }),
+                )
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center(),
+            );
         }
-        let bitrate_stepper = div()
+
+        col = col
+            .child(pop_section("分辨率", res_chips))
+            .child(pop_section_with_meta(
+                "帧率上限",
+                format!("宿主 {max_disp_fps}Hz"),
+                theme::text_muted(),
+                fps_row,
+            ))
+            .child(pop_section("画面缩放", scale_row));
+
+        // Collapsible Advanced Quality Drawer
+        let adv_trigger = div()
+            .id("pop-adv-trigger")
+            .cursor_pointer()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .bg(theme::overlay_btn_bg())
+            .border_1()
+            .border_color(theme::border())
+            .hover(|s| s.bg(theme::overlay_btn_hover()))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme::text_secondary())
-                    .child(format!("当前上限: {cur_mbps} Mbps")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(chip_btn(
-                        "pop-br-dec",
-                        "-5M",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            let next = this.desired_bitrate_kbps.saturating_sub(5_000).max(2_000);
-                            this.apply_bitrate(next);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(chip_btn(
-                        "pop-br-inc",
-                        "+5M",
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            let next = (this.desired_bitrate_kbps + 5_000).min(150_000);
-                            this.apply_bitrate(next);
-                            cx.notify();
-                        }),
-                    )),
-            );
-        let bitrate_body = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(bitrate_chips)
-            .child(bitrate_stepper);
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::text_secondary())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.adv_open = !this.adv_open;
+                cx.notify();
+            }))
+            .child("高级画质")
+            .child(icon(
+                if self.adv_open {
+                    "icons/chevron-up.svg"
+                } else {
+                    "icons/chevron-down.svg"
+                },
+                13.0,
+                theme::text_muted(),
+            ));
 
-        let mut col = col
-            .child(pop_section("码率上限", bitrate_body))
-            .child(pop_section("分辨率", res_chips))
-            .child(pop_section("帧率", fps_chips))
-            .child(pop_section("画面缩放", scale_chips));
-        if self.meta.supports_yuv444 || yuv444_active {
-            col = col.child(pop_toggle_row(
-                "真彩 4:4:4",
-                "pop-yuv444",
-                yuv444_active,
-                cx.listener(move |this, _, _, cx| {
-                    this.bridge
-                        .send_control_cmd(ControlMessage::SwitchYuv444 {
-                            enable: !yuv444_active,
-                        });
+        let mut adv_section = div().flex().flex_col().gap(px(6.0)).child(adv_trigger);
+        if self.adv_open {
+            let cur_mbps = (self.desired_bitrate_kbps / 1000).clamp(2, 150);
+            let mut br_chips = div().flex().flex_wrap().gap(px(5.0)).child(chip_btn(
+                "pop-br-auto",
+                "自动",
+                !self.manual_bitrate_override,
+                cx.listener(|this, _, _, cx| {
+                    this.apply_quality_mode(this.quality_mode);
                     cx.notify();
                 }),
             ));
+            for (idx, &mbps) in BITRATE_OPTIONS_MBPS.iter().enumerate() {
+                let active = self.manual_bitrate_override && cur_mbps == mbps;
+                br_chips = br_chips.child(chip_btn(
+                    ("pop-br", idx),
+                    format!("{mbps}M"),
+                    active,
+                    cx.listener(move |this, _, _, cx| {
+                        this.apply_bitrate(mbps * 1000);
+                        cx.notify();
+                    }),
+                ));
+            }
+            let mut adv_box = div()
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border())
+                .flex()
+                .flex_col()
+                .gap(px(9.0))
+                .child(pop_section("码率上限", br_chips));
+
+            if self.meta.supports_yuv444 || yuv444_active {
+                let tag = if !self.meta.supports_hw_yuv444 {
+                    Some("软解")
+                } else {
+                    None
+                };
+                adv_box = adv_box.child(pop_toggle_row_tagged(
+                    "真彩 4:4:4",
+                    tag,
+                    "pop-yuv444",
+                    yuv444_active,
+                    cx.listener(move |this, _, _, cx| {
+                        this.bridge
+                            .send_control_cmd(ControlMessage::SwitchYuv444 {
+                                enable: !yuv444_active,
+                            });
+                        cx.notify();
+                    }),
+                ));
+            }
+            adv_box = adv_box.child(pop_toggle_row(
+                "兼容模式 (软编/软解)",
+                "pop-compat",
+                is_compat,
+                cx.listener(move |this, _, _, cx| {
+                    this.bridge
+                        .send_control_cmd(ControlMessage::SwitchCompatMode { enable: !is_compat });
+                    cx.notify();
+                }),
+            ));
+            #[cfg(target_os = "macos")]
+            {
+                adv_box = adv_box.child(pop_toggle_row(
+                    "标准 sRGB 色域",
+                    "pop-srgb-color",
+                    self.srgb_color_space,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_srgb_color_space();
+                        cx.notify();
+                    }),
+                ));
+            }
+            adv_section = adv_section.child(adv_box);
         }
-        // 临时关闭文字锐利增强选项
-        // let col = col.child(pop_toggle_row(
-        //     "文字锐利增强",
-        //     "pop-sharpen",
-        //     self.sharpen,
-        //     cx.listener(|this, _, _, cx| {
-        //         this.toggle_sharpen();
-        //         cx.notify();
-        //     }),
-        // ));
-        #[cfg(target_os = "macos")]
-        let col = col.child(pop_toggle_row(
-            "标准 sRGB 色域",
-            "pop-srgb-color",
-            self.srgb_color_space,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_srgb_color_space();
-                cx.notify();
-            }),
-        ));
-        col
+
+        col.child(adv_section)
     }
 
-    fn render_input_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_control_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let clip_sync = self.clipboard_sync;
         let cmd_ctrl_swap = !self.game_mode;
         let tap_active = self.bridge.is_accessibility_tap_active();
         let locked = tap_active && self.bridge.is_pointer_locked();
         let shortcuts_on = tap_active && self.intercept_shortcuts;
 
-        let mut action_row = div().flex().items_center().gap(px(6.0));
-        if self.meta.remote_os == OsKind::Windows {
-            action_row = action_row.child(
-                div()
-                    .id("pop-in-cad")
-                    .flex_1()
-                    .cursor_pointer()
-                    .h(px(30.0))
-                    .rounded(px(8.0))
-                    .bg(theme::overlay_btn_bg())
-                    .border_1()
-                    .border_color(theme::overlay_border())
-                    .hover(|s| s.bg(theme::overlay_btn_hover()))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(theme::text_primary())
-                    .on_click(cx.listener(|this, _, _, _cx| {
-                        this.send_ctrl_alt_del();
-                    }))
-                    .child("Ctrl + Alt + Del"),
-            );
-        }
-        action_row = action_row.child(
-            div()
-                .id("pop-in-lock-btn")
-                .flex_1()
-                .cursor_pointer()
-                .h(px(30.0))
-                .rounded(px(8.0))
-                .bg(if locked {
-                    theme::accent_soft()
-                } else {
-                    theme::overlay_btn_bg()
-                })
-                .border_1()
-                .border_color(if locked {
-                    theme::accent()
-                } else {
-                    theme::overlay_border()
-                })
-                .hover(|s| s.bg(theme::overlay_btn_hover()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(if locked {
-                    theme::accent()
-                } else {
-                    theme::text_primary()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_pointer_lock();
-                    cx.notify();
-                }))
-                .child(if locked { "解除锁定" } else { "指针锁定" }),
-        );
-
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .child(action_row);
+        let mut col = div().flex().flex_col().gap(px(10.0));
 
         if self.meta.remote_os == OsKind::Windows {
-            let quick_keys = div()
+            let row1 = div()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .child(chip_btn(
-                    "pop-hk-taskmgr",
-                    "任务管理器",
-                    false,
-                    cx.listener(|this, _, _, _cx| {
-                        // Ctrl + Shift + Esc
-                        this.send_hid_combo(&[0xE0, 0xE1], 0x29, 0x03);
-                    }),
-                ))
-                .child(chip_btn(
-                    "pop-hk-lock",
-                    "锁屏",
-                    false,
-                    cx.listener(|this, _, _, _cx| {
-                        // Win + L
-                        this.send_hid_combo(&[0xE3], 0x0F, 0x08);
-                    }),
-                ))
-                .child(chip_btn(
-                    "pop-hk-desktop",
-                    "显示桌面",
-                    false,
-                    cx.listener(|this, _, _, _cx| {
-                        // Win + D
-                        this.send_hid_combo(&[0xE3], 0x07, 0x08);
-                    }),
-                ));
-            col = col.child(pop_section("快捷组合键", quick_keys));
+                .child(
+                    chip_btn(
+                        "pop-in-cad",
+                        "Ctrl + Alt + Del",
+                        false,
+                        cx.listener(|this, _, _, _cx| {
+                            this.send_ctrl_alt_del();
+                        }),
+                    )
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                )
+                .child(
+                    chip_btn(
+                        "pop-hk-taskmgr",
+                        "任务管理器",
+                        false,
+                        cx.listener(|this, _, _, _cx| {
+                            this.send_hid_combo(&[0xE0, 0xE1], 0x29, 0x03);
+                        }),
+                    )
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                );
+            let row2 = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    chip_btn(
+                        "pop-hk-lock",
+                        "锁屏",
+                        false,
+                        cx.listener(|this, _, _, _cx| {
+                            this.send_hid_combo(&[0xE3], 0x0F, 0x08);
+                        }),
+                    )
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                )
+                .child(
+                    chip_btn(
+                        "pop-hk-desktop",
+                        "显示桌面",
+                        false,
+                        cx.listener(|this, _, _, _cx| {
+                            this.send_hid_combo(&[0xE3], 0x07, 0x08);
+                        }),
+                    )
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                );
+            col = col.child(pop_section(
+                "远端系统键",
+                div().flex().flex_col().gap(px(5.0)).child(row1).child(row2),
+            ));
         }
 
-        let mut col = col
-            .child(pop_toggle_row(
-                "拦截本地系统快捷键",
-                "pop-in-shortcuts",
-                shortcuts_on,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_shortcuts();
-                    cx.notify();
-                }),
-            ))
+        let mut toggles = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
             .child(pop_toggle_row(
                 "同步剪贴板",
                 "pop-in-clip",
@@ -2503,52 +2914,26 @@ impl StreamViewport {
                 }),
             ))
             .child(pop_toggle_row(
-                "Mac Cmd 映射为 Win Ctrl",
-                "pop-in-cmdctrl",
-                cmd_ctrl_swap,
+                "指针锁定",
+                "pop-in-lock",
+                locked,
                 cx.listener(|this, _, _, cx| {
-                    this.toggle_cmd_ctrl_map();
+                    this.toggle_pointer_lock();
+                    cx.notify();
+                }),
+            ))
+            .child(pop_toggle_row(
+                "拦截系统快捷键",
+                "pop-in-shortcuts",
+                shortcuts_on,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_shortcuts();
                     cx.notify();
                 }),
             ));
-        if !tap_active {
-            col = col.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(theme::amber())
-                    .child("未授予辅助功能权限，系统快捷键拦截与指针锁定不可用"),
-            );
-        }
-        col
-    }
 
-    fn render_more_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_compat = self.ui_state.compat_mode;
-
-        let mut col = div().flex().flex_col().gap(px(9.0));
-        col = col.child(
-            div()
-                .id("pop-more-screenshot")
-                .cursor_pointer()
-                .h(px(30.0))
-                .rounded(px(8.0))
-                .bg(theme::overlay_btn_bg())
-                .border_1()
-                .border_color(theme::overlay_border())
-                .hover(|s| s.bg(theme::overlay_btn_hover()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(theme::text_primary())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.capture_screenshot();
-                    cx.notify();
-                }))
-                .child("截取当前画面 (PNG)"),
-        );
         if self.meta.remote_privacy_supported {
-            col = col.child(pop_toggle_row(
+            toggles = toggles.child(pop_toggle_row(
                 "被控端隐私屏",
                 "pop-more-privacy",
                 self.privacy_screen,
@@ -2558,36 +2943,28 @@ impl StreamViewport {
                 }),
             ));
         }
-        col.child(pop_toggle_row(
-            "右上角性能角标",
-            "pop-more-hud",
-            self.show_hud,
-            cx.listener(|this, _, _, cx| {
-                this.show_hud = !this.show_hud;
-                cx.notify();
-            }),
-        ))
-        .child(pop_toggle_row(
-            "兼容模式（软编/软解）",
-            "pop-compat",
-            is_compat,
-            cx.listener(move |this, _, _, cx| {
-                this.bridge
-                    .send_control_cmd(ControlMessage::SwitchCompatMode { enable: !is_compat });
-                cx.notify();
-            }),
-        ))
-        .child(
-            div()
-                .pt(px(4.0))
-                .text_size(px(10.5))
-                .text_color(theme::text_muted())
-                .child(if cfg!(target_os = "windows") {
-                    "热键: Ctrl+Shift+Win+M 菜单 · F 全屏 · L 锁鼠 · H 角标"
-                } else {
-                    "热键: Ctrl+Shift+M 菜单 · F 全屏 · L 锁鼠 · H 角标"
+        if self.is_cross_mac_win() {
+            toggles = toggles.child(pop_toggle_row(
+                "Mac Cmd 映射为 Win Ctrl",
+                "pop-in-cmdctrl",
+                cmd_ctrl_swap,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_cmd_ctrl_map();
+                    cx.notify();
                 }),
-        )
+            ));
+        }
+
+        col = col.child(pop_section("输入与隐私", toggles));
+        if !tap_active {
+            col = col.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::amber())
+                    .child("未授予辅助功能权限，系统快捷键拦截与指针锁定不可用"),
+            );
+        }
+        col
     }
 
     fn render_diagnostic_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2806,8 +3183,8 @@ fn panel_icon_btn(
     div()
         .id(id.into())
         .cursor_pointer()
-        .w(px(28.0))
-        .h(px(28.0))
+        .w(px(26.0))
+        .h(px(26.0))
         .rounded(px(7.0))
         .bg(bg)
         .border_1()
@@ -2830,6 +3207,21 @@ fn panel_icon_btn(
         .justify_center()
         .on_click(on_click)
         .child(icon(svg_path, 13.0, fg))
+}
+
+fn hud_metric_span(val: String, unit: &'static str, color: Hsla) -> Div {
+    div()
+        .flex()
+        .items_baseline()
+        .gap(px(2.0))
+        .child(div().text_color(color).child(val))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
+                .child(unit),
+        )
 }
 
 fn chip_btn(
@@ -2857,7 +3249,7 @@ fn chip_btn(
             theme::border()
         })
         .hover(|s| s.border_color(theme::border_strong()))
-        .text_size(px(12.0))
+        .text_size(px(11.5))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -2876,13 +3268,46 @@ fn pop_section(title: &'static str, body: Div) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_muted())
                 .child(title),
+        )
+        .child(body)
+}
+
+fn pop_section_with_meta(
+    title: &'static str,
+    meta: impl Into<SharedString>,
+    meta_color: Hsla,
+    body: Div,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(meta_color)
+                        .child(meta.into()),
+                ),
         )
         .child(body)
 }
@@ -2893,38 +3318,68 @@ fn pop_toggle_row(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    pop_toggle_row_tagged(label, None, id, enabled, on_click)
+}
+
+fn pop_toggle_row_tagged(
+    label: &'static str,
+    tag: Option<&'static str>,
+    id: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut left = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(div().text_size(px(12.0)).text_color(theme::text_primary()).child(label));
+    if let Some(tag_text) = tag {
+        left = left.child(
+            div()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(theme::amber_soft())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::amber_text())
+                .child(tag_text),
+        );
+    }
+    let switch_base = div()
+        .id(id)
+        .cursor_pointer()
+        .w(px(34.0))
+        .h(px(19.0))
+        .p(px(2.0))
+        .rounded(px(99.0))
+        .bg(if enabled {
+            theme::accent()
+        } else {
+            theme::border_strong()
+        })
+        .flex()
+        .items_center()
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded_full()
+                .bg(theme::text_on_accent()),
+        );
+    let switch = if enabled {
+        switch_base.justify_end()
+    } else {
+        switch_base.justify_start()
+    };
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme::text_primary())
-                .child(label),
-        )
-        .child(
-            div()
-                .id(id)
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(3.0))
-                .rounded(px(99.0))
-                .bg(if enabled {
-                    theme::accent()
-                } else {
-                    theme::border_strong()
-                })
-                .text_size(px(11.0))
-                .text_color(if enabled {
-                    theme::text_on_accent()
-                } else {
-                    theme::text_primary()
-                })
-                .on_click(on_click)
-                .child(if enabled { "开启" } else { "关闭" }),
-        )
+        .child(left)
+        .child(switch)
 }
 
 fn hud_kv(key: &str, val: String) -> Div {

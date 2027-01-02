@@ -17,6 +17,50 @@ pub fn compute_parity_shards(
     compute_parity_shards_for_rtt(data_shards, is_keyframe, loss_rate, is_wan, 0.0)
 }
 
+/// Compute the effective FEC parity overhead ratio (`parity / data`, in `0.0..=0.50`) for the
+/// given link loss rate, route class, and RTT. Shared by both the packetizer and host bitrate
+/// conservation so `wire_budget_kbps = enc_bitrate_kbps * (1 + fec_ratio)`.
+pub fn compute_fec_overhead_ratio(
+    is_keyframe: bool,
+    loss_rate: f32,
+    is_wan: bool,
+    rtt_ms: f32,
+) -> f32 {
+    let clean_loss = loss_rate.clamp(0.0, 1.0);
+    if !is_keyframe && !is_wan && clean_loss < 0.002 {
+        return 0.0;
+    }
+
+    let clean_low_rtt_wan =
+        is_wan && rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms <= 30.0 && clean_loss < 0.005;
+    let base_overhead = if clean_low_rtt_wan {
+        0.06
+    } else if is_wan {
+        0.12
+    } else {
+        0.05
+    };
+    let mut ratio = (clean_loss * 2.2 + base_overhead).min(0.50);
+    if is_keyframe {
+        let idr_floor = if clean_low_rtt_wan { 0.15 } else { 0.25 };
+        ratio = ratio.max(idr_floor);
+    }
+    ratio
+}
+
+/// Partition a total wire pacing budget into the video encoder target bitrate after accounting
+/// for active Reed-Solomon FEC parity overhead, keeping `enc * (1 + fec_ratio) <= wire_budget`.
+pub fn video_bitrate_for_wire_budget(
+    wire_budget_kbps: u32,
+    fec_ratio: f32,
+    min_video_kbps: u32,
+) -> u32 {
+    let safe_ratio = fec_ratio.clamp(0.0, 0.50);
+    let enc = ((wire_budget_kbps as f32) / (1.0 + safe_ratio)).round() as u32;
+    let floor = min_video_kbps.min(wire_budget_kbps).max(1_000);
+    enc.clamp(floor, wire_budget_kbps.max(1_000))
+}
+
 /// RTT-aware variant of [`compute_parity_shards`] that trims baseline WAN FEC overhead on
 /// clean low-RTT direct P2P paths (`0 < rtt_ms <= 30`, `loss < 0.5%`) where selective NACK
 /// recovers rare bursts in ~15 ms, reducing large-keyframe shard bursts and uplink overhead.
@@ -35,20 +79,12 @@ pub fn compute_parity_shards_for_rtt(
         return 0;
     }
 
-    let clean_low_rtt_wan =
-        is_wan && rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms <= 30.0 && clean_loss < 0.005;
-    let base_overhead = if clean_low_rtt_wan {
-        0.06
-    } else if is_wan {
-        0.12
-    } else {
+    let ratio = if !is_keyframe && !is_wan && clean_loss < 0.002 {
+        // Large LAN P-frames (>= 24 shards) keep minimal 5% safety parity.
         0.05
+    } else {
+        compute_fec_overhead_ratio(is_keyframe, clean_loss, is_wan, rtt_ms)
     };
-    let mut ratio = (clean_loss * 2.2 + base_overhead).min(0.50);
-    if is_keyframe {
-        let idr_floor = if clean_low_rtt_wan { 0.15 } else { 0.25 };
-        ratio = ratio.max(idr_floor);
-    }
 
     let mut desired = (f32::from(data_shards) * ratio).ceil() as u16;
     if is_wan || is_keyframe {
@@ -185,5 +221,23 @@ mod tests {
         ];
         let recovered = fec.reconstruct_data(6, 2, 128, &received).unwrap();
         assert_eq!(recovered, data);
+    }
+
+    #[test]
+    fn fec_overhead_ratio_and_wire_budget_conservation() {
+        assert_eq!(compute_fec_overhead_ratio(false, 0.0, false, 1.0), 0.0);
+        let wan_clean = compute_fec_overhead_ratio(false, 0.0, true, 14.0);
+        assert!((wan_clean - 0.06).abs() < 1e-4);
+        let wan_15 = compute_fec_overhead_ratio(false, 0.15, true, 14.0);
+        assert!((wan_15 - 0.45).abs() < 1e-4);
+
+        let wire = 10_000u32;
+        let enc = video_bitrate_for_wire_budget(wire, wan_15, 2_000);
+        let total_wire = ((enc as f32) * (1.0 + wan_15)).round() as u32;
+        assert!(
+            total_wire <= wire + 20,
+            "enc({enc}) * (1 + {wan_15}) = {total_wire} exceeded wire budget {wire}"
+        );
+        assert_eq!(video_bitrate_for_wire_budget(12_000, 0.0, 2_000), 12_000);
     }
 }

@@ -13,8 +13,8 @@ use fluxdesk_proto::{
     FastPliDatagram, InputEvent, MediaDatagramHeader, MediaDatagramType, StreamProfile,
     TwccFeedbackDatagram, decode_audio_datagram, encode_fast_nack_datagram,
     encode_fast_pli_datagram, encode_frame, encode_media_hello, encode_media_ping,
-    encode_mouse_abs_datagram, encode_mouse_rel_datagram, encode_twcc_feedback_datagram,
-    read_frame,
+    encode_mouse_abs_datagram, encode_mouse_rel_datagram, encode_mouse_wheel_datagram,
+    encode_twcc_feedback_datagram, read_frame,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -32,25 +32,68 @@ use super::types::{
 };
 use super::{CLIENT_NETWORK_UNSTABLE_THRESHOLD, smooth_rtt_ms};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeartbeatAction {
+    Healthy,
+    ProbeControl,
+    TimedOut,
+}
+
+/// Evaluate client session liveness across UDP media and mTLS-TCP control channels.
+/// When UDP media / MediaPong is actively flowing during `Streaming`, transient EasyTier TCP
+/// stalls trigger proactive control Ping probes at `heartbeat_timeout / 2` and allow 2x grace
+/// before declaring the session lost.
+pub(super) fn evaluate_client_heartbeat(
+    phase: StreamPhase,
+    any_silence: Duration,
+    ctrl_silence: Duration,
+    udp_alive: bool,
+    heartbeat_timeout: Duration,
+) -> HeartbeatAction {
+    if any_silence >= heartbeat_timeout {
+        return HeartbeatAction::TimedOut;
+    }
+    if phase == StreamPhase::Streaming {
+        let ctrl_fatal = if udp_alive {
+            heartbeat_timeout.saturating_mul(2)
+        } else {
+            heartbeat_timeout
+        };
+        if ctrl_silence >= ctrl_fatal {
+            return HeartbeatAction::TimedOut;
+        }
+        if udp_alive && ctrl_silence >= heartbeat_timeout / 2 {
+            return HeartbeatAction::ProbeControl;
+        }
+    }
+    HeartbeatAction::Healthy
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flush_pending_wheel(
     pending_wheel: &mut Option<(i32, i32)>,
     wheel_flush_deadline: &mut Option<tokio::time::Instant>,
     last_wheel_sent: &mut Instant,
-    ctrl_out_tx: &mpsc::UnboundedSender<ControlMessage>,
-) -> bool {
+    active_epoch: u32,
+    wheel_seq: &mut u32,
+    started_at: Instant,
+    media: &ClientMediaChannel,
+) {
     let Some((acc_dx, acc_dy)) = pending_wheel.take() else {
-        return true;
+        return;
     };
     *wheel_flush_deadline = None;
     *last_wheel_sent = Instant::now();
     let dx = acc_dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     let dy = acc_dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     if dx == 0 && dy == 0 {
-        return true;
+        return;
     }
-    ctrl_out_tx
-        .send(ControlMessage::Input(InputEvent::MouseWheel { dx, dy }))
-        .is_ok()
+    let seq = *wheel_seq;
+    *wheel_seq = wheel_seq.wrapping_add(1).max(1);
+    let ts = (started_at.elapsed().as_micros() & 0xffff_ffff) as u32;
+    let dg = encode_mouse_wheel_datagram(active_epoch, seq, dx, dy, ts);
+    let _ = media.try_send_datagram(&dg);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -281,12 +324,14 @@ pub fn spawn_client_media_pipeline(
         let (mut ctrl_recv, ctrl_send, _, _, _, _) = session.into_split();
         let is_wan = !matches!(params.route, RouteKind::LanDirect);
         let shared_rtt_us = Arc::new(AtomicU32::new(if is_wan { 25_000 } else { 2_000 }));
+        let shared_decode_us = Arc::new(AtomicU32::new(0));
 
         let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<ClientDecodeCmd>(64);
         let (decode_ev_tx, mut decode_ev_rx) = mpsc::unbounded_channel::<ClientDecodeEvent>();
         let decode_thread = spawn_client_decode_worker(
             params.route,
             Arc::clone(&shared_rtt_us),
+            Arc::clone(&shared_decode_us),
             Arc::clone(&params.hud_stats),
             Arc::clone(&params.frame_sink),
             Arc::clone(&params.decoder_factory),
@@ -360,6 +405,8 @@ pub fn spawn_client_media_pipeline(
         let mut last_wheel_sent = Instant::now() - Duration::from_millis(10);
         let mut pending_wheel: Option<(i32, i32)> = None;
         let mut wheel_flush_deadline: Option<tokio::time::Instant> = None;
+        let mut wheel_seq: u32 = 1;
+        let mut last_epoch_resync_pli_at: Option<Instant> = None;
         const WHEEL_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
         let mut fps_window_start = Instant::now();
         let mut rx_window_frames: u16 = 0;
@@ -408,7 +455,6 @@ pub fn spawn_client_media_pipeline(
         let client_clip_bridge_task = spawn_dedicated_clipboard_channel_bridge(
             params.session_id.clone(),
             clipboard_rx,
-            ctrl_out_tx.clone(),
             clip_sink.clone(),
             params.clipboard_channel_rx,
             "client",
@@ -548,15 +594,15 @@ pub fn spawn_client_media_pipeline(
                     }
                 }
                 _ = wheel_flush_sleep, if pending_wheel.is_some() => {
-                    if !flush_pending_wheel(
+                    flush_pending_wheel(
                         &mut pending_wheel,
                         &mut wheel_flush_deadline,
                         &mut last_wheel_sent,
-                        &ctrl_out_tx,
-                    ) {
-                        warn!("client mTLS-TCP input queue closed");
-                        break;
-                    }
+                        active_epoch,
+                        &mut wheel_seq,
+                        started_at,
+                        &media,
+                    );
                 }
                 _ = ff_sleep, if phase == StreamPhase::ProbingFirstFrame && first_frame_deadline.is_some() => {
                     first_frame_deadline = None;
@@ -844,6 +890,25 @@ pub fn spawn_client_media_pipeline(
                         }
                         if hdr.packet_type() == Some(MediaDatagramType::MediaPong) {
                             last_pong_at = Some(Instant::now());
+                            if hdr.session_epoch > active_epoch
+                                && phase != StreamPhase::Error
+                                && last_epoch_resync_pli_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                            {
+                                last_epoch_resync_pli_at = Some(Instant::now());
+                                info!(
+                                    target: LOG_DISPLAY,
+                                    "client detected host epoch {} > active {} via MediaPong; requesting profile resync",
+                                    hdr.session_epoch,
+                                    active_epoch
+                                );
+                                let _ = media.try_send_datagram(&encode_fast_pli_datagram(
+                                    FastPliDatagram {
+                                        session_epoch: active_epoch,
+                                        last_good_frame_id: None,
+                                    },
+                                ));
+                            }
                             let now_us = (started_at.elapsed().as_micros() & 0xffff_ffff) as u32;
                             let sample_us = now_us.wrapping_sub(hdr.capture_ts_us).clamp(500, 2_000_000);
                             let prev = shared_rtt_us.load(Ordering::Relaxed);
@@ -970,15 +1035,15 @@ pub fn spawn_client_media_pipeline(
                                 || acc_dy.abs() >= 120
                             {
                                 pending_wheel = Some((acc_dx, acc_dy));
-                                if !flush_pending_wheel(
+                                flush_pending_wheel(
                                     &mut pending_wheel,
                                     &mut wheel_flush_deadline,
                                     &mut last_wheel_sent,
-                                    &ctrl_out_tx,
-                                ) {
-                                    warn!("client mTLS-TCP input queue closed");
-                                    break;
-                                }
+                                    active_epoch,
+                                    &mut wheel_seq,
+                                    started_at,
+                                    &media,
+                                );
                             } else {
                                 pending_wheel = Some((acc_dx, acc_dy));
                                 if wheel_flush_deadline.is_none() {
@@ -992,15 +1057,15 @@ pub fn spawn_client_media_pipeline(
                         ev @ InputEvent::MouseButtonAbs { .. } => {
                             pending_abs_mouse = None;
                             abs_mouse_flush_deadline = None;
-                            if !flush_pending_wheel(
+                            flush_pending_wheel(
                                 &mut pending_wheel,
                                 &mut wheel_flush_deadline,
                                 &mut last_wheel_sent,
-                                &ctrl_out_tx,
-                            ) {
-                                warn!("client mTLS-TCP input queue closed");
-                                break;
-                            }
+                                active_epoch,
+                                &mut wheel_seq,
+                                started_at,
+                                &media,
+                            );
                             if ctrl_out_tx.send(ControlMessage::Input(ev)).is_err() {
                                 warn!("client mTLS-TCP input queue closed");
                                 break;
@@ -1014,15 +1079,15 @@ pub fn spawn_client_media_pipeline(
                                 let dg = encode_mouse_abs_datagram(active_epoch, display_id, x, y, ts);
                                 let _ = media.try_send_datagram(&dg);
                             }
-                            if !flush_pending_wheel(
+                            flush_pending_wheel(
                                 &mut pending_wheel,
                                 &mut wheel_flush_deadline,
                                 &mut last_wheel_sent,
-                                &ctrl_out_tx,
-                            ) {
-                                warn!("client mTLS-TCP input queue closed");
-                                break;
-                            }
+                                active_epoch,
+                                &mut wheel_seq,
+                                started_at,
+                                &media,
+                            );
                             if ctrl_out_tx.send(ControlMessage::Input(other)).is_err() {
                                 warn!("client mTLS-TCP input queue closed");
                                 break;
@@ -1491,18 +1556,45 @@ pub fn spawn_client_media_pipeline(
                     if phase != StreamPhase::Error {
                         let any_silence = now.saturating_duration_since(last_peer_activity);
                         let ctrl_silence = now.saturating_duration_since(last_ctrl_rx_at);
-                        let heartbeat_timed_out = any_silence >= params.heartbeat_timeout
-                            || (phase == StreamPhase::Streaming
-                                && ctrl_silence >= params.heartbeat_timeout);
-                        if heartbeat_timed_out {
-                            warn!(
-                                target: LOG_SESSION,
-                                "client heartbeat timed out (any_silence={:.1}s ctrl_silence={:.1}s); marking connection lost",
-                                any_silence.as_secs_f32(),
-                                ctrl_silence.as_secs_f32()
-                            );
-                            network_lost_msg = Some("网络心跳超时");
-                            break;
+                        let udp_alive = last_pong_at.is_some_and(|t| {
+                            now.saturating_duration_since(t) < Duration::from_secs(3)
+                        }) || (has_rendered_in_epoch
+                            && now.saturating_duration_since(last_video_rx_at)
+                                < Duration::from_secs(2));
+                        match evaluate_client_heartbeat(
+                            phase,
+                            any_silence,
+                            ctrl_silence,
+                            udp_alive,
+                            params.heartbeat_timeout,
+                        ) {
+                            HeartbeatAction::TimedOut => {
+                                warn!(
+                                    target: LOG_SESSION,
+                                    "client heartbeat timed out (any_silence={:.1}s ctrl_silence={:.1}s udp_alive={}); marking connection lost",
+                                    any_silence.as_secs_f32(),
+                                    ctrl_silence.as_secs_f32(),
+                                    udp_alive
+                                );
+                                network_lost_msg = Some("网络心跳超时");
+                                break;
+                            }
+                            HeartbeatAction::ProbeControl => {
+                                if now.duration_since(last_ctrl_ping_at) >= Duration::from_secs(2) {
+                                    last_ctrl_ping_at = now;
+                                    let nonce = ctrl_ping_nonce;
+                                    ctrl_ping_nonce = ctrl_ping_nonce.wrapping_add(1).max(1);
+                                    let sent_at_ms = started_at.elapsed().as_millis() as i64;
+                                    if ctrl_out_tx
+                                        .send(ControlMessage::Ping { nonce, sent_at_ms })
+                                        .is_err()
+                                    {
+                                        warn!(target: LOG_SESSION, "client control probe Ping send failed");
+                                        break;
+                                    }
+                                }
+                            }
+                            HeartbeatAction::Healthy => {}
                         }
                         let unstable_threshold =
                             CLIENT_NETWORK_UNSTABLE_THRESHOLD.min(params.heartbeat_timeout / 2);
@@ -1642,9 +1734,12 @@ pub fn spawn_client_media_pipeline(
                         diag_peak_loss_pct = diag_peak_loss_pct.max(st.loss_rate_pct);
                         diag_peak_fec_pct = diag_peak_fec_pct.max(st.fec_recovery_pct);
                         let sample_ms = (rtt_us as f32) / 1000.0;
+                        let decode_p50_us = shared_decode_us.load(Ordering::Relaxed);
+                        let mut render_p50_us = 0u32;
                         if let Ok(mut hud) = params.hud_stats.lock() {
                             hud.stats.loss_rate_pct = st.loss_rate_pct;
                             hud.stats.fec_recovery_pct = st.fec_recovery_pct;
+                            render_p50_us = hud.local_render_us;
                             if sample_ms > 0.0 {
                                 hud.stats.rtt_ms = smooth_rtt_ms(hud.stats.rtt_ms, sample_ms);
                             }
@@ -1661,6 +1756,8 @@ pub fn spawn_client_media_pipeline(
                             delivered_kbps: st.delivered_kbps,
                             highest_transport_seq: st.highest_transport_seq,
                             rtt_us,
+                            decode_p50_us,
+                            render_p50_us,
                         });
                         let _ = media.try_send_datagram(&twcc);
                         if ctrl_out_tx
@@ -1669,6 +1766,8 @@ pub fn spawn_client_media_pipeline(
                                 fec_recovery_pct: st.fec_recovery_pct,
                                 delay_gradient_us: st.delay_gradient_us.round() as i32,
                                 delivered_kbps: st.delivered_kbps,
+                                decode_p50_us,
+                                render_p50_us,
                             })
                             .is_err()
                         {

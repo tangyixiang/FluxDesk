@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use fluxdesk_proto::{DEFAULT_SERVICE_PORT, hash_access_password};
+use fluxdesk_proto::{DEFAULT_SERVICE_PORT, StreamQualityMode, hash_access_password};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PUBLIC_EASYTIER_PEERS: &[&str] = &[];
@@ -211,6 +211,25 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum HudMode {
+    #[default]
+    Off,
+    Compact,
+    Detailed,
+}
+
+impl HudMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Compact,
+            Self::Compact => Self::Detailed,
+            Self::Detailed => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VideoScaleMode {
     /// Preserve aspect ratio inside the window (letterbox/pillarbox if needed).
     #[default]
@@ -274,6 +293,9 @@ pub struct StreamPreset {
     /// When true, request the host to match its display resolution to the client viewport for crisp 1:1 pixels.
     #[serde(default = "default_true")]
     pub match_client_resolution: bool,
+    /// Stage C adaptive strategy (Auto / Smooth / Sharp).
+    #[serde(default)]
+    pub quality_mode: StreamQualityMode,
 }
 
 impl Default for StreamPreset {
@@ -295,6 +317,7 @@ impl Default for StreamPreset {
             sharpen: false,
             srgb_color_space: false,
             match_client_resolution: true,
+            quality_mode: StreamQualityMode::Auto,
         }
     }
 }
@@ -310,6 +333,8 @@ pub struct AppConfig {
     pub device_name: Option<String>,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub hud_mode: HudMode,
     pub easytier: EasyTierConfig,
     pub host: HostConfig,
     pub stream_defaults: StreamPreset,

@@ -13,7 +13,10 @@ pub use audio_jitter::{
     AV_SYNC_CATCHUP_RATE, AV_SYNC_CATCHUP_THRESHOLD_US, AudioJitterBuffer, AudioPop,
     LAN_AUDIO_JITTER_TARGET_MS, WAN_AUDIO_JITTER_TARGET_MS,
 };
-pub use fec::{FecCodec, compute_parity_shards, compute_parity_shards_for_rtt};
+pub use fec::{
+    FecCodec, compute_fec_overhead_ratio, compute_parity_shards, compute_parity_shards_for_rtt,
+    video_bitrate_for_wire_budget,
+};
 pub use pacer::{MediaPacer, PacerPriority};
 pub use packetizer::{
     AssembledFrame, EASYTIER_SAFE_PAYLOAD_BYTES, FrameReassembler, LAN_SAFE_PAYLOAD_BYTES,

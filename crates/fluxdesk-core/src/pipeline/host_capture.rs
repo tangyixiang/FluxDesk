@@ -8,7 +8,7 @@ use fluxdesk_capture::{CaptureConfig, create_default_capturer_with_clock};
 use fluxdesk_codec::{EncoderConfig, MediaError, VideoEncoder, backend_cli_name};
 use fluxdesk_media::{
     EASYTIER_SAFE_PAYLOAD_BYTES, LAN_SAFE_PAYLOAD_BYTES, MediaPacer, MediaPacketizer,
-    min_bitrate_for_route,
+    compute_fec_overhead_ratio, min_bitrate_for_route,
 };
 use fluxdesk_platform::{
     DisplayManager, DisplaySessionGuard, LOG_DISPLAY, PrivacyScreenGuard,
@@ -459,6 +459,10 @@ pub(super) fn run_host_capture_encode_loop(
     let mut encoder: Option<Box<dyn VideoEncoder>> = None;
     let mut need_idr = true;
     let mut last_idr_sent_at: Option<Instant> = None;
+    let mut last_epoch_resync_at: Option<Instant> = None;
+    let mut same_tier_first_frame_retries: u8 = 0;
+    let mut has_encoded_idr_in_epoch = false;
+    let mut recovery_idr_rate_active = false;
     let mut consecutive_encode_errors = 0u32;
     // Tracks the previous working encoder profile after a manual/ABR ReconfigureResolution so a
     // FirstFrameTimeout caused by excessive bitrate/IDR burst rolls back bitrate on the same
@@ -550,6 +554,8 @@ pub(super) fn run_host_capture_encode_loop(
     let mut diag_idr: u32 = 0;
     let mut diag_send_ok: u32 = 0;
     let mut diag_send_drop: u32 = 0;
+    let mut diag_pacer_skip: u32 = 0;
+    let mut pacer_skip_marked_pts: Option<u64> = None;
     let mut diag_max_shards: usize = 0;
     let mut diag_max_idr_bytes: usize = 0;
     let mut cap_samples = Vec::with_capacity(64);
@@ -616,7 +622,30 @@ pub(super) fn run_host_capture_encode_loop(
 
         while let Ok(cmd) = enc_cmd_rx.try_recv() {
             match cmd {
-                HostEncoderCmd::ForceIdr => {
+                HostEncoderCmd::ForceIdr { requested_epoch } => {
+                    let cur_epoch = active_epoch.load(Ordering::Relaxed);
+                    if requested_epoch > cur_epoch {
+                        continue;
+                    }
+                    if requested_epoch < cur_epoch {
+                        if last_epoch_resync_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                        {
+                            last_epoch_resync_at = Some(Instant::now());
+                            info!(
+                                target: LOG_DISPLAY,
+                                "host resyncing stale client epoch {} -> {} by resending HostSelectProfile",
+                                requested_epoch, cur_epoch
+                            );
+                            let mut profile_to_send = negotiated.clone();
+                            profile_to_send.fps = encoder_configured_fps;
+                            let _ = ctrl_out_tx.send(ControlMessage::HostSelectProfile {
+                                session_epoch: cur_epoch,
+                                profile: profile_to_send,
+                            });
+                        }
+                        continue;
+                    }
                     let now_pli = Instant::now();
                     record_pli_request(&mut pli_storm_window, now_pli);
                     let min_gap = Duration::from_millis(350);
@@ -628,15 +657,23 @@ pub(super) fn run_host_capture_encode_loop(
                     loss_rate_pct,
                     delay_gradient_us,
                     delivered_kbps,
+                    decode_p50_us,
+                    render_p50_us,
                 } => {
-                    let act = abr_state.on_feedback_with_rtt(
+                    let act = abr_state.on_feedback_with_telemetry(
                         loss_rate_pct,
                         delay_gradient_us,
                         delivered_kbps,
                         cur_rtt_ms,
+                        decode_p50_us,
+                        render_p50_us,
                         manual_quality_override.load(Ordering::Relaxed),
                         Instant::now(),
                     );
+                    apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated, encoder_configured_fps, &mut pending_abr_res);
+                }
+                HostEncoderCmd::SetQualityMode { mode } => {
+                    let act = abr_state.set_quality_mode(mode, Instant::now());
                     apply_abr_action(act, &mut abr_state, &mut encoder, &mut negotiated, encoder_configured_fps, &mut pending_abr_res);
                 }
                 HostEncoderCmd::ReconfigureResolution {
@@ -700,26 +737,31 @@ pub(super) fn run_host_capture_encode_loop(
                             continue;
                         }
                         if let Some(enc) = encoder.as_mut().filter(|e| e.supports_dynamic_rate()) {
-                            if enc.update_rate(effective_bitrate, effective_fps).is_ok() {
+                            let effective_wan_now =
+                                is_wan && !(direct_udp_promoted && media_tx.is_direct_lan_active());
+                            let enc_rate = abr_state.encoder_bitrate_for_wire_budget(
+                                effective_bitrate,
+                                effective_wan_now,
+                                cur_rtt_ms,
+                            );
+                            if enc.update_rate(enc_rate, effective_fps).is_ok() {
                                 negotiated.bitrate_kbps = effective_bitrate;
                                 if let Ok(mut p) = pacer.lock() {
                                     p.set_target_bitrate_kbps(effective_bitrate);
                                 }
                                 need_idr = true;
                                 last_idr_sent_at = None;
+                                recovery_idr_rate_active = false;
+                                let now_upd = Instant::now();
                                 if reset_abr {
                                     desired_fps = effective_fps;
                                     desired_bitrate_kbps = effective_bitrate;
                                     pending_abr_res = None;
                                     pli_storm_window.clear();
                                     last_pli_backoff_at = None;
-                                    abr_state.reset(&negotiated, Instant::now());
-                                } else {
-                                    abr_state.mark_encoder_rate_applied(
-                                        effective_bitrate,
-                                        Instant::now(),
-                                    );
+                                    abr_state.reset(&negotiated, now_upd);
                                 }
+                                abr_state.mark_encoder_rate_applied(enc_rate, now_upd);
                                 let cur_epoch = active_epoch.load(Ordering::Relaxed);
                                 info!(
                                     target: LOG_DISPLAY,
@@ -776,6 +818,8 @@ pub(super) fn run_host_capture_encode_loop(
                                 p.clear_video();
                             }
                             consecutive_encode_errors = 0;
+                            has_encoded_idr_in_epoch = false;
+                            recovery_idr_rate_active = false;
                             let next_epoch = active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                             reconfig_rollback =
                                 Some((next_epoch, prev_w, prev_h, prev_fps, prev_bitrate_kbps));
@@ -843,6 +887,9 @@ pub(super) fn run_host_capture_encode_loop(
                                     p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                                     p.clear_video();
                                 }
+                                same_tier_first_frame_retries = 0;
+                                has_encoded_idr_in_epoch = false;
+                                recovery_idr_rate_active = false;
                                 last_idr_sent_at = None;
                                 abr_state.reset(&negotiated, Instant::now());
                             }
@@ -944,6 +991,8 @@ pub(super) fn run_host_capture_encode_loop(
                                         p.clear_video();
                                     }
                                     consecutive_encode_errors = 0;
+                                    has_encoded_idr_in_epoch = false;
+                                    recovery_idr_rate_active = false;
                                     let next_epoch =
                                         active_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                                     packetizer.set_session_epoch(next_epoch);
@@ -962,8 +1011,30 @@ pub(super) fn run_host_capture_encode_loop(
                             }
                         }
                     }
+                    let network_bound_timeout = matches!(reason, FallbackReason::FirstFrameTimeout)
+                        && has_encoded_idr_in_epoch
+                        && same_tier_first_frame_retries == 0
+                        && ((is_wan && !direct_udp_promoted)
+                            || live_loss_bps.load(Ordering::Relaxed) >= 500
+                            || !media_tx.peer_ready());
+                    let (next_tier, retry_cap_kbps) = if network_bound_timeout {
+                        same_tier_first_frame_retries = 1;
+                        let safe_wire = (negotiated.bitrate_kbps / 2).clamp(2_500, 4_500);
+                        warn!(
+                            target: LOG_DISPLAY,
+                            "FirstFrameTimeout on epoch {} tier {} appears network-bound (direct_udp={} loss={:.1}% peer_ready={}); retrying same tier at {}kbps",
+                            cur_epoch,
+                            current_tier_idx,
+                            direct_udp_promoted,
+                            (live_loss_bps.load(Ordering::Relaxed) as f32) / 100.0,
+                            media_tx.peer_ready(),
+                            safe_wire
+                        );
+                        (current_tier_idx, Some(safe_wire))
+                    } else {
+                        (current_tier_idx + 1, None)
+                    };
                     reconfig_rollback = None;
-                    let next_tier = current_tier_idx + 1;
                     tiers_exhausted = !activate_host_tier(
                         &mut encoder,
                         &encoder_factory,
@@ -976,17 +1047,24 @@ pub(super) fn run_host_capture_encode_loop(
                         &nack_ring,
                         &mut need_idr,
                         &mut consecutive_encode_errors,
-                        None,
+                        retry_cap_kbps,
                         true,
                         &ctrl_out_tx,
                         &session_id,
                         &format!("{reason:?}"),
                     );
                     if !tiers_exhausted {
+                        if let Some(cap) = retry_cap_kbps {
+                            negotiated.bitrate_kbps = negotiated.bitrate_kbps.min(cap);
+                        } else {
+                            same_tier_first_frame_retries = 0;
+                        }
                         if let Ok(mut p) = pacer.lock() {
                             p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                             p.clear_video();
                         }
+                        has_encoded_idr_in_epoch = false;
+                        recovery_idr_rate_active = false;
                         last_idr_sent_at = None;
                         abr_state.reset(&negotiated, Instant::now());
                     }
@@ -1031,6 +1109,9 @@ pub(super) fn run_host_capture_encode_loop(
                                 p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                                 p.clear_video();
                             }
+                            same_tier_first_frame_retries = 0;
+                            has_encoded_idr_in_epoch = false;
+                            recovery_idr_rate_active = false;
                             last_idr_sent_at = None;
                             abr_state.reset(&negotiated, Instant::now());
                         }
@@ -1071,6 +1152,9 @@ pub(super) fn run_host_capture_encode_loop(
                                 p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                                 p.clear_video();
                             }
+                            same_tier_first_frame_retries = 0;
+                            has_encoded_idr_in_epoch = false;
+                            recovery_idr_rate_active = false;
                             last_idr_sent_at = None;
                             abr_state.reset(&negotiated, Instant::now());
                         }
@@ -1189,6 +1273,8 @@ pub(super) fn run_host_capture_encode_loop(
                                     pending_abr_res = None;
                                     pli_storm_window.clear();
                                     last_pli_backoff_at = None;
+                                    has_encoded_idr_in_epoch = false;
+                                    recovery_idr_rate_active = false;
                                     need_idr = true;
                                     last_idr_sent_at = None;
                                     abr_state.reset(&negotiated, Instant::now());
@@ -1324,6 +1410,8 @@ pub(super) fn run_host_capture_encode_loop(
                             pending_abr_res = None;
                             pli_storm_window.clear();
                             last_pli_backoff_at = None;
+                            has_encoded_idr_in_epoch = false;
+                            recovery_idr_rate_active = false;
                             need_idr = true;
                             last_idr_sent_at = None;
                             abr_state.reset(&negotiated, Instant::now());
@@ -1355,6 +1443,12 @@ pub(super) fn run_host_capture_encode_loop(
                         desired_bitrate_kbps,
                         now_promote,
                     );
+                    let effective_wan_after = is_wan && !direct_lan;
+                    let restored_enc_kbps = abr_state.encoder_bitrate_for_wire_budget(
+                        restored_kbps,
+                        effective_wan_after,
+                        cur_rtt_ms,
+                    );
                     negotiated.bitrate_kbps = restored_kbps;
                     if let Ok(mut p) = pacer.lock() {
                         if direct_lan {
@@ -1366,12 +1460,13 @@ pub(super) fn run_host_capture_encode_loop(
                         }
                         p.set_target_bitrate_kbps(restored_kbps);
                     }
-                    if restored_kbps != abr_state.applied_enc_bitrate_kbps() {
+                    if restored_enc_kbps != abr_state.applied_enc_bitrate_kbps() {
                         if let Some(enc) = encoder.as_mut().filter(|e| e.supports_dynamic_rate()) {
-                            if let Err(err) = enc.update_rate(restored_kbps, negotiated.fps) {
+                            if let Err(err) = enc.update_rate(restored_enc_kbps, negotiated.fps) {
                                 warn!("host encoder direct-UDP restore update_rate failed: {err}");
                             } else {
-                                abr_state.mark_encoder_rate_applied(restored_kbps, now_promote);
+                                abr_state.mark_encoder_rate_applied(restored_enc_kbps, now_promote);
+                                recovery_idr_rate_active = false;
                             }
                         } else if encoder.is_some() {
                             pending_abr_res = Some((
@@ -1385,18 +1480,19 @@ pub(super) fn run_host_capture_encode_loop(
                     pli_storm_window.clear();
                     last_pli_backoff_at = None;
                     info!(
-                        "host media path hot-upgraded to direct UDP {} (payload={}B, bitrate {} -> {}kbps)",
+                        "host media path hot-upgraded to direct UDP {} (payload={}B, wire {} -> {}kbps enc={}kbps)",
                         if direct_lan { "LAN" } else { "P2P" },
                         payload,
                         prev_kbps,
-                        restored_kbps
+                        restored_kbps,
+                        restored_enc_kbps
                     );
                 } else {
                     packetizer.set_max_payload_bytes(EASYTIER_SAFE_PAYLOAD_BYTES);
                     if let Ok(mut p) = pacer.lock() {
                         p.set_wan_mode(true);
                     }
-                    abr_state.set_lan_direct(false);
+                    abr_state.on_direct_udp_reverted();
                     warn!(
                         "host media path reverted to tunnel mode (payload={}B)",
                         EASYTIER_SAFE_PAYLOAD_BYTES
@@ -1430,6 +1526,11 @@ pub(super) fn run_host_capture_encode_loop(
             let bitrate_only = aligned_w == negotiated.encode_width
                 && aligned_h == negotiated.encode_height
                 && fps == encoder_configured_fps;
+            let enc_bitrate_kbps = abr_state.encoder_bitrate_for_wire_budget(
+                bitrate_kbps,
+                effective_wan,
+                cur_rtt_ms,
+            );
             encoder = None;
             match (encoder_factory)(EncoderConfig {
                 codec: negotiated.codec,
@@ -1437,7 +1538,7 @@ pub(super) fn run_host_capture_encode_loop(
                 width: aligned_w,
                 height: aligned_h,
                 fps: u32::from(fps.max(15)),
-                bitrate_kbps,
+                bitrate_kbps: enc_bitrate_kbps,
                 hdr: negotiated.hdr,
                 yuv444: negotiated.yuv444,
             }) {
@@ -1455,6 +1556,8 @@ pub(super) fn run_host_capture_encode_loop(
                         p.clear_video();
                     }
                     consecutive_encode_errors = 0;
+                    has_encoded_idr_in_epoch = false;
+                    recovery_idr_rate_active = false;
                     // Bitrate-only encoder recreation emits fresh VPS/SPS/PPS + IDR with identical
                     // geometry and fps, so keep session_epoch unchanged to avoid tearing down the
                     // client hardware decoder, flushing audio jitter, or triggering a PLI round-trip.
@@ -1470,11 +1573,17 @@ pub(super) fn run_host_capture_encode_loop(
                     }
                     need_idr = true;
                     last_idr_sent_at = None;
-                    abr_state.note_encoder_recreated(bitrate_kbps, Instant::now());
+                    abr_state.note_encoder_recreated(enc_bitrate_kbps, Instant::now());
                     info!(
                         target: LOG_DISPLAY,
-                        "host ABR encoder recreated: epoch={} bitrate_only={} {}x{}@{}fps target={}kbps",
-                        target_epoch, bitrate_only, aligned_w, aligned_h, encoder_configured_fps, bitrate_kbps
+                        "host ABR encoder recreated: epoch={} bitrate_only={} {}x{}@{}fps wire={}kbps enc={}kbps",
+                        target_epoch,
+                        bitrate_only,
+                        aligned_w,
+                        aligned_h,
+                        encoder_configured_fps,
+                        bitrate_kbps,
+                        enc_bitrate_kbps
                     );
                     let mut profile_to_send = negotiated.clone();
                     if bitrate_only {
@@ -1511,6 +1620,9 @@ pub(super) fn run_host_capture_encode_loop(
                             p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                             p.clear_video();
                         }
+                        same_tier_first_frame_retries = 0;
+                        has_encoded_idr_in_epoch = false;
+                        recovery_idr_rate_active = false;
                         last_idr_sent_at = None;
                         abr_state.reset(&negotiated, Instant::now());
                     }
@@ -1518,16 +1630,22 @@ pub(super) fn run_host_capture_encode_loop(
             }
         }
 
-        // Level-triggered encoder bitrate reconciliation: if a previous ABR recovery/backoff step
-        // was deferred by cooldown or delta threshold and ABR target has since stabilized, push
-        // the pending rate once cooldown clears so the hardware encoder never stays stuck below target.
-        if let Some(enc) = encoder.as_mut().filter(|e| e.supports_dynamic_rate()) {
-            let now = Instant::now();
-            if abr_state.should_update_encoder_rate(negotiated.bitrate_kbps, now) {
-                if let Err(err) = enc.update_rate(negotiated.bitrate_kbps, negotiated.fps) {
-                    warn!("host encoder deferred update_rate failed: {err}");
-                } else {
-                    abr_state.mark_encoder_rate_applied(negotiated.bitrate_kbps, now);
+        // Level-triggered encoder bitrate reconciliation: partition wire budget into video
+        // bitrate + FEC parity so encoded video + FEC never exceeds the pacer drain budget.
+        let target_enc_kbps = abr_state.encoder_bitrate_for_wire_budget(
+            negotiated.bitrate_kbps,
+            effective_wan,
+            cur_rtt_ms,
+        );
+        if !recovery_idr_rate_active {
+            if let Some(enc) = encoder.as_mut().filter(|e| e.supports_dynamic_rate()) {
+                let now = Instant::now();
+                if abr_state.should_update_encoder_rate(target_enc_kbps, now) {
+                    if let Err(err) = enc.update_rate(target_enc_kbps, negotiated.fps) {
+                        warn!("host encoder deferred update_rate failed: {err}");
+                    } else {
+                        abr_state.mark_encoder_rate_applied(target_enc_kbps, now);
+                    }
                 }
             }
         }
@@ -1621,6 +1739,7 @@ pub(super) fn run_host_capture_encode_loop(
         };
         let frame_to_encode = if has_unencoded_fresh && pacing_ready && !pacer_busy_for_p_frame {
             has_unencoded_fresh = false;
+            pacer_skip_marked_pts = None;
             next_encode_deadline = Some(now_enc + effective_period);
             last_frame.as_ref()
         } else if !has_unencoded_fresh && !pacer_busy_for_p_frame {
@@ -1646,6 +1765,10 @@ pub(super) fn run_host_capture_encode_loop(
             }
         } else {
             if pacer_busy_for_p_frame {
+                if has_unencoded_fresh && pacing_ready && pacer_skip_marked_pts != Some(last_fresh_pts_us) {
+                    pacer_skip_marked_pts = Some(last_fresh_pts_us);
+                    diag_pacer_skip = diag_pacer_skip.saturating_add(1);
+                }
                 std::thread::sleep(Duration::from_millis(4));
             }
             None
@@ -1661,6 +1784,27 @@ pub(super) fn run_host_capture_encode_loop(
             if submitted_idr {
                 need_idr = false;
                 last_idr_sent_at = Some(Instant::now());
+                // Under high loss or repeat PLIs on WAN, temporarily cap the recovery IDR
+                // bitrate so the keyframe stays compact and reassemblable instead of
+                // triggering a 250KB-IDR PLI death spiral.
+                if enc.supports_dynamic_rate()
+                    && effective_wan
+                    && (live_loss_bps.load(Ordering::Relaxed) >= 800
+                        || pli_storm_window.len() >= 2)
+                {
+                    let compact_idr_kbps =
+                        (target_enc_kbps / 2).clamp(2_500, 6_000).min(target_enc_kbps);
+                    if compact_idr_kbps < abr_state.applied_enc_bitrate_kbps()
+                        && enc.update_rate(compact_idr_kbps, negotiated.fps).is_ok()
+                    {
+                        recovery_idr_rate_active = true;
+                    }
+                }
+            } else if recovery_idr_rate_active && enc.supports_dynamic_rate() {
+                if enc.update_rate(target_enc_kbps, negotiated.fps).is_ok() {
+                    abr_state.mark_encoder_rate_applied(target_enc_kbps, Instant::now());
+                }
+                recovery_idr_rate_active = false;
             }
             if enc_submit_times.len() >= 16 {
                 enc_submit_times.pop_front();
@@ -1716,6 +1860,9 @@ pub(super) fn run_host_capture_encode_loop(
                             p.set_target_bitrate_kbps(negotiated.bitrate_kbps);
                             p.clear_video();
                         }
+                        same_tier_first_frame_retries = 0;
+                        has_encoded_idr_in_epoch = false;
+                        recovery_idr_rate_active = false;
                         last_idr_sent_at = None;
                         abr_state.reset(&negotiated, Instant::now());
                     }
@@ -1735,6 +1882,7 @@ pub(super) fn run_host_capture_encode_loop(
             }
             enc_samples.push(pure_enc_us);
             if pkt.is_keyframe {
+                has_encoded_idr_in_epoch = true;
                 diag_idr = diag_idr.saturating_add(1);
                 diag_max_idr_bytes = diag_max_idr_bytes.max(pkt.data.len());
                 let now_idr = Instant::now();
@@ -1760,12 +1908,18 @@ pub(super) fn run_host_capture_encode_loop(
                         .round() as u32;
                     let clamped_kbps = next_kbps.max(floor);
                     if clamped_kbps < negotiated.bitrate_kbps {
+                        let next_enc_kbps = abr_state.encoder_bitrate_for_wire_budget(
+                            clamped_kbps,
+                            effective_wan,
+                            cur_rtt_ms,
+                        );
                         warn!(
-                            "host PLI storm ({} requests/2s with {}KB IDR); backing off bitrate {} -> {} kbps",
+                            "host PLI storm ({} requests/2s with {}KB IDR); backing off wire {} -> {} kbps (enc={} kbps)",
                             pli_storm_window.len(),
                             pkt.data.len() / 1024,
                             negotiated.bitrate_kbps,
-                            clamped_kbps
+                            clamped_kbps,
+                            next_enc_kbps
                         );
                         abr_state.on_pli_storm_backoff(clamped_kbps, now_idr);
                         if encoder.as_ref().is_none_or(|e| e.supports_dynamic_rate()) {
@@ -1774,7 +1928,10 @@ pub(super) fn run_host_capture_encode_loop(
                                 p.set_target_bitrate_kbps(clamped_kbps);
                             }
                             if let Some(enc) = encoder.as_mut() {
-                                let _ = enc.update_rate(clamped_kbps, negotiated.fps);
+                                if enc.update_rate(next_enc_kbps, negotiated.fps).is_ok() {
+                                    abr_state.mark_encoder_rate_applied(next_enc_kbps, now_idr);
+                                    recovery_idr_rate_active = false;
+                                }
                             }
                         } else {
                             // AMF ignores live bitrate updates; recreate encoder + pacer together
@@ -1862,6 +2019,14 @@ pub(super) fn run_host_capture_encode_loop(
             let measured_kbps = (((window_bytes_sent as f64) * 8.0) / (secs * 1000.0)) as u32;
             last_measured_kbps = measured_kbps;
             let measured_fps = ((f64::from(window_frames_sent)) / secs).round() as u16;
+            let live_rtt_ms = (host_rtt_us.load(Ordering::Relaxed) as f32) / 1000.0;
+            let live_loss_pct = (live_loss_bps.load(Ordering::Relaxed) as f32) / 100.0;
+            let live_fec_pct = compute_fec_overhead_ratio(
+                false,
+                live_loss_pct / 100.0,
+                effective_wan,
+                live_rtt_ms,
+            ) * 100.0;
             let stats = TelemetryStats {
                 session_epoch: active_epoch.load(Ordering::Relaxed),
                 capture_p50_us: percentile_u32(&mut cap_samples, 50),
@@ -1873,9 +2038,10 @@ pub(super) fn run_host_capture_encode_loop(
                 pack_p50_us: percentile_u32(&mut pack_samples, 50),
                 decode_p50_us: 0,
                 render_p50_us: 0,
-                rtt_ms: (host_rtt_us.load(Ordering::Relaxed) as f32) / 1000.0,
-                loss_rate_pct: (live_loss_bps.load(Ordering::Relaxed) as f32) / 100.0,
+                rtt_ms: live_rtt_ms,
+                loss_rate_pct: live_loss_pct,
                 fec_recovery_pct: 0.0,
+                fec_overhead_pct: live_fec_pct,
                 bitrate_kbps: measured_kbps,
                 fps: measured_fps,
                 encoder_backend: encoder
@@ -1895,7 +2061,7 @@ pub(super) fn run_host_capture_encode_loop(
                 let in_ev = host_in_ev.swap(0, Ordering::Relaxed);
                 info!(
                     target: LOG_DISPLAY,
-                    "host pipeline stats (2s): tier={}/{} epoch={} cap={} enc={} idr={} max_idr_kb={} max_shards={} send_ok={} pacer_drop={} in_ev={} | cap={:.1}ms csc={:.1}ms enc={:.1}ms rtt={:.1}ms {}kbps(target={}kbps enc={}kbps) {}fps",
+                    "host pipeline stats (2s): tier={}/{} epoch={} cap={} enc={} idr={} max_idr_kb={} max_shards={} send_ok={} pacer_drop={} pacer_skip={} in_ev={} | cap={:.1}ms csc={:.1}ms enc={:.1}ms rtt={:.1}ms loss={:.1}% fec={:.0}% {}kbps(wire={}kbps enc={}kbps) {}fps",
                     current_tier_idx + 1,
                     tiers.len(),
                     stats.session_epoch,
@@ -1906,11 +2072,14 @@ pub(super) fn run_host_capture_encode_loop(
                     diag_max_shards,
                     diag_send_ok,
                     diag_send_drop,
+                    diag_pacer_skip,
                     in_ev,
                     stats.capture_p50_us as f32 / 1000.0,
                     stats.convert_p50_us as f32 / 1000.0,
                     stats.encode_p50_us as f32 / 1000.0,
                     stats.rtt_ms,
+                    stats.loss_rate_pct,
+                    stats.fec_overhead_pct,
                     stats.bitrate_kbps,
                     negotiated.bitrate_kbps,
                     abr_state.applied_enc_bitrate_kbps(),
@@ -1921,6 +2090,7 @@ pub(super) fn run_host_capture_encode_loop(
                 diag_idr = 0;
                 diag_send_ok = 0;
                 diag_send_drop = 0;
+                diag_pacer_skip = 0;
                 diag_max_shards = 0;
                 diag_max_idr_bytes = 0;
             }

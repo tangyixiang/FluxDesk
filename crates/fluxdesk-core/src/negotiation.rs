@@ -75,6 +75,20 @@ pub fn supports_mutual_yuv444(
     })
 }
 
+/// Returns true only when host hardware encoder and client hardware decoder share YUV 4:4:4.
+pub fn supports_mutual_hw_yuv444(
+    host_caps: &NodeCapabilities,
+    client_decoders: &[CodecCapability],
+) -> bool {
+    host_caps.media.encoders.iter().any(|enc| {
+        enc.is_hardware
+            && enc.supports_yuv444
+            && client_decoders
+                .iter()
+                .any(|dec| dec.is_hardware && dec.codec == enc.codec && dec.supports_yuv444)
+    })
+}
+
 /// Generate the single authoritative ordered negotiation ladder (Tier 1..Tier 4)
 /// from host encoder capabilities and client decoder capabilities.
 pub fn build_profile_ladder(
@@ -109,8 +123,14 @@ pub fn build_profile_ladder(
     let capture_width = (raw_cap_w.max(320) + 1) & !1;
     let capture_height = (raw_cap_h.max(180) + 1) & !1;
 
+    let display_max_fps = target_display
+        .map(|d| d.refresh_hz)
+        .filter(|&hz| hz >= 30)
+        .and_then(|hz| u16::try_from(hz).ok())
+        .unwrap_or(240);
     let req_fps = u16::try_from(spec.fps.unwrap_or(60))
         .unwrap_or(60)
+        .min(display_max_fps)
         .clamp(15, 240);
     let wan_start_cap = if u64::from(capture_width) * u64::from(capture_height) >= 2560 * 1440 {
         16_000
@@ -646,5 +666,43 @@ mod tests {
         assert_eq!(fit_within_bounds(3024, 1964, 2560, 2560), (2560, 1662));
         assert_eq!(fit_within_bounds(2160, 3840, 2560, 2560), (1440, 2560));
         assert_eq!(fit_within_bounds(1920, 1080, 2560, 2560), (1920, 1080));
+    }
+
+    #[test]
+    fn build_profile_ladder_clamps_fps_to_target_display_refresh_hz() {
+        let host_60 = node(
+            vec![cap(VideoCodec::Hevc, MediaBackend::FfmpegNvenc, true, 3840, 2160, 120, 10)],
+            Vec::new(),
+            Some((2560, 1440)),
+        );
+        let client = node(
+            Vec::new(),
+            vec![cap(VideoCodec::Hevc, MediaBackend::FfmpegD3d11va, true, 3840, 2160, 120, 10)],
+            None,
+        );
+        let mut spec = default_spec();
+        spec.fps = Some(120);
+
+        let ladder_60 = build_profile_ladder(
+            &host_60,
+            &client,
+            &client.media.decoders,
+            &spec,
+            RouteKind::DirectUdpP2p,
+            false,
+        );
+        assert_eq!(ladder_60[0].fps, 60);
+
+        let mut host_144 = host_60;
+        host_144.displays[0].refresh_hz = 144;
+        let ladder_144 = build_profile_ladder(
+            &host_144,
+            &client,
+            &client.media.decoders,
+            &spec,
+            RouteKind::DirectUdpP2p,
+            false,
+        );
+        assert_eq!(ladder_144[0].fps, 120);
     }
 }

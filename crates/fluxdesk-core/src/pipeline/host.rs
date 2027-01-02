@@ -15,8 +15,9 @@ use fluxdesk_platform::{
 use fluxdesk_proto::{
     ControlMessage, InputEvent, MediaDatagramHeader, MediaDatagramType, decode_fast_nack_datagram,
     decode_fast_pli_datagram, decode_mouse_abs_datagram_stamped, decode_mouse_rel_datagram,
-    decode_twcc_feedback_datagram, encode_audio_datagram, encode_media_pong, encode_wire_send_ts,
-    read_frame, stamp_transport_seq, stamp_wire_send_ts, write_frame,
+    decode_mouse_wheel_datagram, decode_twcc_feedback_datagram, encode_audio_datagram,
+    encode_media_pong, encode_wire_send_ts, read_frame, stamp_transport_seq, stamp_wire_send_ts,
+    write_frame,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
@@ -110,6 +111,52 @@ impl MouseAbsReorderFilter {
             }
         }
         self.last = Some((epoch, ts_us, now));
+        true
+    }
+}
+
+/// Deduplicates UDP `MouseWheel` datagrams by `(session_epoch, seq)` across a 64-packet sliding
+/// window without dropping valid slightly reordered additive wheel ticks.
+#[derive(Debug, Default)]
+pub(super) struct MouseWheelDedupFilter {
+    state: Option<(u32, u32, u64, Instant)>,
+}
+
+impl MouseWheelDedupFilter {
+    pub(super) fn accept(&mut self, epoch: u32, seq: u32, now: Instant) -> bool {
+        let Some((last_epoch, max_seq, mask, last_at)) = self.state else {
+            self.state = Some((epoch, seq, 1u64, now));
+            return true;
+        };
+        if epoch != last_epoch
+            || now.saturating_duration_since(last_at) >= MOUSE_ABS_REORDER_IDLE_RESET
+        {
+            self.state = Some((epoch, seq, 1u64, now));
+            return true;
+        }
+        let diff = seq.wrapping_sub(max_seq) as i32;
+        if diff == 0 {
+            return false;
+        }
+        if diff > 0 {
+            let shift = diff as u32;
+            let next_mask = if shift >= 64 {
+                1u64
+            } else {
+                (mask << shift) | 1u64
+            };
+            self.state = Some((epoch, seq, next_mask, now));
+            return true;
+        }
+        let back = (-diff) as u32;
+        if back >= 64 {
+            return false;
+        }
+        let bit = 1u64 << back;
+        if (mask & bit) != 0 {
+            return false;
+        }
+        self.state = Some((epoch, max_seq, mask | bit, now));
         true
     }
 }
@@ -354,7 +401,6 @@ pub fn spawn_host_media_pipeline(
     let host_clip_fwd_task = spawn_dedicated_clipboard_channel_bridge(
         params.session_id.clone(),
         host_clip_rx,
-        ctrl_out_tx.clone(),
         host_clip_sink.clone(),
         params.clipboard_channel_rx,
         "host",
@@ -459,7 +505,9 @@ pub fn spawn_host_media_pipeline(
                             session_epoch, last_good_frame_id
                         );
                     }
-                    let _ = enc_cmd_tr.send(HostEncoderCmd::ForceIdr);
+                    let _ = enc_cmd_tr.send(HostEncoderCmd::ForceIdr {
+                        requested_epoch: session_epoch,
+                    });
                 }
                 Ok(ControlMessage::FallbackRequest {
                     session_epoch,
@@ -515,10 +563,17 @@ pub fn spawn_host_media_pipeline(
                         reset_abr: true,
                     });
                 }
+                Ok(ControlMessage::SetQualityMode { mode }) => {
+                    info!(target: LOG_DISPLAY, "host received SetQualityMode: mode={mode:?}");
+                    manual_q_tr.store(false, Ordering::Relaxed);
+                    let _ = enc_cmd_tr.send(HostEncoderCmd::SetQualityMode { mode });
+                }
                 Ok(ControlMessage::ReceiverFeedback {
                     loss_rate_pct,
                     delay_gradient_us,
                     delivered_kbps,
+                    decode_p50_us,
+                    render_p50_us,
                     ..
                 }) => {
                     if let Ok(g) = privacy_tr.lock() {
@@ -537,6 +592,8 @@ pub fn spawn_host_media_pipeline(
                             loss_rate_pct,
                             delay_gradient_us,
                             delivered_kbps,
+                            decode_p50_us,
+                            render_p50_us,
                         });
                     }
                 }
@@ -690,6 +747,7 @@ pub fn spawn_host_media_pipeline(
     let media_tx_pong = media_tx.clone();
     let udp_read_task = tokio::spawn(async move {
         let mut mouse_abs_filter = MouseAbsReorderFilter::default();
+        let mut mouse_wheel_filter = MouseWheelDedupFilter::default();
         while !shutdown_udp.load(Ordering::Relaxed) {
             let Some(bytes) = media_channel.recv_datagram().await else {
                 break;
@@ -712,6 +770,14 @@ pub fn spawn_host_media_pipeline(
                         y,
                     }));
                 }
+            } else if let Some((dg_epoch, seq, dx, dy, _ts_us)) =
+                decode_mouse_wheel_datagram(&bytes)
+            {
+                if mouse_wheel_filter.accept(dg_epoch, seq, Instant::now()) {
+                    host_in_udp.fetch_add(1, Ordering::Relaxed);
+                    let _ = input_tx_udp
+                        .send(HostInputCmd::Event(InputEvent::MouseWheel { dx, dy }));
+                }
             } else if let Some(nack) = decode_fast_nack_datagram(&bytes) {
                 if nack.session_epoch == epoch_udp.load(Ordering::Relaxed) {
                     resend_nack_shards(
@@ -725,9 +791,9 @@ pub fn spawn_host_media_pipeline(
                     );
                 }
             } else if let Some(pli) = decode_fast_pli_datagram(&bytes) {
-                if pli.session_epoch == epoch_udp.load(Ordering::Relaxed) {
-                    let _ = enc_cmd_udp.send(HostEncoderCmd::ForceIdr);
-                }
+                let _ = enc_cmd_udp.send(HostEncoderCmd::ForceIdr {
+                    requested_epoch: pli.session_epoch,
+                });
             } else if let Some(twcc) = decode_twcc_feedback_datagram(&bytes) {
                 let now_ms = (feedback_epoch_origin.elapsed().as_millis() as u64).max(1);
                 last_udp_twcc_udp.store(now_ms, Ordering::Relaxed);
@@ -740,10 +806,16 @@ pub fn spawn_host_media_pipeline(
                     loss_rate_pct,
                     delay_gradient_us: twcc.delay_gradient_us,
                     delivered_kbps: twcc.delivered_kbps,
+                    decode_p50_us: twcc.decode_p50_us,
+                    render_p50_us: twcc.render_p50_us,
                 });
             } else if let Ok(hdr) = MediaDatagramHeader::decode(&bytes) {
                 if hdr.packet_type() == Some(MediaDatagramType::MediaPing) {
-                    let pong = encode_media_pong(hdr.session_epoch, hdr.frame_id, hdr.capture_ts_us);
+                    let pong = encode_media_pong(
+                        epoch_udp.load(Ordering::Relaxed),
+                        hdr.frame_id,
+                        hdr.capture_ts_us,
+                    );
                     let _ = media_tx_pong.try_send_datagram(&pong);
                 }
             }

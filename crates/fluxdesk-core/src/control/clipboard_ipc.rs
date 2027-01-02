@@ -1401,8 +1401,10 @@ mod windows_agent {
                                 retry_deadline = None;
                                 retry_attempts = 0;
                                 if turned_on {
-                                    poll_state.last_win_seq = None;
-                                    change_notify.notify_one();
+                                    // Seed current Windows clipboard sequence number as baseline so
+                                    // pre-existing host clipboard content is not auto-pushed on connect.
+                                    let seq = windows_clipboard_sequence_number();
+                                    poll_state.last_win_seq = (seq != 0).then_some(seq);
                                 } else if !enabled {
                                     poll_state.last_win_seq = None;
                                 }

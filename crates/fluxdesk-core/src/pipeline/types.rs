@@ -11,7 +11,7 @@ use fluxdesk_codec::{
 use fluxdesk_platform::DisplaySessionGuard;
 use fluxdesk_proto::{
     CodecCapability, CursorShapeUpdate, FallbackReason, InputEvent, MediaBackend, NodeCapabilities,
-    OsKind, StreamProfile, StreamRequestSpec, TelemetryStats, VideoCodec,
+    OsKind, StreamProfile, StreamQualityMode, StreamRequestSpec, TelemetryStats, VideoCodec,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -281,7 +281,9 @@ pub(super) enum ClientDecodeEvent {
 }
 
 pub(super) enum HostEncoderCmd {
-    ForceIdr,
+    ForceIdr {
+        requested_epoch: u32,
+    },
     ReconfigureResolution {
         width: u32,
         height: u32,
@@ -293,6 +295,11 @@ pub(super) enum HostEncoderCmd {
         loss_rate_pct: f32,
         delay_gradient_us: i32,
         delivered_kbps: u32,
+        decode_p50_us: u32,
+        render_p50_us: u32,
+    },
+    SetQualityMode {
+        mode: StreamQualityMode,
     },
     AdvanceTier {
         session_epoch: u32,

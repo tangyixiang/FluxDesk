@@ -19,8 +19,9 @@ use super::abr::{
     HostAbrAction, HostAbrState, should_apply_encoder_rate_update,
     should_recreate_encoder_for_rate,
 };
+use super::client::{HeartbeatAction, evaluate_client_heartbeat};
 use super::clipboard_bridge::spawn_dedicated_clipboard_channel_bridge;
-use super::host::MouseAbsReorderFilter;
+use super::host::{MouseAbsReorderFilter, MouseWheelDedupFilter};
 use super::host_capture::{match_encode_submit_time, record_pli_request};
 
 use std::net::SocketAddr;
@@ -1586,14 +1587,12 @@ fn match_encode_submit_time_aligns_by_pts_after_encoder_drops() {
 async fn dedicated_clipboard_channel_offloads_bulk_files_off_primary_control_stream() {
     let mut rig = setup_quic_rig().await;
     let (clip_tx, clip_rx) = mpsc::unbounded_channel();
-    let (fallback_tx, mut fallback_rx) = mpsc::unbounded_channel();
     let (chan_tx, chan_rx) = mpsc::unbounded_channel();
     let sink = ClipboardSink::with_enabled(Arc::new(AtomicBool::new(false)));
 
     let bridge = spawn_dedicated_clipboard_channel_bridge(
         "sess-dedicated-clip".to_string(),
         clip_rx,
-        fallback_tx,
         sink,
         Some(chan_rx),
         "test-client",
@@ -1630,48 +1629,55 @@ async fn dedicated_clipboard_channel_offloads_bulk_files_off_primary_control_str
         }
         other => panic!("expected ClipboardUpdate::Files on dedicated channel, got {other:?}"),
     }
-    assert!(
-        fallback_rx.try_recv().is_err(),
-        "primary control channel must receive zero ClipboardUpdate frames when dedicated channel is attached"
-    );
 
     bridge.abort();
     let _ = bridge.await;
 }
 
 #[tokio::test]
-async fn dedicated_clipboard_channel_falls_back_to_primary_control_when_unattached() {
+async fn dedicated_clipboard_channel_queues_until_attach_and_keeps_latest() {
+    let mut rig = setup_quic_rig().await;
     let (clip_tx, clip_rx) = mpsc::unbounded_channel();
-    let (fallback_tx, mut fallback_rx) = mpsc::unbounded_channel();
+    let (chan_tx, chan_rx) = mpsc::unbounded_channel();
     let sink = ClipboardSink::with_enabled(Arc::new(AtomicBool::new(false)));
 
     let bridge = spawn_dedicated_clipboard_channel_bridge(
-        "sess-fallback-clip".to_string(),
+        "sess-late-attach-clip".to_string(),
         clip_rx,
-        fallback_tx,
         sink,
-        None,
-        "test-fallback",
+        Some(chan_rx),
+        "test-late-attach",
     );
 
+    // Send two items before the dedicated channel attaches; only the latest should drain on attach.
     clip_tx
         .send(ClipboardOutbound::Legacy(ClipboardPayload::Text {
-            content: "hello fallback".to_string(),
+            content: "stale".to_string(),
             sha256: "sha1".to_string(),
             origin_device_id: "mac".to_string(),
         }))
         .unwrap();
+    clip_tx
+        .send(ClipboardOutbound::Legacy(ClipboardPayload::Text {
+            content: "latest".to_string(),
+            sha256: "sha2".to_string(),
+            origin_device_id: "mac".to_string(),
+        }))
+        .unwrap();
 
-    let msg = tokio::time::timeout(Duration::from_secs(2), fallback_rx.recv())
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    chan_tx.send(rig.client_sess).unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(3), rig.host_sess.recv_control())
         .await
-        .expect("fallback delivery")
-        .expect("fallback msg");
+        .expect("late-attached dedicated channel delivery")
+        .expect("decode ClipboardUpdate");
     assert!(matches!(
-        msg,
+        received,
         ControlMessage::ClipboardUpdate {
             payload: ClipboardPayload::Text { ref content, .. },
             ..
-        } if content == "hello fallback"
+        } if content == "latest"
     ));
 
     bridge.abort();
@@ -1980,4 +1986,243 @@ async fn client_pipeline_replies_pong_to_host_ping() {
         session_id: "sess-pong".to_string(),
     });
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+}
+
+#[test]
+fn mouse_wheel_dedup_filter_allows_reordered_unique_and_drops_duplicates() {
+    let t0 = Instant::now();
+    let mut f = MouseWheelDedupFilter::default();
+
+    assert!(f.accept(1, 10, t0));
+    assert!(f.accept(1, 12, t0 + Duration::from_millis(5)));
+    // Reordered unique seq 11 still accepted (additive wheel delta).
+    assert!(f.accept(1, 11, t0 + Duration::from_millis(8)));
+    // Exact duplicates dropped.
+    assert!(!f.accept(1, 11, t0 + Duration::from_millis(9)));
+    assert!(!f.accept(1, 12, t0 + Duration::from_millis(10)));
+    // Epoch switch resets sequence window.
+    assert!(f.accept(2, 10, t0 + Duration::from_millis(12)));
+    // Idle > 2s resets window.
+    assert!(f.accept(2, 10, t0 + Duration::from_secs(3)));
+}
+
+#[test]
+fn client_heartbeat_probes_tcp_when_udp_alive_and_times_out_when_both_silent() {
+    let timeout = Duration::from_secs(16);
+
+    // Healthy when recent activity on both channels.
+    assert_eq!(
+        evaluate_client_heartbeat(
+            StreamPhase::Streaming,
+            Duration::from_secs(0),
+            Duration::from_secs(4),
+            true,
+            timeout,
+        ),
+        HeartbeatAction::Healthy
+    );
+
+    // Live UDP streaming with stalled TCP triggers proactive ProbeControl instead of killing at 16s.
+    assert_eq!(
+        evaluate_client_heartbeat(
+            StreamPhase::Streaming,
+            Duration::from_secs(0),
+            Duration::from_secs(9),
+            true,
+            timeout,
+        ),
+        HeartbeatAction::ProbeControl
+    );
+    assert_eq!(
+        evaluate_client_heartbeat(
+            StreamPhase::Streaming,
+            Duration::from_secs(0),
+            Duration::from_secs(20),
+            true,
+            timeout,
+        ),
+        HeartbeatAction::ProbeControl
+    );
+
+    // Extended 2x ctrl_silence (32s) still times out cleanly even if UDP keeps arriving.
+    assert_eq!(
+        evaluate_client_heartbeat(
+            StreamPhase::Streaming,
+            Duration::from_secs(0),
+            Duration::from_secs(32),
+            true,
+            timeout,
+        ),
+        HeartbeatAction::TimedOut
+    );
+
+    // Both channels silent times out promptly at 1x heartbeat_timeout.
+    assert_eq!(
+        evaluate_client_heartbeat(
+            StreamPhase::Streaming,
+            Duration::from_secs(16),
+            Duration::from_secs(16),
+            false,
+            timeout,
+        ),
+        HeartbeatAction::TimedOut
+    );
+}
+
+#[test]
+fn host_abr_direct_p2p_lifts_ceiling_above_12ms_and_conserves_fec_wire_budget() {
+    let mut p4k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::FfmpegNvenc,
+        MediaBackend::FfmpegD3d11va,
+    );
+    p4k.capture_width = 3840;
+    p4k.capture_height = 2160;
+    p4k.encode_width = 3840;
+    p4k.encode_height = 2160;
+    p4k.fps = 60;
+    p4k.bitrate_kbps = 12_000;
+
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p4k, RouteKind::EasyTierP2p, t0);
+    let _ = abr.on_direct_udp_promoted(false, 12_000, t0);
+    assert_eq!(abr.abr.max_bitrate_kbps(), 12_000);
+
+    // Warmup + sustained clean 14.5ms RTT (above old 12ms gate) for >= 3s unlocks 28 Mbps 4K ceiling.
+    let mut t = t0 + Duration::from_secs(4);
+    let _ = abr.on_feedback_with_rtt(0.0, 0, 8_000, 14.5, false, t);
+    assert_eq!(abr.abr.max_bitrate_kbps(), 12_000);
+    for _ in 0..16 {
+        t += Duration::from_millis(250);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, 8_000, 14.5, false, t);
+    }
+    assert_eq!(abr.abr.max_bitrate_kbps(), 28_000);
+
+    // Under sustained 15% WAN loss, video encoder budget shrinks to reserve FEC parity headroom.
+    let enc_clean = abr.encoder_bitrate_for_wire_budget(16_000, true, 14.5);
+    assert!(enc_clean <= 15_200 && enc_clean >= 14_900, "got {enc_clean}");
+    for _ in 0..6 {
+        t += Duration::from_millis(200);
+        let _ = abr.on_feedback_with_rtt(15.0, 0, 8_000, 14.5, false, t);
+    }
+    let enc_lossy = abr.encoder_bitrate_for_wire_budget(10_000, true, 14.5);
+    assert!(
+        enc_lossy <= 7_200 && enc_lossy >= 6_500,
+        "expected FEC-conserved encoder bitrate ~6.9 Mbps for 10 Mbps wire at 15% loss, got {enc_lossy}"
+    );
+}
+
+#[test]
+fn stage_c_decode_overload_downscales_4k_to_2k_and_sharp_mode_restores_native() {
+    use fluxdesk_proto::StreamQualityMode;
+
+    let mut p4k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::FfmpegNvenc,
+        MediaBackend::FfmpegSw,
+    );
+    p4k.capture_width = 3840;
+    p4k.capture_height = 2160;
+    p4k.encode_width = 3840;
+    p4k.encode_height = 2160;
+    p4k.fps = 60;
+    p4k.bitrate_kbps = 20_000;
+
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p4k, RouteKind::LanDirect, t0);
+    assert_eq!(abr.active_scale_pct(), 100);
+
+    // Even on clean 0% loss LAN, sustained 45ms client SW decode (> 12ms budget at 60fps)
+    // must trigger a smooth step-down from 4K -> 2K within ~1.6s.
+    let mut t = t0 + Duration::from_secs(5);
+    let mut scaled = None;
+    for _ in 0..10 {
+        t += Duration::from_millis(250);
+        if let Some(HostAbrAction::Resolution { width, height, .. }) =
+            abr.on_feedback_with_telemetry(0.0, 0, 14_000, 2.0, 45_000, 600, false, t)
+        {
+            scaled = Some((width, height));
+            break;
+        }
+    }
+    assert_eq!(scaled, Some((2560, 1440)));
+    assert_eq!(abr.active_scale_pct(), 67);
+
+    // Switching to Sharp mode immediately restores native 4K resolution and blocks downscale.
+    let restore = abr.set_quality_mode(StreamQualityMode::Sharp, t + Duration::from_secs(1));
+    assert!(matches!(
+        restore,
+        Some(HostAbrAction::Resolution {
+            width: 3840,
+            height: 2160,
+            ..
+        })
+    ));
+    assert_eq!(abr.active_scale_pct(), 100);
+    for _ in 0..12 {
+        t += Duration::from_millis(300);
+        assert!(!matches!(
+            abr.on_feedback_with_telemetry(0.0, 0, 14_000, 2.0, 45_000, 600, false, t),
+            Some(HostAbrAction::Resolution { .. })
+        ));
+    }
+}
+
+#[test]
+fn stage_c_auto_downscaled_resolution_recovers_once_decode_and_network_clear() {
+    let mut p4k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::FfmpegNvenc,
+        MediaBackend::FfmpegD3d11va,
+    );
+    p4k.capture_width = 3840;
+    p4k.capture_height = 2160;
+    p4k.encode_width = 3840;
+    p4k.encode_height = 2160;
+    p4k.fps = 60;
+    p4k.bitrate_kbps = 16_000;
+
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p4k, RouteKind::DirectUdpP2p, t0);
+    let mut t = t0 + Duration::from_secs(5);
+
+    // Trigger 4K -> 2K downscale via sustained 24ms client decode pressure.
+    let mut stepped_down = false;
+    for _ in 0..10 {
+        t += Duration::from_millis(250);
+        if matches!(
+            abr.on_feedback_with_telemetry(0.0, 0, 12_000, 14.0, 24_000, 500, false, t),
+            Some(HostAbrAction::Resolution {
+                width: 2560,
+                height: 1440,
+                ..
+            })
+        ) {
+            stepped_down = true;
+            break;
+        }
+    }
+    assert!(stepped_down);
+
+    // Once decode drops to 1.2ms on a clean 16 Mbps link for >= 8s, resolution recovers to 4K.
+    let mut recovered = false;
+    for _ in 0..45 {
+        t += Duration::from_millis(250);
+        if matches!(
+            abr.on_feedback_with_telemetry(0.0, 0, 14_000, 14.0, 1_200, 500, false, t),
+            Some(HostAbrAction::Resolution {
+                width: 3840,
+                height: 2160,
+                ..
+            })
+        ) {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(recovered, "expected clean low-decode feedback to recover 2K -> 4K");
+    assert_eq!(abr.active_scale_pct(), 100);
 }

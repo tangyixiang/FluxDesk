@@ -20,6 +20,7 @@ use crate::discovery::DeviceSnapshot;
 use crate::mux::{
     ClientMediaChannel, ControlSession, connect_control_session_with_password, send_file_over_tcp,
 };
+use crate::negotiation::supports_mutual_hw_yuv444;
 use crate::negotiation::supports_mutual_yuv444;
 use crate::pipeline::{
     ClientPipelineParams, CursorShapeSink, DecodedFrameSink, LiveStreamHudStats, StreamExitReason,
@@ -42,6 +43,7 @@ pub struct ActiveStreamSession {
     pub remote_privacy_supported: bool,
     pub remote_display_match_supported: bool,
     pub supports_yuv444: bool,
+    pub supports_hw_yuv444: bool,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMessage>,
     pub hud_stats: Arc<Mutex<LiveStreamHudStats>>,
@@ -389,6 +391,8 @@ pub async fn start_stream_session(
     let remote_display_match_supported = remote_os == OsKind::Windows;
     let supports_yuv444 =
         supports_mutual_yuv444(&control_session.peer_capabilities, &local_caps.media.decoders);
+    let supports_hw_yuv444 =
+        supports_mutual_hw_yuv444(&control_session.peer_capabilities, &local_caps.media.decoders);
     let mut client_params = ClientPipelineParams::new(
         negotiated.clone(),
         session_epoch,
@@ -441,6 +445,7 @@ pub async fn start_stream_session(
         remote_privacy_supported,
         remote_display_match_supported,
         supports_yuv444,
+        supports_hw_yuv444,
         input_tx,
         ctrl_cmd_tx,
         hud_stats,
@@ -615,6 +620,8 @@ pub async fn promote_stream_to_lan(
     let remote_display_match_supported = remote_os == OsKind::Windows;
     let supports_yuv444 =
         supports_mutual_yuv444(&control_session.peer_capabilities, &local_caps.media.decoders);
+    let supports_hw_yuv444 =
+        supports_mutual_hw_yuv444(&control_session.peer_capabilities, &local_caps.media.decoders);
     let mut client_params = ClientPipelineParams::new(
         negotiated.clone(),
         session_epoch,
@@ -661,6 +668,7 @@ pub async fn promote_stream_to_lan(
         remote_privacy_supported,
         remote_display_match_supported,
         supports_yuv444,
+        supports_hw_yuv444,
         input_tx,
         ctrl_cmd_tx,
         hud_stats,
@@ -694,48 +702,75 @@ fn spawn_client_clipboard_channel_connector(
 ) -> mpsc::UnboundedReceiver<ControlSession> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let connect_res = tokio::time::timeout(
-            Duration::from_secs(5),
-            connect_control_session_with_password(
-                &identity,
-                expected_peer,
-                control_addr,
-                is_wan_tunnel,
-                local_caps,
-                &network_name,
-                &network_secret,
-                access_password.as_deref(),
-            ),
-        )
-        .await;
-        let mut sess = match connect_res {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
-                warn!(
-                    target: LOG_TRANSFER,
-                    "dedicated clipboard channel connect failed ({err:#}); falling back to primary control channel"
-                );
+        const RETRY_DELAYS_SECS: [u64; 4] = [0, 2, 4, 8];
+        for (idx, delay_secs) in RETRY_DELAYS_SECS.iter().enumerate() {
+            if tx.is_closed() {
                 return;
             }
-            Err(_) => {
+            if *delay_secs > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(*delay_secs)) => {}
+                    _ = tx.closed() => return,
+                }
+            }
+            let attempt = idx + 1;
+            let connect_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect_control_session_with_password(
+                    &identity,
+                    expected_peer.clone(),
+                    control_addr,
+                    is_wan_tunnel,
+                    local_caps.clone(),
+                    &network_name,
+                    &network_secret,
+                    access_password.as_deref(),
+                ),
+            )
+            .await;
+            let mut sess = match connect_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    warn!(
+                        target: LOG_TRANSFER,
+                        "dedicated clipboard channel connect attempt {}/{} failed ({err:#})",
+                        attempt,
+                        RETRY_DELAYS_SECS.len()
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        target: LOG_TRANSFER,
+                        "dedicated clipboard channel connect attempt {}/{} timed out",
+                        attempt,
+                        RETRY_DELAYS_SECS.len()
+                    );
+                    continue;
+                }
+            };
+            if let Err(err) = sess
+                .send_control(&ControlMessage::AttachClipboardChannel {
+                    session_id: session_id.clone(),
+                })
+                .await
+            {
                 warn!(
                     target: LOG_TRANSFER,
-                    "dedicated clipboard channel connect timed out; falling back to primary control channel"
+                    "failed to send AttachClipboardChannel on attempt {}/{} ({err:#})",
+                    attempt,
+                    RETRY_DELAYS_SECS.len()
                 );
-                return;
+                continue;
             }
-        };
-        if let Err(err) = sess
-            .send_control(&ControlMessage::AttachClipboardChannel { session_id })
-            .await
-        {
-            warn!(
-                target: LOG_TRANSFER,
-                "failed to send AttachClipboardChannel ({err:#}); falling back to primary control channel"
-            );
+            let _ = tx.send(sess);
             return;
         }
-        let _ = tx.send(sess);
+        warn!(
+            target: LOG_TRANSFER,
+            "dedicated clipboard channel unavailable after {} attempts; clipboard sync unavailable for this session",
+            RETRY_DELAYS_SECS.len()
+        );
     });
     rx
 }

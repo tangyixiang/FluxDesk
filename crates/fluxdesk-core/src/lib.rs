@@ -12,7 +12,7 @@ pub mod session;
 pub mod transport;
 
 pub use config::{
-    AppConfig, EasyTierConfig, EasyTierNodeMode, StreamPreset, ThemeMode, TransportMode,
+    AppConfig, EasyTierConfig, EasyTierNodeMode, HudMode, StreamPreset, ThemeMode, TransportMode,
     VideoScaleMode,
 };
 pub use control::{

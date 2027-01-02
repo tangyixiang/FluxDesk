@@ -719,6 +719,7 @@ async fn dispatch_command(
                             remote_privacy_supported: session.remote_privacy_supported,
                             remote_display_match_supported: session.remote_display_match_supported,
                             supports_yuv444: session.supports_yuv444,
+                            supports_hw_yuv444: session.supports_hw_yuv444,
                             game_mode,
                             scale_mode,
                             // 临时关闭文字锐利增强选项
@@ -1212,6 +1213,7 @@ fn reconcile_active_stream_routes(
                     remote_privacy_supported: new_session.remote_privacy_supported,
                     remote_display_match_supported: new_session.remote_display_match_supported,
                     supports_yuv444: new_session.supports_yuv444,
+                    supports_hw_yuv444: new_session.supports_hw_yuv444,
                     game_mode: prev_game_mode,
                     scale_mode: bridge.scale_mode(),
                     // 临时关闭文字锐利增强选项
@@ -1504,6 +1506,7 @@ fn start_in_place_reconnect(
                         remote_privacy_supported: new_session.remote_privacy_supported,
                         remote_display_match_supported: new_session.remote_display_match_supported,
                         supports_yuv444: new_session.supports_yuv444,
+                        supports_hw_yuv444: new_session.supports_hw_yuv444,
                         game_mode,
                         scale_mode: bridge.scale_mode(),
                         // 临时关闭文字锐利增强选项
