@@ -920,6 +920,7 @@ int ff_dec_create(
         dec->ctx->hw_device_ctx = av_buffer_ref(dec->hw_dev_ref);
         dec->ctx->get_format = select_d3d11va_format;
         dec->ctx->thread_count = 1; /* Prevent multi-frame DPB buffering latency */
+        dec->ctx->extra_hw_frames = 4; /* Headroom for zero-copy DirectComposition presentation queue */
 #else
         set_err(err_buf, err_cap, "D3D11VA only supported on Windows", 0);
         ff_dec_destroy(dec);
@@ -968,6 +969,7 @@ int ff_dec_decode(
     }
     memset(out_frame, 0, sizeof(*out_frame));
 
+    av_frame_unref(dec->frame);
     av_packet_unref(dec->pkt);
     dec->pkt->data = (uint8_t *)data;
     dec->pkt->size = (int)size;
@@ -1027,6 +1029,7 @@ int ff_dec_decode(
             set_err(err_buf, err_cap, "av_frame_clone failed", 0);
             return FF_STATUS_ERR_RUNTIME;
         }
+        av_frame_unref(dec->frame);
         out_frame->is_d3d11 = 1;
         out_frame->d3d11_texture = pinned->data[0];
         out_frame->array_slice = (uint32_t)(uintptr_t)pinned->data[1];
@@ -1094,8 +1097,13 @@ int ff_dec_decode(
 }
 
 void ff_dec_flush(FfDecoder *dec) {
-    if (dec && dec->ctx) {
-        avcodec_flush_buffers(dec->ctx);
+    if (dec) {
+        if (dec->frame) {
+            av_frame_unref(dec->frame);
+        }
+        if (dec->ctx) {
+            avcodec_flush_buffers(dec->ctx);
+        }
     }
 }
 

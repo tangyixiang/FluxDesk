@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -69,11 +70,15 @@ pub(super) fn evaluate_client_heartbeat(
     HeartbeatAction::Healthy
 }
 
+const WHEEL_REDUNDANT_RESEND_DELAY: Duration = Duration::from_millis(12);
+const WHEEL_REDUNDANT_QUEUE_CAP: usize = 16;
+
 #[allow(clippy::too_many_arguments)]
 fn flush_pending_wheel(
     pending_wheel: &mut Option<(i32, i32)>,
     wheel_flush_deadline: &mut Option<tokio::time::Instant>,
     last_wheel_sent: &mut Instant,
+    wheel_resends: &mut VecDeque<(tokio::time::Instant, [u8; 36])>,
     active_epoch: u32,
     wheel_seq: &mut u32,
     started_at: Instant,
@@ -94,6 +99,12 @@ fn flush_pending_wheel(
     let ts = (started_at.elapsed().as_micros() & 0xffff_ffff) as u32;
     let dg = encode_mouse_wheel_datagram(active_epoch, seq, dx, dy, ts);
     let _ = media.try_send_datagram(&dg);
+    // Schedule one spaced redundant copy (deduplicated by host `MouseWheelDedupFilter` via `seq`)
+    // so scroll ticks survive transient UDP burst drops during full-screen scrolling.
+    if wheel_resends.len() >= WHEEL_REDUNDANT_QUEUE_CAP {
+        wheel_resends.pop_front();
+    }
+    wheel_resends.push_back((tokio::time::Instant::now() + WHEEL_REDUNDANT_RESEND_DELAY, dg));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -405,6 +416,8 @@ pub fn spawn_client_media_pipeline(
         let mut last_wheel_sent = Instant::now() - Duration::from_millis(10);
         let mut pending_wheel: Option<(i32, i32)> = None;
         let mut wheel_flush_deadline: Option<tokio::time::Instant> = None;
+        let mut wheel_resends: VecDeque<(tokio::time::Instant, [u8; 36])> =
+            VecDeque::with_capacity(WHEEL_REDUNDANT_QUEUE_CAP);
         let mut wheel_seq: u32 = 1;
         let mut last_epoch_resync_pli_at: Option<Instant> = None;
         const WHEEL_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
@@ -430,7 +443,7 @@ pub fn spawn_client_media_pipeline(
         let mut direct_upgraded_at: Option<Instant> = None;
         let mut last_pong_at: Option<Instant> = None;
         let mut recovery_tick = tokio::time::interval(Duration::from_millis(25));
-        let mut nack_tick = tokio::time::interval(Duration::from_millis(10));
+        let mut nack_tick = tokio::time::interval(Duration::from_millis(4));
         nack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut audio_tick = tokio::time::interval(Duration::from_millis(5));
         audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -582,6 +595,13 @@ pub fn spawn_client_media_pipeline(
                     std::future::pending::<()>().await;
                 }
             };
+            let wheel_resend_sleep = async {
+                if let Some((deadline, _)) = wheel_resends.front() {
+                    tokio::time::sleep_until(*deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
 
             tokio::select! {
                 _ = abs_flush_sleep, if pending_abs_mouse.is_some() => {
@@ -598,11 +618,20 @@ pub fn spawn_client_media_pipeline(
                         &mut pending_wheel,
                         &mut wheel_flush_deadline,
                         &mut last_wheel_sent,
+                        &mut wheel_resends,
                         active_epoch,
                         &mut wheel_seq,
                         started_at,
                         &media,
                     );
+                }
+                _ = wheel_resend_sleep, if !wheel_resends.is_empty() => {
+                    let now_tick = tokio::time::Instant::now();
+                    while wheel_resends.front().is_some_and(|(dl, _)| *dl <= now_tick) {
+                        if let Some((_, dg)) = wheel_resends.pop_front() {
+                            let _ = media.try_send_datagram(&dg);
+                        }
+                    }
                 }
                 _ = ff_sleep, if phase == StreamPhase::ProbingFirstFrame && first_frame_deadline.is_some() => {
                     first_frame_deadline = None;
@@ -1039,6 +1068,7 @@ pub fn spawn_client_media_pipeline(
                                     &mut pending_wheel,
                                     &mut wheel_flush_deadline,
                                     &mut last_wheel_sent,
+                                    &mut wheel_resends,
                                     active_epoch,
                                     &mut wheel_seq,
                                     started_at,
@@ -1061,6 +1091,7 @@ pub fn spawn_client_media_pipeline(
                                 &mut pending_wheel,
                                 &mut wheel_flush_deadline,
                                 &mut last_wheel_sent,
+                                &mut wheel_resends,
                                 active_epoch,
                                 &mut wheel_seq,
                                 started_at,
@@ -1083,6 +1114,7 @@ pub fn spawn_client_media_pipeline(
                                 &mut pending_wheel,
                                 &mut wheel_flush_deadline,
                                 &mut last_wheel_sent,
+                                &mut wheel_resends,
                                 active_epoch,
                                 &mut wheel_seq,
                                 started_at,
@@ -1442,7 +1474,7 @@ pub fn spawn_client_media_pipeline(
                         let now = Instant::now();
                         let rtt_us = shared_rtt_us.load(Ordering::Relaxed);
                         let rtt = Duration::from_micros(u64::from(rtt_us));
-                        let min_age = (rtt / 2).clamp(Duration::from_millis(6), Duration::from_millis(20));
+                        let min_age = (rtt / 2).clamp(Duration::from_millis(5), Duration::from_millis(18));
                         let missing_ranges = reassembler.incomplete_block_ranges(min_age, now, 4);
                         if !missing_ranges.is_empty() {
                             for (fid, block_idx, base_shard_idx, bitmap) in missing_ranges {

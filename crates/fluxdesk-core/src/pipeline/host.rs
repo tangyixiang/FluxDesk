@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fluxdesk_audio::{AudioCodecConfig, create_default_audio_capturer_with_clock};
@@ -9,8 +9,8 @@ use fluxdesk_input::{KeyMappingMode, create_default_injector};
 use fluxdesk_media::{MediaPacer, PacerPriority};
 use fluxdesk_platform::{
     HostPowerGuard, LOG_DISPLAY, LOG_INPUT, LOG_NETWORK, LOG_SESSION, LOG_TRANSFER,
-    PrivacyScreenGuard, attach_thread_to_active_input_desktop, dispatch_sas_native_or_ipc,
-    is_foreground_window_uipi_blocked, is_secure_desktop_active,
+    PrivacyScreenGuard, TimerResolutionGuard, attach_thread_to_active_input_desktop,
+    dispatch_sas_native_or_ipc, is_foreground_window_uipi_blocked, is_secure_desktop_active,
 };
 use fluxdesk_proto::{
     ControlMessage, InputEvent, MediaDatagramHeader, MediaDatagramType, decode_fast_nack_datagram,
@@ -19,7 +19,7 @@ use fluxdesk_proto::{
     encode_media_pong, encode_wire_send_ts, read_frame, stamp_transport_seq, stamp_wire_send_ts,
     write_frame,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::control::clipboard::{
@@ -34,10 +34,46 @@ use super::host_capture::run_host_capture_encode_loop;
 use super::types::{HostEncoderCmd, HostInputCmd, HostPipelineParams};
 use super::{NACK_RING_CAPACITY, WAN_TUNNEL_BOOTSTRAP_BITRATE_KBPS};
 
+/// Cross-thread wake signal driving the dedicated high-precision OS pacer thread without
+/// Tokio timer-wheel jitter.
+pub(super) struct PacerSignal {
+    notified: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl PacerSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            notified: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn notify_one(&self) {
+        if let Ok(mut pending) = self.notified.lock() {
+            *pending = true;
+            self.cv.notify_one();
+        }
+    }
+
+    pub(super) fn wait_timeout(&self, dur: Duration) {
+        let Ok(mut pending) = self.notified.lock() else {
+            return;
+        };
+        if *pending {
+            *pending = false;
+            return;
+        }
+        if let Ok((mut guard, _)) = self.cv.wait_timeout(pending, dur) {
+            *guard = false;
+        }
+    }
+}
+
 fn resend_nack_shards(
     nack_ring: &Mutex<VecDeque<(u32, Vec<Vec<u8>>)>>,
     pacer: &Mutex<MediaPacer>,
-    pacer_notify: &Notify,
+    pacer_notify: &PacerSignal,
     frame_id: u32,
     block_idx: u8,
     base_shard_idx: u16,
@@ -161,6 +197,108 @@ impl MouseWheelDedupFilter {
     }
 }
 
+const CONGESTION_FEEDBACK_LOSS_BPS_THRESHOLD: u16 = 400;
+const CONGESTION_FEEDBACK_DEDUP_WINDOW_MS: u64 = 1_500;
+const CONGESTION_FEEDBACK_RING_CAP: usize = 12;
+
+#[derive(Debug, Clone, Copy)]
+struct CongestionFeedbackRecord {
+    at_ms: u64,
+    from_tcp: bool,
+    loss_bps: u16,
+    delay_gradient_us: i32,
+    delivered_kbps: u32,
+    matched: bool,
+}
+
+/// Pairs UDP `TwccFeedback` and TCP `ReceiverFeedback` congestion reports (`loss >= 4%`)
+/// carrying identical window metrics so dropped UDP feedback during loss bursts still reaches
+/// ABR reliably over TCP without double-counting when both channels arrive.
+#[derive(Debug, Default)]
+pub(super) struct CongestionFeedbackDeduper {
+    last_udp_ms: u64,
+    recent: VecDeque<CongestionFeedbackRecord>,
+}
+
+impl CongestionFeedbackDeduper {
+    fn prune(&mut self, now_ms: u64) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|r| now_ms.saturating_sub(r.at_ms) > CONGESTION_FEEDBACK_DEDUP_WINDOW_MS)
+        {
+            self.recent.pop_front();
+        }
+    }
+
+    fn record_congested(
+        &mut self,
+        now_ms: u64,
+        from_tcp: bool,
+        loss_bps: u16,
+        delay_gradient_us: i32,
+        delivered_kbps: u32,
+    ) -> bool {
+        if let Some(existing) = self.recent.iter_mut().find(|r| {
+            !r.matched
+                && r.from_tcp != from_tcp
+                && r.loss_bps == loss_bps
+                && r.delay_gradient_us == delay_gradient_us
+                && r.delivered_kbps == delivered_kbps
+        }) {
+            existing.matched = true;
+            return false;
+        }
+        if self.recent.len() >= CONGESTION_FEEDBACK_RING_CAP {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(CongestionFeedbackRecord {
+            at_ms: now_ms,
+            from_tcp,
+            loss_bps,
+            delay_gradient_us,
+            delivered_kbps,
+            matched: false,
+        });
+        true
+    }
+
+    pub(super) fn accept_udp(
+        &mut self,
+        now_ms: u64,
+        loss_bps: u16,
+        delay_gradient_us: i32,
+        delivered_kbps: u32,
+    ) -> bool {
+        self.last_udp_ms = now_ms;
+        self.prune(now_ms);
+        if loss_bps < CONGESTION_FEEDBACK_LOSS_BPS_THRESHOLD {
+            return true;
+        }
+        self.record_congested(now_ms, false, loss_bps, delay_gradient_us, delivered_kbps)
+    }
+
+    pub(super) fn accept_tcp(
+        &mut self,
+        now_ms: u64,
+        loss_bps: u16,
+        delay_gradient_us: i32,
+        delivered_kbps: u32,
+    ) -> bool {
+        self.prune(now_ms);
+        if loss_bps >= CONGESTION_FEEDBACK_LOSS_BPS_THRESHOLD {
+            return self.record_congested(
+                now_ms,
+                true,
+                loss_bps,
+                delay_gradient_us,
+                delivered_kbps,
+            );
+        }
+        self.last_udp_ms == 0 || now_ms.saturating_sub(self.last_udp_ms) >= 1_000
+    }
+}
+
 /// Host-side streaming pipeline driving Capture -> CSC -> Encode -> Smooth-Paced AEAD UDP
 /// (with multi-block RS-FEC, NACK ring buffer, GCC ABR), mTLS-TCP control/input/cursor/clipboard,
 /// UDP mouse/FastNack/FastPli/TWCC, and cross-endpoint fallback / compatibility tier switching.
@@ -218,7 +356,7 @@ pub fn spawn_host_media_pipeline(
         });
     }
     let pacer = Arc::new(Mutex::new(initial_pacer));
-    let pacer_notify = Arc::new(Notify::new());
+    let pacer_notify = Arc::new(PacerSignal::new());
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let (enc_cmd_tx, enc_cmd_rx) = mpsc::unbounded_channel::<HostEncoderCmd>();
@@ -420,8 +558,8 @@ pub fn spawn_host_media_pipeline(
     let manual_q_tr = Arc::clone(&manual_quality_override);
     let loss_tr = Arc::clone(&live_loss_bps);
     let feedback_epoch_origin = Instant::now();
-    let last_udp_twcc_ms = Arc::new(AtomicU64::new(0));
-    let last_udp_twcc_tr = Arc::clone(&last_udp_twcc_ms);
+    let feedback_dedup = Arc::new(Mutex::new(CongestionFeedbackDeduper::default()));
+    let feedback_dedup_tr = Arc::clone(&feedback_dedup);
     let last_client_activity_ms = Arc::new(AtomicU64::new(0));
     let last_client_activity_tr = Arc::clone(&last_client_activity_ms);
     let client_idle_timeout = params.client_idle_timeout;
@@ -581,13 +719,16 @@ pub fn spawn_host_media_pipeline(
                             pg.feed_heartbeat();
                         }
                     }
-                    let loss_ratio = (loss_rate_pct / 100.0).clamp(0.0, 1.0);
-                    loss_tr.store((loss_ratio * 10_000.0).round() as u32, Ordering::Relaxed);
-                    // UDP TwccFeedback already feeds ABR every 200ms with live RTT; only forward
-                    // TCP ReceiverFeedback to ABR when UDP feedback has been silent >= 1000ms.
-                    let now_ms = feedback_epoch_origin.elapsed().as_millis() as u64;
-                    let last_udp = last_udp_twcc_tr.load(Ordering::Relaxed);
-                    if last_udp == 0 || now_ms.saturating_sub(last_udp) >= 1_000 {
+                    let loss_bps = (loss_rate_pct * 100.0).round().clamp(0.0, 10_000.0) as u16;
+                    let now_ms = (feedback_epoch_origin.elapsed().as_millis() as u64).max(1);
+                    let forward_to_abr = feedback_dedup_tr
+                        .lock()
+                        .map(|mut d| {
+                            d.accept_tcp(now_ms, loss_bps, delay_gradient_us, delivered_kbps)
+                        })
+                        .unwrap_or(false);
+                    if forward_to_abr {
+                        loss_tr.store(u32::from(loss_bps), Ordering::Relaxed);
                         let _ = enc_cmd_tr.send(HostEncoderCmd::AbrFeedback {
                             loss_rate_pct,
                             delay_gradient_us,
@@ -741,7 +882,7 @@ pub fn spawn_host_media_pipeline(
     let enc_cmd_udp = enc_cmd_tx.clone();
     let loss_udp = Arc::clone(&live_loss_bps);
     let rtt_udp = Arc::clone(&host_rtt_us);
-    let last_udp_twcc_udp = Arc::clone(&last_udp_twcc_ms);
+    let feedback_dedup_udp = Arc::clone(&feedback_dedup);
     let last_client_activity_udp = Arc::clone(&last_client_activity_ms);
     let epoch_udp = Arc::clone(&active_epoch);
     let media_tx_pong = media_tx.clone();
@@ -796,19 +937,31 @@ pub fn spawn_host_media_pipeline(
                 });
             } else if let Some(twcc) = decode_twcc_feedback_datagram(&bytes) {
                 let now_ms = (feedback_epoch_origin.elapsed().as_millis() as u64).max(1);
-                last_udp_twcc_udp.store(now_ms, Ordering::Relaxed);
                 let loss_rate_pct = (f32::from(twcc.loss_rate_bps)) / 100.0;
                 loss_udp.store(u32::from(twcc.loss_rate_bps), Ordering::Relaxed);
                 if twcc.rtt_us >= 500 && twcc.rtt_us <= 2_000_000 {
                     rtt_udp.store(twcc.rtt_us, Ordering::Relaxed);
                 }
-                let _ = enc_cmd_udp.send(HostEncoderCmd::AbrFeedback {
-                    loss_rate_pct,
-                    delay_gradient_us: twcc.delay_gradient_us,
-                    delivered_kbps: twcc.delivered_kbps,
-                    decode_p50_us: twcc.decode_p50_us,
-                    render_p50_us: twcc.render_p50_us,
-                });
+                let forward_to_abr = feedback_dedup_udp
+                    .lock()
+                    .map(|mut d| {
+                        d.accept_udp(
+                            now_ms,
+                            twcc.loss_rate_bps,
+                            twcc.delay_gradient_us,
+                            twcc.delivered_kbps,
+                        )
+                    })
+                    .unwrap_or(true);
+                if forward_to_abr {
+                    let _ = enc_cmd_udp.send(HostEncoderCmd::AbrFeedback {
+                        loss_rate_pct,
+                        delay_gradient_us: twcc.delay_gradient_us,
+                        delivered_kbps: twcc.delivered_kbps,
+                        decode_p50_us: twcc.decode_p50_us,
+                        render_p50_us: twcc.render_p50_us,
+                    });
+                }
             } else if let Ok(hdr) = MediaDatagramHeader::decode(&bytes) {
                 if hdr.packet_type() == Some(MediaDatagramType::MediaPing) {
                     let pong = encode_media_pong(
@@ -822,79 +975,108 @@ pub fn spawn_host_media_pipeline(
         }
     });
 
-    // Task E: Smooth microsecond UDP pacer drain task (Urgent > Retransmit > Video).
+    // Dedicated high-precision OS thread for microsecond UDP pacing (Urgent > Retransmit > Video).
+    // Avoids Tokio's 1ms timer-wheel jitter so tokens are never lost to wake overshoot and
+    // wire_send_ts delay-gradient readings stay clean.
     let shutdown_pacer = Arc::clone(&shutdown);
     let pacer_drain = Arc::clone(&pacer);
     let pacer_notify_drain = Arc::clone(&pacer_notify);
     let media_tx_pacer = media_tx.clone();
-    let pacer_task = tokio::spawn(async move {
-        let pacer_origin = Instant::now();
-        let mut batch: Vec<(PacerPriority, Vec<u8>)> = Vec::with_capacity(32);
-        let mut wire_transport_seq: u32 = 1;
-        let mut last_stamped_epoch: u32 = 0;
-        while !shutdown_pacer.load(Ordering::Relaxed) {
-            let next_wait = {
-                let Ok(mut p) = pacer_drain.lock() else {
-                    break;
+    let pacer_thread = std::thread::Builder::new()
+        .name("fluxdesk-host-pacer".to_string())
+        .spawn(move || {
+            let _timer_guard = TimerResolutionGuard::acquire();
+            let pacer_origin = Instant::now();
+            let mut batch: Vec<(PacerPriority, Vec<u8>)> = Vec::with_capacity(32);
+            let mut wire_transport_seq: u32 = 1;
+            let mut last_stamped_epoch: u32 = 0;
+            while !shutdown_pacer.load(Ordering::Relaxed) {
+                let next_wait = {
+                    let Ok(mut p) = pacer_drain.lock() else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    p.pop_due_batch_prioritized(now, 32, &mut batch);
+                    if batch.is_empty() {
+                        Some(p.next_wakeup(now).map(|t| t.saturating_duration_since(now)))
+                    } else {
+                        None
+                    }
                 };
-                let now = Instant::now();
-                p.pop_due_batch_prioritized(now, 32, &mut batch);
-                if batch.is_empty() {
-                    Some(p.next_wakeup(now).map(|t| t.saturating_duration_since(now)))
-                } else {
-                    None
-                }
-            };
-            if !batch.is_empty() {
-                for (prio, mut pkt) in batch.drain(..) {
-                    match prio {
-                        PacerPriority::Video => {
-                            if pkt.len() >= fluxdesk_proto::MEDIA_DATAGRAM_HEADER_LEN
-                                && matches!(
-                                    MediaDatagramType::from_u8(pkt[0]),
-                                    Some(MediaDatagramType::VideoData | MediaDatagramType::VideoFec)
-                                )
-                            {
-                                let pkt_epoch = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
-                                if pkt_epoch != last_stamped_epoch {
-                                    last_stamped_epoch = pkt_epoch;
-                                    wire_transport_seq = 1;
+                if !batch.is_empty() {
+                    for (prio, mut pkt) in batch.drain(..) {
+                        match prio {
+                            PacerPriority::Video => {
+                                if pkt.len() >= fluxdesk_proto::MEDIA_DATAGRAM_HEADER_LEN
+                                    && matches!(
+                                        MediaDatagramType::from_u8(pkt[0]),
+                                        Some(
+                                            MediaDatagramType::VideoData
+                                                | MediaDatagramType::VideoFec
+                                        )
+                                    )
+                                {
+                                    let pkt_epoch =
+                                        u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                                    if pkt_epoch != last_stamped_epoch {
+                                        last_stamped_epoch = pkt_epoch;
+                                        wire_transport_seq = 1;
+                                    }
+                                    stamp_transport_seq(&mut pkt, wire_transport_seq);
+                                    wire_transport_seq = wire_transport_seq.wrapping_add(1).max(1);
+                                    let wire_ts = encode_wire_send_ts(
+                                        pacer_origin.elapsed().as_micros() as u64,
+                                    );
+                                    stamp_wire_send_ts(&mut pkt, wire_ts);
                                 }
-                                stamp_transport_seq(&mut pkt, wire_transport_seq);
-                                wire_transport_seq = wire_transport_seq.wrapping_add(1).max(1);
-                                let wire_ts =
-                                    encode_wire_send_ts(pacer_origin.elapsed().as_micros() as u64);
-                                stamp_wire_send_ts(&mut pkt, wire_ts);
                             }
+                            PacerPriority::Retransmit => {
+                                // Retransmitted shards are excluded from first-transmission
+                                // sequence loss tracking and GCC wire-departure delay gradient.
+                                stamp_transport_seq(&mut pkt, 0);
+                                stamp_wire_send_ts(&mut pkt, 0);
+                            }
+                            PacerPriority::Urgent => {}
                         }
-                        PacerPriority::Retransmit => {
-                            // Retransmitted shards are excluded from first-transmission sequence
-                            // loss tracking and GCC wire-departure delay gradient.
-                            stamp_transport_seq(&mut pkt, 0);
-                            stamp_wire_send_ts(&mut pkt, 0);
+                        if matches!(media_tx_pacer.try_send_datagram(&pkt), Ok(false))
+                            && media_tx_pacer.peer_ready()
+                        {
+                            // Socket send buffer temporarily full (WouldBlock): brief yield + retry.
+                            std::thread::yield_now();
+                            let _ = media_tx_pacer.try_send_datagram(&pkt);
                         }
-                        PacerPriority::Urgent => {}
                     }
-                    let _ = media_tx_pacer.send_datagram(&pkt).await;
+                    continue;
                 }
-                continue;
+                match next_wait.flatten() {
+                    Some(delay) => {
+                        let deadline = Instant::now() + delay;
+                        if delay > Duration::from_micros(600) {
+                            let sleep_dur = delay
+                                .saturating_sub(Duration::from_micros(450))
+                                .min(Duration::from_millis(2));
+                            pacer_notify_drain.wait_timeout(sleep_dur);
+                        }
+                        // Finish sub-millisecond tail with bounded yield/spin so token refill
+                        // hits exact target interval without overshooting into max_burst_bytes.
+                        while !shutdown_pacer.load(Ordering::Relaxed) && Instant::now() < deadline {
+                            let has_urgent = pacer_drain
+                                .lock()
+                                .map(|mut p| p.next_wakeup(Instant::now()) <= Some(Instant::now()))
+                                .unwrap_or(true);
+                            if has_urgent {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                    None => {
+                        pacer_notify_drain.wait_timeout(Duration::from_millis(20));
+                    }
+                }
             }
-            match next_wait.flatten() {
-                Some(delay) => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay.max(Duration::from_micros(300)).min(Duration::from_millis(2))) => {}
-                        _ = pacer_notify_drain.notified() => {}
-                    }
-                }
-                None => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-                        _ = pacer_notify_drain.notified() => {}
-                    }
-                }
-            }
-        }
-    });
+        })
+        .ok();
 
     // Host system audio loopback -> Opus -> Urgent Pacer UDP thread (when enabled).
     let audio_frame_ms = initial_profile.audio_opus_frame_ms;
@@ -986,6 +1168,7 @@ pub fn spawn_host_media_pipeline(
     let _unused_transfers = (params.transfers_dir, params.peer_name, params.on_transfer);
     let privacy_loop = Arc::clone(&privacy_guard);
     let capture_game_mode_loop = Arc::clone(&capture_game_mode);
+    let pacer_notify_shutdown = Arc::clone(&pacer_notify);
     tokio::task::spawn_blocking(move || {
         let _power_guard = HostPowerGuard::acquire("FluxDesk active remote desktop host session");
         let ctrl_err_tx = ctrl_out_tx.clone();
@@ -1033,7 +1216,10 @@ pub fn spawn_host_media_pipeline(
         host_clip_watcher.abort();
         host_clip_fwd_task.abort();
         udp_read_task.abort();
-        pacer_task.abort();
+        pacer_notify_shutdown.notify_one();
+        if let Some(handle) = pacer_thread {
+            let _ = handle.join();
+        }
         if let Some(Ok(handle)) = audio_handle {
             let _ = handle.join();
         }

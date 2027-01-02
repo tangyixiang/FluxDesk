@@ -13,6 +13,12 @@ enum {
     NVENC_BRIDGE_CODEC_HEVC = 2,
 };
 
+enum {
+    NVENC_RC_PROFILE_AUTO   = 0,
+    NVENC_RC_PROFILE_SMOOTH = 1,
+    NVENC_RC_PROFILE_SHARP  = 2,
+};
+
 /* Mirrors FF_STATUS_* and AMF_BRIDGE_* so status mapping stays uniform. */
 enum {
     NVENC_BRIDGE_OK                  = 0,
@@ -65,6 +71,13 @@ int nvenc_enc_reconfigure_bitrate(
     NvencEncoder *enc,
     uint32_t      bitrate_bps,
     uint32_t      fps,
+    char         *err_buf,
+    size_t        err_cap
+);
+
+int nvenc_enc_set_rc_profile(
+    NvencEncoder *enc,
+    int32_t       rc_profile,
     char         *err_buf,
     size_t        err_cap
 );

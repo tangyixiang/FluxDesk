@@ -141,6 +141,10 @@ pub struct AbrController {
     zero_loss_since: Option<Instant>,
     last_step_change: Instant,
     soft_ceiling_kbps: Option<u32>,
+    wall_reference_kbps: Option<u32>,
+    ceiling_hit_streak: u8,
+    probed_above_ceiling: bool,
+    probe_confirmed_since: Option<Instant>,
     congestion_hold_until: Option<Instant>,
     last_probe_at: Option<Instant>,
     last_backoff_at: Option<Instant>,
@@ -179,6 +183,10 @@ impl AbrController {
             zero_loss_since: None,
             last_step_change: Instant::now() - Duration::from_secs(10),
             soft_ceiling_kbps: None,
+            wall_reference_kbps: None,
+            ceiling_hit_streak: 0,
+            probed_above_ceiling: false,
+            probe_confirmed_since: None,
             congestion_hold_until: None,
             last_probe_at: None,
             last_backoff_at: None,
@@ -203,14 +211,19 @@ impl AbrController {
     }
 
     pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
-        let prev_max = self.max_bitrate_kbps;
         self.max_bitrate_kbps = max_kbps.max(self.min_bitrate_kbps);
-        if self.max_bitrate_kbps > prev_max {
-            self.soft_ceiling_kbps = None;
-            self.congestion_hold_until = None;
-        }
         if self.current.bitrate_kbps > self.max_bitrate_kbps {
             self.current.bitrate_kbps = self.max_bitrate_kbps;
+        }
+    }
+
+    fn probe_cooldown(&self) -> Duration {
+        match self.ceiling_hit_streak {
+            0 => Duration::from_secs(3),
+            1 => Duration::from_secs(6),
+            2 => Duration::from_secs(12),
+            3 => Duration::from_secs(24),
+            _ => Duration::from_secs(30),
         }
     }
 
@@ -219,6 +232,10 @@ impl AbrController {
     pub fn on_path_upgraded(&mut self, target_kbps: u32, min_bitrate_kbps: u32) {
         self.min_bitrate_kbps = min_bitrate_kbps.clamp(1_500, self.max_bitrate_kbps);
         self.soft_ceiling_kbps = None;
+        self.wall_reference_kbps = None;
+        self.ceiling_hit_streak = 0;
+        self.probed_above_ceiling = false;
+        self.probe_confirmed_since = None;
         self.congestion_hold_until = None;
         self.last_probe_at = None;
         self.last_backoff_at = None;
@@ -237,11 +254,22 @@ impl AbrController {
     pub fn force_backoff_bitrate(&mut self, target_kbps: u32, now: Instant) {
         let clamped = target_kbps.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
         self.current.bitrate_kbps = clamped;
-        self.soft_ceiling_kbps = Some(
-            self.soft_ceiling_kbps
-                .map_or(clamped, |prev| prev.min(clamped)),
-        );
-        self.congestion_hold_until = Some(now + Duration::from_secs(6));
+        self.ceiling_hit_streak = if self.soft_ceiling_kbps.is_none() {
+            1
+        } else if self.probed_above_ceiling {
+            self.ceiling_hit_streak.saturating_add(1).min(4)
+        } else {
+            self.ceiling_hit_streak.max(1)
+        };
+        self.probed_above_ceiling = false;
+        let next_ceiling = self
+            .soft_ceiling_kbps
+            .map_or(clamped, |prev| prev.min(clamped));
+        self.soft_ceiling_kbps = Some(next_ceiling);
+        self.wall_reference_kbps = Some(next_ceiling);
+        self.probe_confirmed_since = None;
+        let hold = self.probe_cooldown();
+        self.congestion_hold_until = Some(now + hold);
         self.last_probe_at = Some(now);
         self.last_backoff_at = Some(now);
         self.zero_loss_since = None;
@@ -264,6 +292,26 @@ impl AbrController {
         loss_rate: f32,
         delay_gradient_us: f64,
         estimated_link_kbps: Option<u32>,
+        now: Instant,
+    ) -> AbrDecision {
+        self.on_feedback_with_bandwidth_ex(
+            loss_rate,
+            delay_gradient_us,
+            estimated_link_kbps,
+            true,
+            now,
+        )
+    }
+
+    /// Update ABR state with optional estimated link capacity and probe-up gate.
+    /// Setting `allow_probe_up = false` prevents blindly climbing above a congestion-learned
+    /// soft ceiling (or above baseline WAN bitrate) while actual traffic is idle/low-entropy.
+    pub fn on_feedback_with_bandwidth_ex(
+        &mut self,
+        loss_rate: f32,
+        delay_gradient_us: f64,
+        estimated_link_kbps: Option<u32>,
+        allow_probe_up: bool,
         now: Instant,
     ) -> AbrDecision {
         let headroom_cap = estimated_link_kbps
@@ -322,20 +370,34 @@ impl AbrController {
                 self.current.bitrate_kbps = headroom_cap.max(self.min_bitrate_kbps);
             }
             if is_sustained {
-                if !self.in_congestion_episode || estimated_link_kbps.is_some() {
+                let entering_episode = !self.in_congestion_episode;
+                if entering_episode || estimated_link_kbps.is_some() {
                     let anchor = if estimated_link_kbps.is_some() {
                         self.current.bitrate_kbps
                     } else {
                         ((pre_burst as f32) * 0.80) as u32
                     }
                     .clamp(self.min_bitrate_kbps, headroom_cap);
-                    self.soft_ceiling_kbps = Some(
-                        self.soft_ceiling_kbps
-                            .map_or(anchor, |prev| prev.min(anchor)),
-                    );
+                    if entering_episode {
+                        self.ceiling_hit_streak = if self.soft_ceiling_kbps.is_none() {
+                            1
+                        } else if self.probed_above_ceiling {
+                            self.ceiling_hit_streak.saturating_add(1).min(4)
+                        } else {
+                            self.ceiling_hit_streak.max(1)
+                        };
+                        self.probed_above_ceiling = false;
+                    }
+                    let next_ceiling = self
+                        .soft_ceiling_kbps
+                        .map_or(anchor, |prev| prev.min(anchor));
+                    self.soft_ceiling_kbps = Some(next_ceiling);
+                    self.wall_reference_kbps = Some(next_ceiling);
                 }
                 self.in_congestion_episode = true;
-                self.congestion_hold_until = Some(now + Duration::from_secs(6));
+                self.probe_confirmed_since = None;
+                let hold = self.probe_cooldown();
+                self.congestion_hold_until = Some(now + hold);
                 self.last_probe_at = Some(now);
             }
 
@@ -370,6 +432,24 @@ impl AbrController {
             self.consecutive_congested_ticks = 0;
             self.congestion_started_at = None;
             self.pre_burst_bitrate_kbps = None;
+            // Reset repeat-wall backoff once the link cleanly sustains active traffic >= 20%
+            // above the previous congestion reference for >= 10s (indicating real link recovery).
+            if self.ceiling_hit_streak > 0 {
+                let cleared_old_wall = self.wall_reference_kbps.is_some_and(|wall| {
+                    u64::from(self.current.bitrate_kbps) * 100 >= u64::from(wall) * 120
+                });
+                if allow_probe_up && cleared_old_wall {
+                    let since = *self.probe_confirmed_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= Duration::from_secs(10) {
+                        self.ceiling_hit_streak = 0;
+                        self.wall_reference_kbps = None;
+                        self.probe_confirmed_since = None;
+                        self.probed_above_ceiling = false;
+                    }
+                } else {
+                    self.probe_confirmed_since = None;
+                }
+            }
             let start = *self.zero_loss_since.get_or_insert(now);
             if now.duration_since(start) >= Duration::from_millis(600) {
                 let fast_cap = self
@@ -379,9 +459,10 @@ impl AbrController {
                 let hold_clear = self
                     .congestion_hold_until
                     .is_none_or(|until| now >= until);
+                let probe_cd = self.probe_cooldown();
                 let probe_ready = self
                     .last_probe_at
-                    .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(3));
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= probe_cd);
 
                 if self.current.bitrate_kbps < fast_cap {
                     let raw_next = ((self.current.bitrate_kbps as f32) * 1.15) as u32;
@@ -389,9 +470,10 @@ impl AbrController {
                         && self.soft_ceiling_kbps.is_some()
                         && hold_clear
                         && probe_ready
+                        && allow_probe_up
                         && fast_cap < headroom_cap
                     {
-                        let probed = (((fast_cap as f32) * 1.08).round() as u32)
+                        let probed = (((fast_cap as f32) * 1.06).round() as u32)
                             .max(fast_cap.saturating_add(500))
                             .min(headroom_cap);
                         self.current.bitrate_kbps = probed;
@@ -400,14 +482,15 @@ impl AbrController {
                         } else {
                             Some(probed)
                         };
+                        self.probed_above_ceiling = true;
                         self.last_probe_at = Some(now);
-                    } else {
+                    } else if allow_probe_up || self.soft_ceiling_kbps.is_some() {
                         self.current.bitrate_kbps = raw_next.min(fast_cap);
                     }
                     self.zero_loss_since = Some(now);
                 } else if let Some(ceiling) = self.soft_ceiling_kbps {
-                    if hold_clear && probe_ready && ceiling < headroom_cap {
-                        let probed = (((ceiling as f32) * 1.08).round() as u32)
+                    if hold_clear && probe_ready && allow_probe_up && ceiling < headroom_cap {
+                        let probed = (((ceiling as f32) * 1.06).round() as u32)
                             .max(ceiling.saturating_add(500))
                             .min(headroom_cap);
                         self.current.bitrate_kbps = probed;
@@ -416,10 +499,11 @@ impl AbrController {
                         } else {
                             Some(probed)
                         };
+                        self.probed_above_ceiling = true;
                         self.last_probe_at = Some(now);
                         self.zero_loss_since = Some(now);
                     }
-                } else {
+                } else if allow_probe_up {
                     let next_kbps = ((self.current.bitrate_kbps as f32) * 1.15) as u32;
                     self.current.bitrate_kbps = next_kbps.min(headroom_cap);
                     self.zero_loss_since = Some(now);
@@ -589,6 +673,137 @@ mod tests {
         assert!(
             abr.soft_ceiling_kbps().is_some(),
             "sustained congestion must anchor soft_ceiling_kbps"
+        );
+    }
+
+    #[test]
+    fn repeat_wall_hits_exponentially_back_off_probe_cooldown_and_reset_after_real_recovery() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::with_floor(24_000, 26_000, 60, 4_000, false);
+
+        // 1st wall hit anchors soft_ceiling around 16.8 Mbps with 6s initial cooldown.
+        let mut t = t0;
+        let _ = abr.on_feedback_with_bandwidth(0.30, 0.0, Some(19_800), t);
+        let c1 = abr.soft_ceiling_kbps().expect("1st wall anchors ceiling");
+        assert!(c1 <= 17_200, "got {c1}");
+
+        // Raising theoretical max_bitrate_kbps on the same link must preserve soft_ceiling.
+        abr.set_max_bitrate_kbps(30_000);
+        assert_eq!(abr.soft_ceiling_kbps(), Some(c1));
+
+        // Clean feedback after 6s probes once (+6%).
+        t += Duration::from_secs(7);
+        let _ = abr.on_feedback(0.0, 0.0, t);
+        t += Duration::from_millis(700);
+        let d_probe1 = abr.on_feedback(0.0, 0.0, t);
+        assert!(d_probe1.bitrate_kbps > c1, "expected 1st probe after 6s, got {}", d_probe1.bitrate_kbps);
+
+        // 2nd wall hit increments repeat-wall streak -> probe cooldown doubles to 12s.
+        t += Duration::from_millis(200);
+        let _ = abr.on_feedback_with_bandwidth(0.25, 0.0, Some(19_800), t);
+        let c2 = abr.soft_ceiling_kbps().expect("2nd wall keeps ceiling");
+
+        // At +8s (would have probed on 6s cooldown), ABR must still hold at c2.
+        t += Duration::from_secs(7);
+        let _ = abr.on_feedback(0.0, 0.0, t);
+        t += Duration::from_secs(1);
+        let d_hold = abr.on_feedback(0.0, 0.0, t);
+        assert_eq!(
+            d_hold.bitrate_kbps, c2,
+            "2nd wall hit must hold for 12s cooldown before probing"
+        );
+
+        // After 12s total since 2nd wall hit, ABR probes again.
+        t += Duration::from_secs(5);
+        let d_probe2 = abr.on_feedback(0.0, 0.0, t);
+        assert!(
+            d_probe2.bitrate_kbps > c2,
+            "expected probe after 12s cooldown, got {}",
+            d_probe2.bitrate_kbps
+        );
+
+        // 3rd wall hit backs off cooldown to 24s.
+        t += Duration::from_millis(200);
+        let _ = abr.on_feedback_with_bandwidth(0.25, 0.0, Some(19_800), t);
+        let c3 = abr.soft_ceiling_kbps().expect("3rd wall keeps ceiling");
+        t += Duration::from_secs(15);
+        let _ = abr.on_feedback(0.0, 0.0, t);
+        t += Duration::from_secs(1);
+        assert_eq!(abr.on_feedback(0.0, 0.0, t).bitrate_kbps, c3);
+
+        // Simulate real link capacity recovery: climb >= 20% above c3 and sustain cleanly >= 10s,
+        // resetting repeat-wall streak back to 3s probe cadence.
+        for _ in 0..5 {
+            t += Duration::from_secs(25);
+            let _ = abr.on_feedback(0.0, 0.0, t);
+            t += Duration::from_secs(1);
+            let _ = abr.on_feedback(0.0, 0.0, t);
+        }
+        assert!(
+            abr.current().bitrate_kbps * 100 >= c3 * 120,
+            "expected recovery >= 20% above old wall {c3}, got {}",
+            abr.current().bitrate_kbps
+        );
+        // Hold cleanly for 11s to reset repeat-wall streak, then confirm 3s probe cadence resumes.
+        for _ in 0..11 {
+            t += Duration::from_secs(1);
+            let _ = abr.on_feedback(0.0, 0.0, t);
+        }
+        let before_fast_probe = abr.current().bitrate_kbps;
+        t += Duration::from_secs(4);
+        let after_fast_probe = abr.on_feedback(0.0, 0.0, t).bitrate_kbps;
+        assert!(
+            after_fast_probe > before_fast_probe,
+            "expected fast 3s probe cadence after sustained recovery ({before_fast_probe} -> {after_fast_probe})"
+        );
+    }
+
+    #[test]
+    fn falling_congestion_without_upward_probe_does_not_escalate_repeat_wall_cooldown() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::with_floor(16_000, 26_000, 60, 4_000, false);
+
+        // 1st congestion event drops bitrate and anchors soft ceiling (streak=1 -> 6s cooldown).
+        let mut t = t0;
+        let _ = abr.on_feedback_with_bandwidth(0.25, 0.0, Some(12_500), t);
+        let c1 = abr.soft_ceiling_kbps().expect("1st congestion anchors ceiling");
+
+        // Brief 1.5s clean pause (< 6s cooldown, so ABR does NOT probe above c1).
+        for _ in 0..3 {
+            t += Duration::from_millis(500);
+            let _ = abr.on_feedback(0.0, 0.0, t);
+        }
+        assert_eq!(abr.current().bitrate_kbps, c1);
+
+        // 2nd congestion drop 2.5s later while still falling (no upward probe happened)
+        // must lower the ceiling WITHOUT escalating streak from 1 -> 2 (must stay 6s, not 12s).
+        t += Duration::from_millis(500);
+        let _ = abr.on_feedback_with_bandwidth(0.30, 0.0, Some(9_500), t);
+        let c2 = abr.soft_ceiling_kbps().expect("2nd congestion lowers ceiling");
+        assert!(c2 < c1, "expected lower ceiling {c2} < {c1}");
+
+        // After 7s of clean traffic (> 6s cooldown, < 12s), ABR must probe upward cleanly.
+        t += Duration::from_secs(7);
+        let _ = abr.on_feedback(0.0, 0.0, t);
+        t += Duration::from_millis(700);
+        let d_probe = abr.on_feedback(0.0, 0.0, t);
+        assert!(
+            d_probe.bitrate_kbps > c2,
+            "falling congestion without upward probe must keep 6s cooldown, got {} vs {c2}",
+            d_probe.bitrate_kbps
+        );
+
+        // Hitting congestion AFTER that genuine upward probe DOES escalate streak -> 2 (12s).
+        t += Duration::from_millis(200);
+        let _ = abr.on_feedback_with_bandwidth(0.25, 0.0, Some(9_500), t);
+        let c3 = abr.soft_ceiling_kbps().expect("post-probe wall keeps ceiling");
+        t += Duration::from_secs(7);
+        let _ = abr.on_feedback(0.0, 0.0, t);
+        t += Duration::from_secs(1);
+        assert_eq!(
+            abr.on_feedback(0.0, 0.0, t).bitrate_kbps,
+            c3,
+            "post-probe repeat wall hit must escalate cooldown to 12s"
         );
     }
 }

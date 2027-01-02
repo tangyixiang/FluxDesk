@@ -59,6 +59,7 @@ struct NvencEncoder {
     int32_t              is_p010;
     int32_t              is_yuv444;
     int32_t              variant;
+    int32_t              rc_profile;
     int32_t              dyn_bitrate_supported;
     int32_t              zero_copy_disabled;
     uint32_t             driver_api_version;
@@ -143,23 +144,27 @@ static int guid_equal(const GUID *a, const GUID *b) {
     return memcmp(a, b, sizeof(GUID)) == 0;
 }
 
-static uint32_t compute_peak_bps(uint32_t target_bps) {
-    uint64_t peak = ((uint64_t)target_bps * 125ULL) / 100ULL;
-    if (peak > 400000000ULL) {
-        peak = 400000000ULL;
+static uint32_t compute_vbv_bits(uint32_t target_bps, uint32_t fps, int32_t rc_profile) {
+    /* Frame-proportional tight VBV bounds single scrolling P-frames so they drain within
+       ~1-1.5 VSync intervals without tripping pacer backpressure:
+       - Smooth: ~1.5 frames (~25 ms @ 60 fps)
+       - Auto:   ~2.0 frames (~33 ms @ 60 fps)
+       - Sharp:  ~3.2 frames (~53 ms @ 60 fps) */
+    uint64_t safe_fps = fps > 0 ? (uint64_t)fps : 60ULL;
+    uint64_t frame_bits = (uint64_t)target_bps / safe_fps;
+    uint64_t vbv;
+    if (rc_profile == NVENC_RC_PROFILE_SMOOTH) {
+        vbv = (frame_bits * 3ULL) / 2ULL;
+    } else if (rc_profile == NVENC_RC_PROFILE_SHARP) {
+        vbv = (frame_bits * 16ULL) / 5ULL;
+    } else {
+        vbv = frame_bits * 2ULL;
     }
-    return (uint32_t)peak;
-}
-
-static uint32_t compute_vbv_bits(uint32_t target_bps) {
-    /* 100 ms tight VBV bounds IDR and scroll bursts on residential uplinks while
-       leaving ample room for crisp desktop text keyframes. */
-    uint64_t vbv = (uint64_t)target_bps / 10ULL;
     if (vbv < 262144ULL) {
         vbv = 262144ULL;
     }
-    if (vbv > 80000000ULL) {
-        vbv = 80000000ULL;
+    if (vbv > 40000000ULL) {
+        vbv = 40000000ULL;
     }
     return (uint32_t)vbv;
 }
@@ -169,15 +174,31 @@ static void compute_qp_bounds(
     uint32_t  height,
     uint32_t  fps,
     uint32_t  target_bps,
+    int32_t   rc_profile,
     uint32_t *out_init_qp,
-    uint32_t *out_max_qp
+    uint32_t *out_max_qp_p,
+    uint32_t *out_max_qp_i
 ) {
     double px_per_sec = (double)width * (double)height * (double)(fps > 0 ? fps : 60);
     double bpp = px_per_sec > 0.0 ? ((double)target_bps / px_per_sec) : 0.1;
-    uint32_t init_qp = (bpp >= 0.22) ? 15u : (bpp >= 0.14) ? 18u : (bpp >= 0.08) ? 22u : 25u;
-    uint32_t max_qp  = (bpp >= 0.22) ? 24u : (bpp >= 0.14) ? 28u : (bpp >= 0.08) ? 32u : 36u;
+    uint32_t init_qp = (bpp >= 0.22) ? 16u : (bpp >= 0.14) ? 19u : (bpp >= 0.08) ? 23u : 26u;
+    uint32_t max_qp_p;
+    uint32_t max_qp_i;
+    if (rc_profile == NVENC_RC_PROFILE_SMOOTH) {
+        /* Allow brief scroll bursts to lift QP smoothly to preserve uniform 60fps pacing;
+           IDLE_REFINE snaps stopped desktop text back to crisp QP within ~100ms. */
+        max_qp_p = 44u;
+        max_qp_i = 38u;
+    } else if (rc_profile == NVENC_RC_PROFILE_SHARP) {
+        max_qp_p = (bpp >= 0.14) ? 32u : 35u;
+        max_qp_i = 30u;
+    } else {
+        max_qp_p = (bpp >= 0.22) ? 38u : 40u;
+        max_qp_i = 35u;
+    }
     *out_init_qp = init_qp;
-    *out_max_qp = max_qp;
+    *out_max_qp_p = max_qp_p;
+    *out_max_qp_i = max_qp_i;
 }
 
 static int nvenc_query_cap(NvencEncoder *enc, NV_ENC_CAPS cap, int *out_val) {
@@ -249,11 +270,10 @@ static void populate_rc_params(
     uint32_t          height,
     uint32_t          fps,
     uint32_t          target_bps,
+    int32_t           rc_profile,
     int32_t           variant
 ) {
-    double px_per_sec = (double)width * (double)height * (double)(fps > 0 ? fps : 60);
-    int high_throughput = (px_per_sec >= 240000000.0);
-    uint32_t vbv_bits = compute_vbv_bits(target_bps);
+    uint32_t vbv_bits = compute_vbv_bits(target_bps, fps, rc_profile);
 
     rc->version = NV_ENC_RC_PARAMS_VER;
     rc->multiPass = NV_ENC_MULTI_PASS_DISABLED;
@@ -265,25 +285,37 @@ static void populate_rc_params(
     rc->strictGOPTarget = 0;
 
     if (variant == 0) {
-        uint32_t init_qp = 18;
-        uint32_t max_qp = 28;
-        compute_qp_bounds(width, height, fps, target_bps, &init_qp, &max_qp);
+        uint32_t init_qp = 19;
+        uint32_t max_qp_p = 40;
+        uint32_t max_qp_i = 35;
+        compute_qp_bounds(
+            width,
+            height,
+            fps,
+            target_bps,
+            rc_profile,
+            &init_qp,
+            &max_qp_p,
+            &max_qp_i
+        );
 
-        rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        /* Low-latency CBR with enableFillerDataInsertion=0 emits tiny idle frames while
+           strictly capping scrolling P-frame bursts within the tight VBV window. */
+        rc->rateControlMode = NV_ENC_PARAMS_RC_CBR;
         rc->averageBitRate = target_bps;
-        rc->maxBitRate = compute_peak_bps(target_bps);
+        rc->maxBitRate = target_bps;
         rc->vbvBufferSize = vbv_bits;
         rc->vbvInitialDelay = vbv_bits;
-        rc->enableAQ = high_throughput ? 0u : 1u;
-        rc->aqStrength = high_throughput ? 0u : 6u;
+        rc->enableAQ = 0;
+        rc->aqStrength = 0;
         rc->enableMinQP = 1;
-        rc->minQP.qpInterP = 8;
-        rc->minQP.qpInterB = 8;
-        rc->minQP.qpIntra = 8;
+        rc->minQP.qpInterP = 10;
+        rc->minQP.qpInterB = 10;
+        rc->minQP.qpIntra = 10;
         rc->enableMaxQP = 1;
-        rc->maxQP.qpInterP = max_qp;
-        rc->maxQP.qpInterB = max_qp;
-        rc->maxQP.qpIntra = max_qp;
+        rc->maxQP.qpInterP = max_qp_p;
+        rc->maxQP.qpInterB = max_qp_p;
+        rc->maxQP.qpIntra = max_qp_i;
         rc->enableInitialRCQP = 1;
         rc->initialRCQP.qpInterP = init_qp;
         rc->initialRCQP.qpInterB = init_qp;
@@ -310,13 +342,13 @@ static NVENCSTATUS build_and_init_session_config(
     uint32_t fps = cfg->fps > 0 ? cfg->fps : 60;
     uint32_t target_bps = cfg->bitrate_bps >= 250000 ? cfg->bitrate_bps : 250000;
     double px_per_sec = (double)cfg->width * (double)cfg->height * (double)fps;
-    double bpp = px_per_sec > 0.0 ? ((double)target_bps / px_per_sec) : 0.1;
     int high_throughput = (px_per_sec >= 240000000.0);
 
-    GUID preset_guid = NV_ENC_PRESET_P1_GUID;
-    if (variant == 0 && !high_throughput) {
-        preset_guid = (bpp >= 0.14) ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P2_GUID;
-    }
+    /* Use P2 for <=1440p and P1 for >=4K ultra-low-latency encoding to trim GPU encode time
+       on older architectures (e.g. Pascal) without sacrificing desktop text clarity. */
+    GUID preset_guid = (variant == 0 && !high_throughput)
+        ? NV_ENC_PRESET_P2_GUID
+        : NV_ENC_PRESET_P1_GUID;
 
     NV_ENC_PRESET_CONFIG preset_cfg;
     memset(&preset_cfg, 0, sizeof(preset_cfg));
@@ -352,7 +384,15 @@ static NVENCSTATUS build_and_init_session_config(
     enc->enc_cfg.frameIntervalP = 1; /* IPPP only, zero B-frames */
     enc->enc_cfg.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
-    populate_rc_params(&enc->enc_cfg.rcParams, cfg->width, cfg->height, fps, target_bps, variant);
+    populate_rc_params(
+        &enc->enc_cfg.rcParams,
+        cfg->width,
+        cfg->height,
+        fps,
+        target_bps,
+        enc->rc_profile,
+        variant
+    );
 
     if (cfg->codec == NVENC_BRIDGE_CODEC_HEVC) {
         NV_ENC_CONFIG_HEVC *hevc = &enc->enc_cfg.encodeCodecConfig.hevcConfig;
@@ -973,44 +1013,41 @@ int nvenc_enc_encode_d3d11(
     return ret_rc;
 }
 
-int nvenc_enc_reconfigure_bitrate(
+static int nvenc_apply_live_rc(
     NvencEncoder *enc,
-    uint32_t      bitrate_bps,
-    uint32_t      fps,
+    uint32_t      next_bps,
+    uint32_t      next_fps,
+    int32_t       next_profile,
     char         *err_buf,
     size_t        err_cap
 ) {
-    if (!enc || !enc->session || !enc->api.nvEncReconfigureEncoder) {
-        set_nvenc_err(enc, err_buf, err_cap, "invalid NVENC encoder state for reconfigure", NV_ENC_SUCCESS);
-        return NVENC_BRIDGE_ERR_RUNTIME;
-    }
-    if (!enc->dyn_bitrate_supported) {
-        set_nvenc_err(enc, err_buf, err_cap, "NVENC GPU does not support dynamic bitrate reconfigure", NV_ENC_SUCCESS);
-        return NVENC_BRIDGE_ERR_RUNTIME;
-    }
-
-    uint32_t next_bps = bitrate_bps >= 250000 ? bitrate_bps : 250000;
-    uint32_t next_fps = fps > 0 ? fps : enc->fps;
-
     NV_ENC_CONFIG prev_cfg = enc->enc_cfg;
     NV_ENC_INITIALIZE_PARAMS prev_init = enc->init_params;
 
     /* Only update live-reconfigurable RC fields without toggling AQ/QP enable flags so
        nvEncReconfigureEncoder succeeds in-place with resetEncoder=0 and forceIDR=0. */
-    uint32_t vbv_bits = compute_vbv_bits(next_bps);
+    uint32_t vbv_bits = compute_vbv_bits(next_bps, next_fps, next_profile);
     enc->enc_cfg.rcParams.averageBitRate = next_bps;
-    enc->enc_cfg.rcParams.maxBitRate = (enc->enc_cfg.rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
-        ? next_bps
-        : compute_peak_bps(next_bps);
+    enc->enc_cfg.rcParams.maxBitRate = next_bps;
     enc->enc_cfg.rcParams.vbvBufferSize = vbv_bits;
     enc->enc_cfg.rcParams.vbvInitialDelay = vbv_bits;
     if (enc->enc_cfg.rcParams.enableMaxQP) {
-        uint32_t init_qp = 18;
-        uint32_t max_qp = 28;
-        compute_qp_bounds(enc->width, enc->height, next_fps, next_bps, &init_qp, &max_qp);
-        enc->enc_cfg.rcParams.maxQP.qpInterP = max_qp;
-        enc->enc_cfg.rcParams.maxQP.qpInterB = max_qp;
-        enc->enc_cfg.rcParams.maxQP.qpIntra = max_qp;
+        uint32_t init_qp = 19;
+        uint32_t max_qp_p = 40;
+        uint32_t max_qp_i = 35;
+        compute_qp_bounds(
+            enc->width,
+            enc->height,
+            next_fps,
+            next_bps,
+            next_profile,
+            &init_qp,
+            &max_qp_p,
+            &max_qp_i
+        );
+        enc->enc_cfg.rcParams.maxQP.qpInterP = max_qp_p;
+        enc->enc_cfg.rcParams.maxQP.qpInterB = max_qp_p;
+        enc->enc_cfg.rcParams.maxQP.qpIntra = max_qp_i;
     }
     enc->init_params.frameRateNum = next_fps;
     enc->init_params.frameRateDen = 1;
@@ -1051,7 +1088,52 @@ int nvenc_enc_reconfigure_bitrate(
 
     enc->bitrate_bps = next_bps;
     enc->fps = next_fps;
+    enc->rc_profile = next_profile;
     return NVENC_BRIDGE_OK;
+}
+
+int nvenc_enc_reconfigure_bitrate(
+    NvencEncoder *enc,
+    uint32_t      bitrate_bps,
+    uint32_t      fps,
+    char         *err_buf,
+    size_t        err_cap
+) {
+    if (!enc || !enc->session || !enc->api.nvEncReconfigureEncoder) {
+        set_nvenc_err(enc, err_buf, err_cap, "invalid NVENC encoder state for reconfigure", NV_ENC_SUCCESS);
+        return NVENC_BRIDGE_ERR_RUNTIME;
+    }
+    if (!enc->dyn_bitrate_supported) {
+        set_nvenc_err(enc, err_buf, err_cap, "NVENC GPU does not support dynamic bitrate reconfigure", NV_ENC_SUCCESS);
+        return NVENC_BRIDGE_ERR_RUNTIME;
+    }
+
+    uint32_t next_bps = bitrate_bps >= 250000 ? bitrate_bps : 250000;
+    uint32_t next_fps = fps > 0 ? fps : enc->fps;
+    return nvenc_apply_live_rc(enc, next_bps, next_fps, enc->rc_profile, err_buf, err_cap);
+}
+
+int nvenc_enc_set_rc_profile(
+    NvencEncoder *enc,
+    int32_t       rc_profile,
+    char         *err_buf,
+    size_t        err_cap
+) {
+    if (!enc || !enc->session) {
+        set_nvenc_err(enc, err_buf, err_cap, "invalid NVENC encoder state for rc profile", NV_ENC_SUCCESS);
+        return NVENC_BRIDGE_ERR_RUNTIME;
+    }
+    int32_t clamped = (rc_profile == NVENC_RC_PROFILE_SMOOTH || rc_profile == NVENC_RC_PROFILE_SHARP)
+        ? rc_profile
+        : NVENC_RC_PROFILE_AUTO;
+    if (clamped == enc->rc_profile) {
+        return NVENC_BRIDGE_OK;
+    }
+    if (!enc->dyn_bitrate_supported || !enc->api.nvEncReconfigureEncoder) {
+        enc->rc_profile = clamped;
+        return NVENC_BRIDGE_OK;
+    }
+    return nvenc_apply_live_rc(enc, enc->bitrate_bps, enc->fps, clamped, err_buf, err_cap);
 }
 
 void nvenc_enc_packet_free(NvencEncPacket *pkt) {
@@ -1172,6 +1254,21 @@ int nvenc_enc_reconfigure_bitrate(
     (void)enc;
     (void)bitrate_bps;
     (void)fps;
+    if (err_buf && err_cap > 0) {
+        snprintf(err_buf, err_cap, "native NVENC is only supported on Windows");
+        err_buf[err_cap - 1] = '\0';
+    }
+    return NVENC_BRIDGE_ERR_RUNTIME;
+}
+
+int nvenc_enc_set_rc_profile(
+    NvencEncoder *enc,
+    int32_t       rc_profile,
+    char         *err_buf,
+    size_t        err_cap
+) {
+    (void)enc;
+    (void)rc_profile;
     if (err_buf && err_cap > 0) {
         snprintf(err_buf, err_cap, "native NVENC is only supported on Windows");
         err_buf[err_cap - 1] = '\0';

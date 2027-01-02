@@ -12,6 +12,16 @@ pub enum PacerPriority {
     Video,
 }
 
+/// Maximum remaining tail shards of an already-started P-frame preserved when a new IDR arrives,
+/// preventing mid-frame amputation that triggers false high-loss bursts and secondary PLI storms.
+const MAX_PRESERVED_IN_FLIGHT_TAIL_SHARDS: usize = 24;
+
+struct QueuedVideoShard {
+    frame_id: u32,
+    is_keyframe: bool,
+    bytes: Vec<u8>,
+}
+
 /// Frame-aware microsecond-smooth packet pacer preventing UDP microbursts from overflowing
 /// Wi-Fi, router, or EasyTier tunnel queues.
 pub struct MediaPacer {
@@ -25,7 +35,8 @@ pub struct MediaPacer {
     last_refill: Instant,
     urgent: VecDeque<Vec<u8>>,
     retransmit: VecDeque<Vec<u8>>,
-    video: VecDeque<Vec<u8>>,
+    video: VecDeque<QueuedVideoShard>,
+    in_flight_frame: Option<(u32, bool)>,
     queued_video_bytes: usize,
     max_video_packets: usize,
 }
@@ -44,6 +55,7 @@ impl MediaPacer {
             urgent: VecDeque::with_capacity(64),
             retransmit: VecDeque::with_capacity(128),
             video: VecDeque::with_capacity(512),
+            in_flight_frame: None,
             queued_video_bytes: 0,
             max_video_packets: 2048,
         };
@@ -103,13 +115,15 @@ impl MediaPacer {
             self.max_burst_bytes = 64_000.0;
         } else {
             let headroom = if self.wan_mode {
-                if clamped_kbps >= 20_000 { 1.12 } else { 1.22 }
+                // Tight CBR frames stay compact without large pacer overshoot; keeping WAN
+                // headroom to 1.06-1.12x prevents tripping residential ISP upload policers.
+                if clamped_kbps >= 16_000 { 1.06 } else { 1.12 }
             } else {
                 1.8
             };
             self.target_bytes_per_sec = (kbps * 1000.0 / 8.0) * headroom;
             self.max_burst_bytes = if self.wan_mode {
-                (self.target_bytes_per_sec * 0.0025).clamp(8_000.0, 16_000.0)
+                (self.target_bytes_per_sec * 0.004).clamp(12_000.0, 16_000.0)
             } else {
                 (self.target_bytes_per_sec * 0.005).clamp(16_000.0, 64_000.0)
             };
@@ -141,15 +155,41 @@ impl MediaPacer {
     /// Returns the number of video packets dropped or evicted (stale queue clear + cap overflow).
     pub fn push_video_frame(
         &mut self,
-        _frame_id: u32,
+        frame_id: u32,
         is_keyframe: bool,
         shards: Vec<Vec<u8>>,
     ) -> usize {
         let mut dropped = 0usize;
         if is_keyframe {
-            dropped = dropped.saturating_add(self.video.len());
-            self.video.clear();
-            self.queued_video_bytes = 0;
+            let preserve_count = match self.in_flight_frame {
+                Some((in_flight_fid, false)) => {
+                    let tail = self
+                        .video
+                        .iter()
+                        .take_while(|s| s.frame_id == in_flight_fid)
+                        .count();
+                    if tail > 0 && tail <= MAX_PRESERVED_IN_FLIGHT_TAIL_SHARDS {
+                        tail
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            if preserve_count > 0 {
+                dropped = dropped.saturating_add(self.video.len().saturating_sub(preserve_count));
+                while self.video.len() > preserve_count {
+                    if let Some(evicted) = self.video.pop_back() {
+                        self.queued_video_bytes =
+                            self.queued_video_bytes.saturating_sub(evicted.bytes.len());
+                    }
+                }
+            } else {
+                dropped = dropped.saturating_add(self.video.len());
+                self.video.clear();
+                self.queued_video_bytes = 0;
+                self.in_flight_frame = None;
+            }
         }
         for bytes in shards {
             if self.video.len() >= self.max_video_packets {
@@ -157,7 +197,11 @@ impl MediaPacer {
                 continue;
             }
             self.queued_video_bytes = self.queued_video_bytes.saturating_add(bytes.len());
-            self.video.push_back(bytes);
+            self.video.push_back(QueuedVideoShard {
+                frame_id,
+                is_keyframe,
+                bytes,
+            });
         }
         dropped
     }
@@ -165,7 +209,23 @@ impl MediaPacer {
     pub fn clear_video(&mut self) {
         self.video.clear();
         self.queued_video_bytes = 0;
+        self.in_flight_frame = None;
         self.retransmit.clear();
+    }
+
+    fn pop_next_video_shard(&mut self) -> Option<Vec<u8>> {
+        let shard = self.video.pop_front()?;
+        self.queued_video_bytes = self.queued_video_bytes.saturating_sub(shard.bytes.len());
+        if self
+            .video
+            .front()
+            .is_some_and(|next| next.frame_id == shard.frame_id)
+        {
+            self.in_flight_frame = Some((shard.frame_id, shard.is_keyframe));
+        } else {
+            self.in_flight_frame = None;
+        }
+        Some(shard.bytes)
     }
 
     /// Estimated milliseconds required to finish draining currently queued video bytes.
@@ -216,8 +276,7 @@ impl MediaPacer {
                 continue;
             }
             if self.bypass_pacing || self.burst_budget_bytes >= 0.0 {
-                if let Some(bytes) = self.video.pop_front() {
-                    self.queued_video_bytes = self.queued_video_bytes.saturating_sub(bytes.len());
+                if let Some(bytes) = self.pop_next_video_shard() {
                     if !self.bypass_pacing {
                         self.burst_budget_bytes -= bytes.len() as f64;
                     }
@@ -245,8 +304,7 @@ impl MediaPacer {
                 continue;
             }
             if self.bypass_pacing || self.burst_budget_bytes >= 0.0 {
-                if let Some(bytes) = self.video.pop_front() {
-                    self.queued_video_bytes = self.queued_video_bytes.saturating_sub(bytes.len());
+                if let Some(bytes) = self.pop_next_video_shard() {
                     if !self.bypass_pacing {
                         self.burst_budget_bytes -= bytes.len() as f64;
                     }
@@ -269,8 +327,7 @@ impl MediaPacer {
             return Some(pkt);
         }
         if self.bypass_pacing || self.burst_budget_bytes >= 0.0 {
-            if let Some(bytes) = self.video.pop_front() {
-                self.queued_video_bytes = self.queued_video_bytes.saturating_sub(bytes.len());
+            if let Some(bytes) = self.pop_next_video_shard() {
                 if !self.bypass_pacing {
                     self.burst_budget_bytes -= bytes.len() as f64;
                 }
@@ -394,5 +451,37 @@ mod tests {
         assert_eq!(batch[1].0, PacerPriority::Retransmit);
         assert_eq!(batch[2].0, PacerPriority::Video);
         assert_eq!(batch[3].0, PacerPriority::Video);
+    }
+
+    #[test]
+    fn pacer_preserves_short_in_flight_p_frame_tail_when_idr_arrives_and_drops_unstarted_frames() {
+        let t0 = Instant::now();
+        let mut pacer = MediaPacer::new(20_000, t0);
+        pacer.set_wan_mode(true);
+        // Frame 1 (12 shards) begins sending (first 4 shards popped -> 8 tail shards left <= 24).
+        // Frame 2 (10 shards) is queued behind Frame 1 and has NOT started sending.
+        pacer.push_video_frame(1, false, vec![vec![1u8; 1000]; 12]);
+        pacer.push_video_frame(2, false, vec![vec![2u8; 1000]; 10]);
+
+        for _ in 0..4 {
+            let pkt = pacer.pop_due(t0).unwrap();
+            assert_eq!(pkt[0], 1);
+        }
+        // New IDR (Frame 3, 6 shards) arrives: must preserve Frame 1's 8 remaining tail shards,
+        // evict Frame 2's 10 unstarted shards, and append Frame 3 behind Frame 1's tail.
+        let dropped = pacer.push_video_frame(3, true, vec![vec![3u8; 1000]; 6]);
+        assert_eq!(dropped, 10);
+        assert_eq!(pacer.video_queue_len(), 14);
+
+        let mut t = t0;
+        let mut order = Vec::new();
+        while !pacer.is_empty() {
+            if let Some(pkt) = pacer.pop_due(t) {
+                order.push(pkt[0]);
+            } else {
+                t += Duration::from_millis(2);
+            }
+        }
+        assert_eq!(order, vec![1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3]);
     }
 }

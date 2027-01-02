@@ -684,9 +684,12 @@ impl FrameReassembler {
         }
         let (tail_stall, reorder_grace, active_hole_margin) = match self.profile {
             ReassemblerProfile::Desktop => (
-                min_age.max(std::time::Duration::from_millis(20)),
+                (min_age * 2).clamp(
+                    std::time::Duration::from_millis(12),
+                    std::time::Duration::from_millis(22),
+                ),
                 ((min_age * 2) / 3).clamp(
-                    std::time::Duration::from_millis(8),
+                    std::time::Duration::from_millis(6),
                     std::time::Duration::from_millis(16),
                 ),
                 4u16,

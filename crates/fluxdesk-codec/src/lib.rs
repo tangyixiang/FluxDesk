@@ -7,11 +7,10 @@ pub mod windows;
 
 #[cfg(target_os = "windows")]
 use std::any::Any;
-#[cfg(target_os = "windows")]
 use std::sync::Arc;
 
 use fluxdesk_capture::CapturedFrame;
-use fluxdesk_proto::{CodecCapability, MediaBackend, VideoCodec};
+use fluxdesk_proto::{CodecCapability, MediaBackend, StreamQualityMode, VideoCodec};
 
 pub use probe::{
     CodecCapabilityCache, backend_cli_name, default_cache_path, load_cached_capabilities_only,
@@ -180,6 +179,14 @@ pub trait VideoEncoder: Send {
         true
     }
     fn update_rate(&mut self, bitrate_kbps: u32, fps: u16) -> Result<(), MediaError>;
+    /// Optional wake callback invoked immediately when an async encoder finishes a frame
+    /// and enqueues it for `drain_pending()`.
+    fn set_output_notifier(&mut self, _notify: Option<Arc<dyn Fn() + Send + Sync>>) {}
+    /// Tune rate-control tightness for the active quality mode (`Auto` / `Smooth` / `Sharp`)
+    /// in-place when supported by the backend.
+    fn set_quality_mode(&mut self, _mode: StreamQualityMode) -> Result<(), MediaError> {
+        Ok(())
+    }
 }
 
 pub trait VideoDecoder: Send {

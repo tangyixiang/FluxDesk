@@ -15,6 +15,9 @@ use super::types::{
 };
 use super::{CONSECUTIVE_ERROR_FALLBACK_THRESHOLD, smooth_rtt_ms};
 
+const EMPTY_DECODE_FLUSH_THRESHOLD: u32 = 8;
+const EMPTY_DECODE_FALLBACK_THRESHOLD: u32 = 3;
+
 pub(super) fn spawn_client_decode_worker(
     route: RouteKind,
     shared_rtt_us: Arc<AtomicU32>,
@@ -35,6 +38,8 @@ pub(super) fn spawn_client_decode_worker(
             let mut last_decoded_frame_id: Option<u32> = None;
             let mut highest_keyframe_id: Option<u32> = None;
             let mut consecutive_decode_errors = 0u32;
+            let mut consecutive_empty_decodes = 0u32;
+            let mut consecutive_empty_flushes = 0u32;
             let mut consecutive_render_errors = 0u32;
             let mut fallback_emitted_for_epoch = false;
             let mut last_gap_idr_at = Instant::now();
@@ -53,6 +58,8 @@ pub(super) fn spawn_client_decode_worker(
                               awaiting_keyframe: &mut bool,
                               last_decoded_frame_id: &mut Option<u32>,
                               consecutive_decode_errors: &mut u32,
+                              consecutive_empty_decodes: &mut u32,
+                              consecutive_empty_flushes: &mut u32,
                               consecutive_render_errors: &mut u32,
                               fallback_emitted_for_epoch: &mut bool|
              -> bool {
@@ -60,6 +67,8 @@ pub(super) fn spawn_client_decode_worker(
                 match dec.decode(data, u64::from(capture_ts_us)) {
                     Ok(Some(decoded)) => {
                         *consecutive_decode_errors = 0;
+                        *consecutive_empty_decodes = 0;
+                        *consecutive_empty_flushes = 0;
                         *last_decoded_frame_id = Some(frame_id);
                         let dec_us = t0.elapsed().as_micros() as u32;
                         let prev_dec = shared_decode_us.load(Ordering::Relaxed);
@@ -114,10 +123,46 @@ pub(super) fn spawn_client_decode_worker(
                     }
                     Ok(None) => {
                         *consecutive_decode_errors = 0;
+                        *consecutive_empty_decodes = consecutive_empty_decodes.saturating_add(1);
+                        if *consecutive_empty_decodes >= EMPTY_DECODE_FLUSH_THRESHOLD {
+                            *consecutive_empty_decodes = 0;
+                            *consecutive_empty_flushes =
+                                consecutive_empty_flushes.saturating_add(1);
+                            warn!(
+                                "client video decoder produced no output for {} consecutive frames (fid={} flush={}/{} epoch={}); flushing & requesting IDR",
+                                EMPTY_DECODE_FLUSH_THRESHOLD,
+                                frame_id,
+                                *consecutive_empty_flushes,
+                                EMPTY_DECODE_FALLBACK_THRESHOLD,
+                                worker_epoch
+                            );
+                            *awaiting_keyframe = true;
+                            *last_decoded_frame_id = None;
+                            dec.flush();
+                            if *consecutive_empty_flushes >= EMPTY_DECODE_FALLBACK_THRESHOLD {
+                                *fallback_emitted_for_epoch = true;
+                                let _ = decode_ev_tx.send(ClientDecodeEvent::FallbackTriggered {
+                                    epoch: worker_epoch,
+                                    failed_tier: worker_tier,
+                                    reason: FallbackReason::ConsecutiveDecodeErrors {
+                                        count: *consecutive_empty_flushes,
+                                        last_error:
+                                            "decoder produced no output across repeated IDR flushes"
+                                                .to_string(),
+                                    },
+                                });
+                            } else {
+                                let _ = decode_ev_tx.send(ClientDecodeEvent::RequestKeyFrame {
+                                    epoch: worker_epoch,
+                                });
+                            }
+                            return false;
+                        }
                         *last_decoded_frame_id = Some(frame_id);
                         true
                     }
                     Err(err) => {
+                        *consecutive_empty_decodes = 0;
                         *consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
                         warn!(
                             "client video decode error ({}/{}): {err}",
@@ -148,7 +193,7 @@ pub(super) fn spawn_client_decode_worker(
 
             loop {
                 let recv_wait = if gap_started_at.is_some() {
-                    Duration::from_millis(20)
+                    Duration::from_millis(10)
                 } else {
                     Duration::from_millis(250)
                 };
@@ -156,12 +201,12 @@ pub(super) fn spawn_client_decode_worker(
                 let is_wan_decode = !matches!(route, RouteKind::LanDirect);
                 let gap_timeout = if is_wan_decode {
                     rtt_dur
-                        .saturating_mul(6)
-                        .clamp(Duration::from_millis(120), Duration::from_millis(240))
+                        .saturating_mul(4)
+                        .clamp(Duration::from_millis(55), Duration::from_millis(180))
                 } else {
                     rtt_dur
                         .saturating_mul(3)
-                        .clamp(Duration::from_millis(60), Duration::from_millis(120))
+                        .clamp(Duration::from_millis(40), Duration::from_millis(90))
                 };
                 let gap_idr_cooldown = if is_wan_decode {
                     Duration::from_millis(500)
@@ -175,6 +220,10 @@ pub(super) fn spawn_client_decode_worker(
                         awaiting_keyframe = true;
                         last_decoded_frame_id = None;
                         highest_keyframe_id = None;
+                        consecutive_decode_errors = 0;
+                        consecutive_empty_decodes = 0;
+                        consecutive_empty_flushes = 0;
+                        consecutive_render_errors = 0;
                         gap_started_at = None;
                         reorder_buf.clear();
                     }
@@ -188,6 +237,8 @@ pub(super) fn spawn_client_decode_worker(
                         last_decoded_frame_id = None;
                         highest_keyframe_id = None;
                         consecutive_decode_errors = 0;
+                        consecutive_empty_decodes = 0;
+                        consecutive_empty_flushes = 0;
                         consecutive_render_errors = 0;
                         fallback_emitted_for_epoch = false;
                         last_gap_idr_at = Instant::now();
@@ -286,7 +337,18 @@ pub(super) fn spawn_client_decode_worker(
                             }
                             reorder_buf.insert(frame_id, (capture_ts_us, data));
                             let started = *gap_started_at.get_or_insert_with(Instant::now);
-                            if started.elapsed() >= gap_timeout
+                            let min_buffered = reorder_buf.keys().next().copied().unwrap_or(frame_id);
+                            let missing_span = last_decoded_frame_id
+                                .map(|prev| min_buffered.saturating_sub(prev).saturating_sub(1))
+                                .unwrap_or(0);
+                            // When a burst blackhole wipes out >= 6 consecutive frames, NACK cannot
+                            // salvage every frame before stall; request an IDR after 15ms grace.
+                            let effective_gap_timeout = if missing_span >= 6 {
+                                gap_timeout.min(Duration::from_millis(15))
+                            } else {
+                                gap_timeout
+                            };
+                            if started.elapsed() >= effective_gap_timeout
                                 || reorder_buf.len() >= REORDER_MAX_FRAMES
                             {
                                 warn!(
@@ -320,6 +382,8 @@ pub(super) fn spawn_client_decode_worker(
                             &mut awaiting_keyframe,
                             &mut last_decoded_frame_id,
                             &mut consecutive_decode_errors,
+                            &mut consecutive_empty_decodes,
+                            &mut consecutive_empty_flushes,
                             &mut consecutive_render_errors,
                             &mut fallback_emitted_for_epoch,
                         );
@@ -352,6 +416,8 @@ pub(super) fn spawn_client_decode_worker(
                                     &mut awaiting_keyframe,
                                     &mut last_decoded_frame_id,
                                     &mut consecutive_decode_errors,
+                                    &mut consecutive_empty_decodes,
+                                    &mut consecutive_empty_flushes,
                                     &mut consecutive_render_errors,
                                     &mut fallback_emitted_for_epoch,
                                 );
@@ -359,6 +425,8 @@ pub(super) fn spawn_client_decode_worker(
                                     if fallback_emitted_for_epoch {
                                         decoder = None;
                                         reorder_buf.clear();
+                                    } else if awaiting_keyframe {
+                                        last_gap_idr_at = Instant::now();
                                     }
                                     break;
                                 }
@@ -371,13 +439,28 @@ pub(super) fn spawn_client_decode_worker(
                             }
                         } else {
                             gap_started_at = None;
+                            if awaiting_keyframe && !fallback_emitted_for_epoch {
+                                last_gap_idr_at = Instant::now();
+                            }
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         if let Some(started) = gap_started_at {
+                            let min_buffered = reorder_buf.keys().next().copied();
+                            let missing_span = match (last_decoded_frame_id, min_buffered) {
+                                (Some(prev), Some(min_id)) => {
+                                    min_id.saturating_sub(prev).saturating_sub(1)
+                                }
+                                _ => 0,
+                            };
+                            let effective_gap_timeout = if missing_span >= 6 {
+                                gap_timeout.min(Duration::from_millis(15))
+                            } else {
+                                gap_timeout
+                            };
                             if !awaiting_keyframe
                                 && !fallback_emitted_for_epoch
-                                && started.elapsed() >= gap_timeout
+                                && started.elapsed() >= effective_gap_timeout
                             {
                                 if decoder.is_some() {
                                     warn!(

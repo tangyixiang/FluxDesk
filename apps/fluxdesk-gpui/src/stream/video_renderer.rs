@@ -11,7 +11,7 @@ use fluxdesk_core::{DecodedVideoFrame, VideoScaleMode};
 const VSYNC_PACING_MAX_FRAMES: usize = 2;
 /// Number of consecutive VSync pops at full queue depth before shedding 1 oldest frame to clear
 /// persistent +1-frame phase offset once transient jitter ends.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test))]
 const VSYNC_PERSISTENT_FULL_TICKS: u8 = 4;
 
 /// Bounded 1-2 frame adaptive FIFO queue shared by the macOS Metal and Windows DirectComposition
@@ -55,6 +55,7 @@ impl<T> FramePacingQueue<T> {
     /// Pop the next frame for a VSync tick, returning `(frame, dropped_count)`.
     /// Preserves both buffered frames across transient micro-jitter; sheds 1 stale frame if the
     /// queue stays full for `VSYNC_PERSISTENT_FULL_TICKS` consecutive VSync ticks.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn pop_for_vsync(&mut self) -> (Option<T>, u32) {
         if self.frames.len() >= VSYNC_PACING_MAX_FRAMES {
             self.consecutive_full_pops = self.consecutive_full_pops.saturating_add(1);
@@ -743,11 +744,10 @@ float4 main(VSOut input) : SV_TARGET {
                             if st.stop {
                                 return;
                             }
-                            let (frame, adaptive_dropped) = if do_re_present {
-                                st.pending.pop_latest()
-                            } else {
-                                st.pending.pop_for_vsync()
-                            };
+                            // DirectComposition FLIP_DISCARD is already tear-free via DWM; always
+                            // pop the freshest decoded frame so scrolling never trails behind a
+                            // stale 1-2 frame FIFO backlog.
+                            let (frame, adaptive_dropped) = st.pending.pop_latest();
                             let extra_dropped = std::mem::take(&mut st.dropped_stale)
                                 .saturating_add(adaptive_dropped);
                             core.diag_dropped = core.diag_dropped.saturating_add(extra_dropped);
@@ -1360,9 +1360,10 @@ float4 main(VSOut input) : SV_TARGET {
                 }
                 draw_res?;
 
-                // VSync-aligned flip presentation eliminates micro-judder / frame-collapse when
-                // frames arrive unevenly across network bursts, keeping 60/120/144Hz motion silky.
-                let present_hr = p.swap_chain.Present(1, DXGI_PRESENT(0));
+                // DirectComposition FLIP_DISCARD is composited tear-free by DWM at VSync; using
+                // SyncInterval=0 eliminates the redundant +1 VSync stall inside Present() while
+                // keeping waitable-object pacing bounded to 1 in-flight flip.
+                let present_hr = p.swap_chain.Present(0, DXGI_PRESENT(0));
                 self.diag_last_hr = present_hr.0;
                 present_hr.ok()?;
                 let _ = p.comp_device.Commit();

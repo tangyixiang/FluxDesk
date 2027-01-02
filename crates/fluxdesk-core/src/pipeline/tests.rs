@@ -20,9 +20,13 @@ use super::abr::{
     should_recreate_encoder_for_rate,
 };
 use super::client::{HeartbeatAction, evaluate_client_heartbeat};
+use super::client_decode::spawn_client_decode_worker;
 use super::clipboard_bridge::spawn_dedicated_clipboard_channel_bridge;
-use super::host::{MouseAbsReorderFilter, MouseWheelDedupFilter};
-use super::host_capture::{match_encode_submit_time, record_pli_request};
+use super::host::{CongestionFeedbackDeduper, MouseAbsReorderFilter, MouseWheelDedupFilter};
+use super::host_capture::{
+    match_encode_submit_time, record_pli_request, wan_recovery_idr_bitrate_kbps,
+};
+use super::types::{ClientDecodeCmd, ClientDecodeEvent};
 
 use std::net::SocketAddr;
 
@@ -164,6 +168,7 @@ fn send_video_idr_datagrams(pkt: &mut MediaPacketizer, tx: &HostMediaSender, pts
 
 enum MockDecBehavior {
     OkFrame,
+    EmptyOutput,
     FailDecode(String),
 }
 
@@ -200,6 +205,7 @@ impl VideoDecoder for MockDecoder {
                 pts_us,
                 is_full_range: true,
             })),
+            MockDecBehavior::EmptyOutput => Ok(None),
             MockDecBehavior::FailDecode(msg) => Err(MediaError::RuntimeFailed {
                 backend: self.backend,
                 detail: msg.clone(),
@@ -207,7 +213,12 @@ impl VideoDecoder for MockDecoder {
         }
     }
 
-    fn flush(&mut self) {}
+    fn flush(&mut self) {
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .push(format!("flush:{}", self.id));
+    }
 }
 
 impl Drop for MockDecoder {
@@ -2225,4 +2236,442 @@ fn stage_c_auto_downscaled_resolution_recovers_once_decode_and_network_clear() {
     }
     assert!(recovered, "expected clean low-decode feedback to recover 2K -> 4K");
     assert_eq!(abr.active_scale_pct(), 100);
+}
+
+#[test]
+fn host_abr_fast_upward_recovery_and_fiber_p2p_ceiling_keep_smooth_native_resolution() {
+    use fluxdesk_proto::StreamQualityMode;
+
+    // Fast upward encoder recovery (>= +25% after 1s) prevents encoder starvation after dips.
+    assert!(should_apply_encoder_rate_update(
+        12_000,
+        15_500,
+        Duration::from_secs(1)
+    ));
+    assert!(!should_apply_encoder_rate_update(
+        12_000,
+        14_000,
+        Duration::from_secs(1)
+    ));
+
+    let mut p2k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::FfmpegNvenc,
+        MediaBackend::FfmpegD3d11va,
+    );
+    p2k.capture_width = 2560;
+    p2k.capture_height = 1440;
+    p2k.encode_width = 2560;
+    p2k.encode_height = 1440;
+    p2k.fps = 60;
+    p2k.bitrate_kbps = 16_000;
+
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p2k, RouteKind::EasyTierP2p, t0);
+    let _ = abr.on_direct_udp_promoted(false, 16_000, t0);
+    assert!(abr.set_quality_mode(StreamQualityMode::Smooth, t0).is_none());
+    assert_eq!(abr.quality_mode(), StreamQualityMode::Smooth);
+
+    // After >= 3s clean 12ms direct P2P -> 2K ceiling lifts to 26 Mbps while staying native 1440p.
+    let mut t = t0 + Duration::from_secs(4);
+    for _ in 0..16 {
+        t += Duration::from_millis(250);
+        let act = abr.on_feedback_with_telemetry(0.0, 0, 12_000, 12.0, 400, 300, false, t);
+        assert!(
+            !matches!(act, Some(HostAbrAction::Resolution { .. })),
+            "Smooth mode must keep native resolution on healthy hardware and network"
+        );
+    }
+    assert_eq!(abr.abr.max_bitrate_kbps(), 26_000);
+    assert_eq!(abr.active_scale_pct(), 100);
+
+    // Sustained >= 8s clean low-RTT fiber P2P unlocks 30 Mbps ceiling for 2K.
+    for _ in 0..24 {
+        t += Duration::from_millis(250);
+        let _ = abr.on_feedback_with_telemetry(0.0, 0, 18_000, 12.0, 400, 300, false, t);
+    }
+    assert_eq!(abr.abr.max_bitrate_kbps(), 30_000);
+    assert_eq!(abr.active_scale_pct(), 100);
+}
+
+#[test]
+fn host_abr_learns_isp_policer_wall_from_tx_rate_and_blocks_blind_idle_probing() {
+    let mut p2k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::FfmpegNvenc,
+        MediaBackend::FfmpegD3d11va,
+    );
+    p2k.capture_width = 2560;
+    p2k.capture_height = 1440;
+    p2k.encode_width = 2560;
+    p2k.encode_height = 1440;
+    p2k.fps = 60;
+    p2k.bitrate_kbps = 30_000;
+
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p2k, RouteKind::DirectUdpP2p, t0);
+    let _ = abr.on_direct_udp_promoted(false, 16_000, t0);
+
+    // On idle WAN desktop (350 kbps actual), ABR must not blindly pre-inflate past 16 Mbps.
+    let mut t = t0 + Duration::from_secs(4);
+    abr.note_tx_bitrate_kbps(350);
+    for _ in 0..20 {
+        t += Duration::from_millis(500);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, 350, 13.5, false, t);
+    }
+    assert_eq!(
+        abr.last_decision.bitrate_kbps, 16_000,
+        "idle WAN traffic must not pre-inflate bitrate past 16 Mbps"
+    );
+
+    // Active scrolling saturating >= 65% of current wire ramps smoothly upward.
+    for _ in 0..10 {
+        t += Duration::from_millis(700);
+        let tx = (abr.last_decision.bitrate_kbps * 80) / 100;
+        abr.note_tx_bitrate_kbps(tx);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, tx, 13.5, false, t);
+    }
+    assert!(
+        abr.last_decision.bitrate_kbps >= 22_000,
+        "saturated clean WAN traffic should climb above 22 Mbps, got {}",
+        abr.last_decision.bitrate_kbps
+    );
+
+    // Sudden 82% ISP upload policer blackhole at 19.8 Mbps tx (client delivered collapses to 3.5 Mbps)
+    // must immediately anchor soft_ceiling near 19.8 * 0.85 (~16.8 Mbps) on tick 1.
+    t += Duration::from_millis(200);
+    abr.note_tx_bitrate_kbps(19_800);
+    let act = abr.on_feedback_with_rtt(82.8, 0, 3_500, 14.0, false, t);
+    match act {
+        Some(HostAbrAction::Rate { bitrate_kbps, .. }) => {
+            assert!(
+                bitrate_kbps <= 17_200 && bitrate_kbps >= 15_500,
+                "expected immediate backoff below 20 Mbps policer (~16.8 Mbps), got {bitrate_kbps}"
+            );
+        }
+        other => panic!("expected immediate policer backoff action, got {other:?}"),
+    }
+    let learned_ceiling = abr
+        .abr
+        .soft_ceiling_kbps()
+        .expect("ISP policer blackhole must anchor soft_ceiling_kbps");
+    assert!(learned_ceiling <= 17_200, "got ceiling {learned_ceiling}");
+
+    // Subsequent text-page scrolling (8 Mbps, well below 78% of ceiling) with 0% loss for 20s
+    // must NOT blindly probe above the learned policer ceiling.
+    abr.note_tx_bitrate_kbps(8_000);
+    for _ in 0..40 {
+        t += Duration::from_millis(500);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, 8_000, 13.5, false, t);
+    }
+    assert!(
+        abr.last_decision.bitrate_kbps <= learned_ceiling,
+        "low-entropy text scrolling must not blindly probe above learned ceiling {learned_ceiling}, got {}",
+        abr.last_decision.bitrate_kbps
+    );
+}
+
+#[test]
+fn congestion_feedback_deduper_delivers_tcp_when_udp_dropped_without_double_counting() {
+    let mut dedup = CongestionFeedbackDeduper::default();
+
+    // Healthy UDP tick at t=200ms suppresses matching healthy TCP tick (< 1000ms UDP silence).
+    assert!(dedup.accept_udp(200, 0, 0, 12_000));
+    assert!(!dedup.accept_tcp(220, 0, 0, 12_000));
+
+    // At t=400ms a 41.27% loss burst drops the UDP TWCC packet itself; TCP must pass through
+    // immediately even though healthy UDP arrived only 220ms earlier.
+    assert!(dedup.accept_tcp(420, 4_127, 0, 8_400));
+
+    // If a delayed UDP copy of that same TCP-delivered tick arrives 40ms later, deduplicate it.
+    assert!(!dedup.accept_udp(460, 4_127, 0, 8_400));
+
+    // Normal congested tick where UDP arrives first and TCP arrives 350ms late: deduplicate TCP.
+    assert!(dedup.accept_udp(600, 1_850, 4_200, 11_200));
+    assert!(!dedup.accept_tcp(950, 1_850, 4_200, 11_200));
+
+    // Two consecutive identical 100%-loss blackhole ticks on UDP are each forwarded once,
+    // and both matching TCP copies are consumed cleanly without double-counting.
+    assert!(dedup.accept_udp(1_000, 10_000, 0, 0));
+    assert!(dedup.accept_udp(1_200, 10_000, 0, 0));
+    assert!(!dedup.accept_tcp(1_050, 10_000, 0, 0));
+    assert!(!dedup.accept_tcp(1_250, 10_000, 0, 0));
+
+    // If UDP goes completely silent >= 1000ms, healthy TCP fallback activates again.
+    assert!(dedup.accept_tcp(2_250, 0, 0, 10_000));
+}
+
+#[test]
+fn host_abr_preserves_learned_ceiling_across_max_cap_lift_and_gates_probe_on_sustained_load() {
+    let mut p2k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::FfmpegNvenc,
+        MediaBackend::FfmpegD3d11va,
+    );
+    p2k.capture_width = 2560;
+    p2k.capture_height = 1440;
+    p2k.encode_width = 2560;
+    p2k.encode_height = 1440;
+    p2k.fps = 60;
+    p2k.bitrate_kbps = 20_000;
+
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p2k, RouteKind::EasyTierP2p, t0);
+    let _ = abr.on_direct_udp_promoted(false, 20_000, t0);
+
+    // Reach the 3s direct P2P tier (26 Mbps max_bitrate_kbps).
+    let mut t = t0 + Duration::from_secs(4);
+    for _ in 0..16 {
+        t += Duration::from_millis(250);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, 8_000, 12.0, false, t);
+    }
+    assert_eq!(abr.abr.max_bitrate_kbps(), 26_000);
+
+    // Hit a 20 Mbps ISP policer wall -> anchors soft_ceiling around 16.8 Mbps.
+    t += Duration::from_millis(200);
+    abr.note_tx_bitrate_kbps(19_800);
+    let _ = abr.on_feedback_with_rtt(41.0, 0, 6_000, 12.5, false, t);
+    let learned_ceiling = abr
+        .abr
+        .soft_ceiling_kbps()
+        .expect("policer hit must anchor soft_ceiling");
+    assert!(learned_ceiling <= 17_200, "got {learned_ceiling}");
+
+    // Sit idle cleanly for 10s so the 8s ultra-clean direct P2P cap raises max_bitrate_kbps
+    // from 26 -> 30 Mbps. The already-learned soft_ceiling must NOT be wiped!
+    abr.note_tx_bitrate_kbps(300);
+    abr.note_sustained_tx_bitrate_kbps(300);
+    for _ in 0..40 {
+        t += Duration::from_millis(250);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, 300, 12.0, false, t);
+    }
+    assert_eq!(abr.abr.max_bitrate_kbps(), 30_000);
+    assert_eq!(
+        abr.abr.soft_ceiling_kbps(),
+        Some(learned_ceiling),
+        "raising theoretical max_bitrate_kbps must preserve learned soft_ceiling"
+    );
+
+    // A single 200ms burst spike must NOT probe above learned_ceiling when sustained load is low.
+    t += Duration::from_secs(1);
+    abr.note_tx_bitrate_kbps(19_000);
+    abr.note_sustained_tx_bitrate_kbps(4_000);
+    let _ = abr.on_feedback_with_rtt(0.0, 0, 19_000, 12.0, false, t);
+    assert!(
+        abr.last_decision.bitrate_kbps <= learned_ceiling,
+        "200ms micro-spike must not probe above learned ceiling {learned_ceiling}, got {}",
+        abr.last_decision.bitrate_kbps
+    );
+
+    // Sustained 1s heavy load saturating >= 62% of ceiling DOES allow clean upward probing.
+    abr.note_sustained_tx_bitrate_kbps(15_500);
+    for _ in 0..5 {
+        t += Duration::from_millis(250);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, 15_500, 12.0, false, t);
+    }
+    assert!(
+        abr.last_decision.bitrate_kbps > learned_ceiling,
+        "sustained 1s saturation should probe above ceiling {learned_ceiling}, got {}",
+        abr.last_decision.bitrate_kbps
+    );
+}
+
+#[test]
+fn host_abr_sustained_62pct_load_escapes_low_ceiling_while_light_text_stays_capped() {
+    let mut p4k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::MacosVt,
+        MediaBackend::FfmpegD3d11va,
+    );
+    p4k.capture_width = 3840;
+    p4k.capture_height = 2160;
+    p4k.encode_width = 3840;
+    p4k.encode_height = 2160;
+    p4k.fps = 60;
+    p4k.bitrate_kbps = 26_000;
+
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p4k, RouteKind::DirectUdpP2p, t0);
+    let _ = abr.on_direct_udp_promoted(false, 16_000, t0);
+
+    // Anchor a low ~8.5 Mbps post-congestion soft ceiling (simulating a dip during 4K scroll).
+    let mut t = t0 + Duration::from_secs(4);
+    abr.note_tx_bitrate_kbps(10_000);
+    abr.note_sustained_tx_bitrate_kbps(10_000);
+    let _ = abr.on_feedback_with_rtt(35.0, 0, 4_000, 14.0, false, t);
+    let low_ceiling = abr
+        .abr
+        .soft_ceiling_kbps()
+        .expect("congestion burst must anchor low ceiling");
+    assert!(low_ceiling <= 8_800, "got {low_ceiling}");
+
+    // Light text (~48% of ceiling) must NOT blindly probe upward even after 10s.
+    let light_kbps = (low_ceiling * 48) / 100;
+    abr.note_tx_bitrate_kbps(light_kbps);
+    abr.note_sustained_tx_bitrate_kbps(light_kbps);
+    for _ in 0..20 {
+        t += Duration::from_millis(500);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, light_kbps, 14.0, false, t);
+    }
+    assert_eq!(
+        abr.last_decision.bitrate_kbps, low_ceiling,
+        "48% light load must remain capped at {low_ceiling}"
+    );
+
+    // Active 4K scroll under pacer backpressure (~66% of low ceiling) DOES escape starvation.
+    let active_kbps = (low_ceiling * 66) / 100;
+    abr.note_tx_bitrate_kbps(active_kbps);
+    abr.note_sustained_tx_bitrate_kbps(active_kbps);
+    for _ in 0..4 {
+        t += Duration::from_millis(500);
+        let _ = abr.on_feedback_with_rtt(0.0, 0, active_kbps, 14.0, false, t);
+    }
+    assert!(
+        abr.last_decision.bitrate_kbps > low_ceiling,
+        "66% sustained load must escape low ceiling {low_ceiling}, got {}",
+        abr.last_decision.bitrate_kbps
+    );
+}
+
+#[test]
+fn wan_recovery_idr_bitrate_caps_normal_and_severe_wan_plis() {
+    // Normal mid-stream WAN PLI (0% live loss, single PLI): 2/3 of target clamped to [4000, 8000].
+    assert_eq!(wan_recovery_idr_bitrate_kbps(18_000, 0, 1), 8_000);
+    assert_eq!(wan_recovery_idr_bitrate_kbps(9_000, 0, 1), 6_000);
+    assert_eq!(wan_recovery_idr_bitrate_kbps(5_000, 0, 1), 4_000);
+    assert_eq!(wan_recovery_idr_bitrate_kbps(3_000, 0, 1), 3_000);
+
+    // Severe recovery (>= 8% live loss or >= 2 PLIs in 2s window): 1/2 clamped to [2500, 6000].
+    assert_eq!(wan_recovery_idr_bitrate_kbps(18_000, 1_200, 1), 6_000);
+    assert_eq!(wan_recovery_idr_bitrate_kbps(18_000, 0, 2), 6_000);
+    assert_eq!(wan_recovery_idr_bitrate_kbps(9_000, 900, 1), 4_500);
+    assert_eq!(wan_recovery_idr_bitrate_kbps(2_000, 1_500, 3), 2_000);
+}
+
+#[test]
+fn client_decode_empty_output_watchdog_flushes_requests_idr_and_falls_back() {
+    let lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let lifecycle_dec = Arc::clone(&lifecycle);
+    let factory: DecoderFactory = Arc::new(move |cfg| {
+        Ok(Box::new(MockDecoder {
+            id: 7,
+            backend: cfg.backend,
+            codec: cfg.codec,
+            behavior: MockDecBehavior::EmptyOutput,
+            lifecycle: Arc::clone(&lifecycle_dec),
+        }))
+    });
+
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let worker = spawn_client_decode_worker(
+        RouteKind::DirectUdpP2p,
+        Arc::new(AtomicU32::new(14_000)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(Mutex::new(LiveStreamHudStats::default())),
+        Arc::new(|_| Ok(())),
+        factory,
+        cmd_rx,
+        ev_tx,
+    );
+
+    let profile = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::MacosVt,
+        MediaBackend::FfmpegD3d11va,
+    );
+    cmd_tx
+        .send(ClientDecodeCmd::Reconfig { epoch: 1, profile })
+        .unwrap();
+    let init_ev = ev_rx.blocking_recv().expect("DecoderInitialized");
+    assert!(matches!(
+        init_ev,
+        ClientDecodeEvent::DecoderInitialized {
+            epoch: 1,
+            tier_index: 0,
+            result: Ok(()),
+        }
+    ));
+
+    // Helper: feed 1 IDR + 7 sequential P-frames (8 consecutive Ok(None) frames).
+    let mut next_fid = 1u32;
+    let mut send_empty_cycle = |cmd_tx: &std::sync::mpsc::Sender<ClientDecodeCmd>| {
+        for i in 0..8u32 {
+            let fid = next_fid;
+            next_fid += 1;
+            cmd_tx
+                .send(ClientDecodeCmd::Frame {
+                    epoch: 1,
+                    frame_id: fid,
+                    is_keyframe: i == 0,
+                    capture_ts_us: fid * 16_000,
+                    data: vec![0x00, 0x00, 0x00, 0x01, if i == 0 { 0x65 } else { 0x41 }],
+                })
+                .unwrap();
+        }
+    };
+
+    // Cycle 1 & 2: flush + RequestKeyFrame.
+    send_empty_cycle(&cmd_tx);
+    assert!(matches!(
+        ev_rx.blocking_recv().expect("1st RequestKeyFrame"),
+        ClientDecodeEvent::RequestKeyFrame { epoch: 1 }
+    ));
+
+    send_empty_cycle(&cmd_tx);
+    assert!(matches!(
+        ev_rx.blocking_recv().expect("2nd RequestKeyFrame"),
+        ClientDecodeEvent::RequestKeyFrame { epoch: 1 }
+    ));
+
+    // Cycle 3: escalates to FallbackTriggered so client never freezes permanently.
+    send_empty_cycle(&cmd_tx);
+    assert!(matches!(
+        ev_rx.blocking_recv().expect("FallbackTriggered"),
+        ClientDecodeEvent::FallbackTriggered {
+            epoch: 1,
+            failed_tier: 0,
+            reason: FallbackReason::ConsecutiveDecodeErrors { count: 3, .. },
+        }
+    ));
+
+    drop(cmd_tx);
+    worker.join().unwrap();
+
+    let events = lifecycle.lock().unwrap().clone();
+    let flush_count = events.iter().filter(|e| e.as_str() == "flush:7").count();
+    assert_eq!(flush_count, 3, "expected 3 decoder flushes, got {events:?}");
+}
+
+#[test]
+fn host_abr_pli_storm_guard_suppresses_only_recent_deep_live_backoff() {
+    let p4k = tier_profile(
+        0,
+        VideoCodec::Hevc,
+        MediaBackend::MacosVt,
+        MediaBackend::FfmpegD3d11va,
+    );
+    let t0 = Instant::now();
+    let mut abr = HostAbrState::new(&p4k, RouteKind::DirectUdpP2p, t0);
+
+    // Deep live backoff (20_625 -> 9_598, -53.5% >= 30%) within 2s suppresses redundant 0.75x cut.
+    abr.note_live_wire_backoff(20_625, t0);
+    // Fixed-rate encoder (AMF) is NEVER suppressed.
+    assert!(!abr.should_suppress_pli_storm_backoff(false, 9_598, t0 + Duration::from_millis(400)));
+    // Dynamic-rate encoder IS suppressed once, then cleared so subsequent storms can still act.
+    assert!(abr.should_suppress_pli_storm_backoff(true, 9_598, t0 + Duration::from_millis(500)));
+    assert!(!abr.should_suppress_pli_storm_backoff(true, 9_598, t0 + Duration::from_millis(800)));
+
+    // Mild drop (-18.75% < 30%) must NOT suppress PLI storm protection.
+    abr.note_live_wire_backoff(16_000, t0 + Duration::from_secs(1));
+    assert!(!abr.should_suppress_pli_storm_backoff(true, 13_000, t0 + Duration::from_millis(1_500)));
+
+    // Deep drop older than 2s window expires and no longer suppresses.
+    abr.note_live_wire_backoff(20_000, t0 + Duration::from_secs(2));
+    assert!(!abr.should_suppress_pli_storm_backoff(true, 10_000, t0 + Duration::from_millis(4_500)));
 }

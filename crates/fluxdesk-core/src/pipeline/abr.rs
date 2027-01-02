@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use fluxdesk_media::{
@@ -66,8 +67,12 @@ pub(super) struct HostAbrState {
     consecutive_rtt_inflated: u8,
     smoothed_fec_loss: f32,
     pub(super) last_feedback_at: Instant,
+    recent_tx_kbps: u32,
+    sustained_tx_kbps: u32,
+    delivered_1s_ema_kbps: f32,
     applied_enc_bitrate_kbps: u32,
     last_enc_rate_update_at: Instant,
+    recent_wire_peaks: VecDeque<(Instant, u32)>,
 }
 
 impl HostAbrState {
@@ -121,13 +126,30 @@ impl HostAbrState {
             consecutive_rtt_inflated: 0,
             smoothed_fec_loss: 0.0,
             last_feedback_at: now,
+            recent_tx_kbps: 0,
+            sustained_tx_kbps: 0,
+            delivered_1s_ema_kbps: 0.0,
             applied_enc_bitrate_kbps: last_decision.bitrate_kbps,
             last_enc_rate_update_at: now,
+            recent_wire_peaks: VecDeque::new(),
         }
+    }
+
+    pub(super) fn note_tx_bitrate_kbps(&mut self, tx_kbps: u32) {
+        self.recent_tx_kbps = tx_kbps;
+    }
+
+    pub(super) fn note_sustained_tx_bitrate_kbps(&mut self, tx_kbps: u32) {
+        self.sustained_tx_kbps = tx_kbps;
     }
 
     pub(super) fn set_mobile_peer(&mut self, is_mobile_peer: bool) {
         self.is_mobile_peer = is_mobile_peer;
+    }
+
+    #[cfg(test)]
+    pub(super) fn quality_mode(&self) -> StreamQualityMode {
+        self.quality_mode
     }
 
     pub(super) fn set_quality_mode(
@@ -184,6 +206,10 @@ impl HostAbrState {
         self.consecutive_rtt_inflated = 0;
         self.smoothed_fec_loss = 0.0;
         self.last_feedback_at = now;
+        self.recent_tx_kbps = 0;
+        self.sustained_tx_kbps = 0;
+        self.delivered_1s_ema_kbps = 0.0;
+        self.recent_wire_peaks.clear();
         self.last_decision.bitrate_kbps
     }
 
@@ -202,12 +228,20 @@ impl HostAbrState {
         self.consecutive_rtt_inflated = 0;
         if lan_direct {
             let pixels = u64::from(self.base_width) * u64::from(self.base_height);
-            let direct_ceiling = if pixels >= 3840 * 2160 {
-                35_000
+            let direct_ceiling = if self.is_mobile_peer {
+                if pixels >= 3840 * 2160 {
+                    35_000
+                } else if pixels >= 2560 * 1440 {
+                    20_000
+                } else {
+                    12_000
+                }
+            } else if pixels >= 3840 * 2160 {
+                45_000
             } else if pixels >= 2560 * 1440 {
-                20_000
+                30_000
             } else {
-                12_000
+                18_000
             };
             if self.abr.max_bitrate_kbps() < direct_ceiling {
                 self.abr.set_max_bitrate_kbps(direct_ceiling);
@@ -245,8 +279,12 @@ impl HostAbrState {
         self.clean_direct_since = None;
         self.smoothed_fec_loss = 0.0;
         self.last_feedback_at = now;
+        self.recent_tx_kbps = 0;
+        self.sustained_tx_kbps = 0;
+        self.delivered_1s_ema_kbps = 0.0;
         self.applied_enc_bitrate_kbps = profile.bitrate_kbps;
         self.last_enc_rate_update_at = now;
+        self.recent_wire_peaks.clear();
     }
 
     /// Compute the smoothed FEC overhead ratio (`0.0..=0.50`) used to conserve total wire
@@ -272,6 +310,46 @@ impl HostAbrState {
         self.epoch_started_at = now;
         self.applied_enc_bitrate_kbps = bitrate_kbps;
         self.last_enc_rate_update_at = now;
+        self.recent_wire_peaks.clear();
+    }
+
+    pub(super) fn note_live_wire_backoff(&mut self, prev_wire_kbps: u32, now: Instant) {
+        self.prune_wire_peaks(now);
+        self.recent_wire_peaks.push_back((now, prev_wire_kbps));
+    }
+
+    /// Returns true when a dynamic-rate encoder already absorbed a >= 30% ABR wire backoff
+    /// within the last 2 s, preventing `host PLI storm` from stacking a redundant 0.75x cut.
+    /// Never suppresses fixed-rate encoders (e.g. AMF) or mild (< 30%) cuts on constrained links.
+    pub(super) fn should_suppress_pli_storm_backoff(
+        &mut self,
+        supports_live_rate: bool,
+        current_wire_kbps: u32,
+        now: Instant,
+    ) -> bool {
+        if !supports_live_rate {
+            return false;
+        }
+        self.prune_wire_peaks(now);
+        let Some(peak_kbps) = self.recent_wire_peaks.iter().map(|&(_, kbps)| kbps).max() else {
+            return false;
+        };
+        if u64::from(current_wire_kbps) * 100 <= u64::from(peak_kbps) * 70 {
+            self.recent_wire_peaks.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune_wire_peaks(&mut self, now: Instant) {
+        while self
+            .recent_wire_peaks
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > Duration::from_secs(2))
+        {
+            self.recent_wire_peaks.pop_front();
+        }
     }
 
     pub(super) fn on_pli_storm_backoff(&mut self, clamped_kbps: u32, now: Instant) {
@@ -279,6 +357,7 @@ impl HostAbrState {
         self.last_decision.bitrate_kbps = self.abr.current().bitrate_kbps;
         self.epoch_started_at = now;
         self.clean_direct_since = None;
+        self.recent_wire_peaks.clear();
     }
 
     pub(super) fn should_update_encoder_rate(&self, target_kbps: u32, now: Instant) -> bool {
@@ -429,6 +508,10 @@ impl HostAbrState {
             };
         }
         let loss_ratio = (loss_rate_pct / 100.0).clamp(0.0, 1.0);
+        // Track a ~1s EWMA of received throughput (~5 x 200ms ticks) so brief 200ms micro-bursts
+        // do not prematurely trigger upward probing above a proven congestion soft ceiling.
+        self.delivered_1s_ema_kbps =
+            self.delivered_1s_ema_kbps * 0.80 + (delivered_kbps as f32) * 0.20;
         // Smooth loss for FEC-vs-video budget partitioning so a single 200ms burst blackhole
         // does not thrash encoder rate, while sustained loss quickly reserves FEC headroom.
         self.smoothed_fec_loss = if loss_ratio > self.smoothed_fec_loss {
@@ -470,19 +553,30 @@ impl HostAbrState {
         }
 
         // On a verified direct UDP P2P link, qualify higher bitrate headroom from sustained clean
-        // delivery (< 0.5% loss, no RTT inflation, base_rtt <= 60ms for >= 3s) rather than a
-        // hardcoded 12ms RTT gate that locked out healthy 13-40ms residential broadband links.
+        // delivery (< 0.5% loss, no RTT inflation, base_rtt <= 60ms for >= 3s), and unlock higher
+        // fiber-grade ceilings after >= 8s of sustained low-RTT (< 25ms) zero-loss delivery.
         if self.is_direct_p2p && !self.is_lan_direct && !manual_override {
             if rtt_ms > 0.0 && base_rtt <= 60.0 && !rtt_inflated && loss_ratio < 0.005 {
                 let clean_start = *self.clean_direct_since.get_or_insert(now);
-                if now.saturating_duration_since(clean_start) >= Duration::from_secs(3) {
+                let clean_dur = now.saturating_duration_since(clean_start);
+                if clean_dur >= Duration::from_secs(3) {
                     let pixels = u64::from(self.base_width) * u64::from(self.base_height);
-                    let direct_ceiling = if pixels >= 3840 * 2160 {
+                    let ultra_clean_low_rtt =
+                        clean_dur >= Duration::from_secs(8) && base_rtt <= 25.0 && loss_ratio < 0.002;
+                    let direct_ceiling = if ultra_clean_low_rtt {
+                        if pixels >= 3840 * 2160 {
+                            38_000
+                        } else if pixels >= 2560 * 1440 {
+                            30_000
+                        } else {
+                            18_000
+                        }
+                    } else if pixels >= 3840 * 2160 {
                         28_000
                     } else if pixels >= 2560 * 1440 {
-                        20_000
+                        26_000
                     } else {
-                        12_000
+                        16_000
                     };
                     if self.abr.max_bitrate_kbps() < direct_ceiling {
                         self.abr.set_max_bitrate_kbps(direct_ceiling);
@@ -625,6 +719,12 @@ impl HostAbrState {
             }
         }
 
+        // Never ramp bitrate upward during an active transient RTT spike (before sustained
+        // inflation confirms real bufferbloat); hold steady until RTT settles.
+        if rtt_inflated && !sustained_rtt_inflated && loss_ratio < 0.02 {
+            return None;
+        }
+
         // On clean LAN/Wi-Fi, ignore transient single-ping spikes unless loss or sustained
         // RTT inflation indicates real congestion — while still allowing ABR to ramp up when
         // current bitrate is below the direct LAN ceiling (e.g. after EasyTier -> LAN upgrade).
@@ -650,14 +750,20 @@ impl HostAbrState {
 
         // On desktop streaming, delivered_kbps reflects scene activity rather than true link
         // capacity unless throughput is actively saturating the current target (>= 75% on 0% loss,
-        // or >= 65% with real packet loss). Treating a 40%-60% scrolling scene dip as a hard link
-        // ceiling triggers a self-amplifying 0%-loss bitrate collapse down to floor.
+        // or >= 65% with real packet loss). However, when an ISP upload policer hard-drops
+        // >= 15% of an active >= 8 Mbps burst, delivered_kbps collapses well below 65% of wire
+        // target; anchor the capacity estimate off actual host transmit rate (`recent_tx_kbps`)
+        // so ABR immediately learns and respects the real uplink wall.
+        let active_rate_kbps = delivered_kbps.max(self.recent_tx_kbps);
         let saturated_delivery =
             delivered_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(75)) / 100;
         let loss_saturated_delivery =
             delivered_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(65)) / 100;
+        let policer_burst_drop = loss_ratio >= 0.15 && self.recent_tx_kbps >= 8_000;
         let min_bw_cap = if self.is_lan_direct { 4_000 } else { 1_500 };
-        let bw_cap = if (sustained_rtt_inflated
+        let bw_cap = if policer_burst_drop {
+            Some(self.recent_tx_kbps.min(self.last_decision.bitrate_kbps))
+        } else if (sustained_rtt_inflated
             && delivered_kbps >= min_bw_cap
             && (saturated_delivery || (rtt_severe && delivered_kbps >= 6_000)))
             || (loss_ratio >= 0.02 && delivered_kbps >= min_bw_cap && loss_saturated_delivery)
@@ -667,10 +773,28 @@ impl HostAbrState {
             None
         };
 
-        let next = self.abr.on_feedback_with_bandwidth(
+        // Prevent blind upward probing during idle or low-entropy text scrolling:
+        // - Once a real congestion/policer soft ceiling is learned, require sustained (~1s)
+        //   throughput >= 62% of that ceiling (rather than a 250ms burst peak) before probing up.
+        //   62% still blocks idle (<15%) and light text (30-50%) while preventing starvation
+        //   deadlock when pacer backpressure caps sustained delivery around 65-75% of a low ceiling.
+        // - On clean WAN links above 16 Mbps with no learned ceiling, allow rapid scaling off
+        //   active bursts >= 65% of current wire budget so fiber links ramp briskly.
+        let sustained_rate_kbps = (self.delivered_1s_ema_kbps.round() as u32)
+            .max(self.sustained_tx_kbps);
+        let allow_probe_up = if let Some(ceiling) = self.abr.soft_ceiling_kbps() {
+            sustained_rate_kbps >= (ceiling.saturating_mul(62)) / 100
+        } else if !self.is_lan_direct && self.last_decision.bitrate_kbps >= 16_000 {
+            active_rate_kbps >= (self.last_decision.bitrate_kbps.saturating_mul(65)) / 100
+        } else {
+            true
+        };
+
+        let next = self.abr.on_feedback_with_bandwidth_ex(
             loss_ratio,
             f64::from(effective_grad_us),
             bw_cap,
+            allow_probe_up,
             now,
         );
         let severe_collapse = loss_ratio >= 0.08 && rtt_severe;
@@ -715,14 +839,19 @@ pub(super) fn should_apply_encoder_rate_update(
     let diff = applied_kbps.abs_diff(target_kbps);
     let severe_drop = target_kbps < applied_kbps
         && u64::from(target_kbps) * 100 <= u64::from(applied_kbps) * 70
-        && elapsed >= Duration::from_millis(800);
+        && elapsed >= Duration::from_millis(250);
+    // Recover upward promptly after a deep congestion dip once the link clears so encoder
+    // target does not lag far behind ABR and cause pacer starvation.
+    let fast_recovery = target_kbps > applied_kbps
+        && u64::from(target_kbps) * 100 >= u64::from(applied_kbps) * 125
+        && elapsed >= Duration::from_secs(1);
     let meaningful_delta =
         u64::from(diff) * 100 >= u64::from(applied_kbps) * 18 && elapsed >= Duration::from_secs(2);
     // Guarantee residual recovery/backoff drift (>= 5%) converges once the cooldown settles
     // instead of trapping the hardware encoder below ABR target indefinitely.
     let final_convergence =
         u64::from(diff) * 100 >= u64::from(applied_kbps) * 5 && elapsed >= Duration::from_secs(4);
-    severe_drop || meaningful_delta || final_convergence
+    severe_drop || fast_recovery || meaningful_delta || final_convergence
 }
 
 pub(super) fn should_recreate_encoder_for_rate(

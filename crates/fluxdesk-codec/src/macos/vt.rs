@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use fluxdesk_capture::{CapturePixelFormat, CapturedFrame};
-use fluxdesk_proto::{MediaBackend, VideoCodec};
+use fluxdesk_proto::{MediaBackend, StreamQualityMode, VideoCodec};
 use tracing::info;
 
 use crate::bitstream::split_annex_b_nals;
@@ -244,6 +244,7 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
     static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
     static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
@@ -315,6 +316,7 @@ struct EncodedCallbackState {
     encode_width: u32,
     encode_height: u32,
     queue: Mutex<VecDeque<EncodedPacket>>,
+    output_notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 extern "C" fn vt_encode_callback(
@@ -384,6 +386,10 @@ extern "C" fn vt_encode_callback(
             convert_us: 0,
             data: annex_b,
         });
+    }
+    let notify = state.output_notify.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = notify {
+        cb();
     }
 }
 
@@ -624,11 +630,27 @@ pub fn readback_cv_pixel_buffer_nv12(
     }
 }
 
+/// Compute strictly monotonic constant-cadence synthetic `(pts_us, duration_us)` for
+/// `VTCompressionSessionEncodeFrame`.
+///
+/// Desktop capture is event-driven (idle gaps of hundreds of milliseconds) and pacer backpressure
+/// may skip capture frames. Passing wall-clock PTS with `CMTime::invalid()` duration causes
+/// VideoToolbox's rate controller to divide `AverageBitRate` by the widened inter-frame delta,
+/// creating a self-sustaining low-FPS x huge-frame positive feedback loop.
+fn next_synthetic_vt_timing(next_vt_pts_us: &mut u64, fps: u32) -> (u64, u64) {
+    let duration_us = (1_000_000u64 / u64::from(fps.clamp(15, 240))).max(1);
+    let pts_us = *next_vt_pts_us;
+    *next_vt_pts_us = pts_us.saturating_add(duration_us);
+    (pts_us, duration_us)
+}
+
 /// macOS VideoToolbox low-latency hardware encoder (`VTCompressionSession`).
 pub struct VideoToolboxEncoder {
     config: EncoderConfig,
+    quality_mode: StreamQualityMode,
     session: VTCompressionSessionRef,
     cb_state: Box<EncodedCallbackState>,
+    next_vt_pts_us: u64,
 }
 
 unsafe impl Send for VideoToolboxEncoder {}
@@ -648,6 +670,7 @@ impl VideoToolboxEncoder {
             encode_width: config.width,
             encode_height: config.height,
             queue: Mutex::new(VecDeque::new()),
+            output_notify: Mutex::new(None),
         });
         let session = create_vt_compression_session(&config, &*cb_state)?;
         info!(
@@ -656,8 +679,10 @@ impl VideoToolboxEncoder {
         );
         Ok(Self {
             config,
+            quality_mode: StreamQualityMode::Auto,
             session,
             cb_state,
+            next_vt_pts_us: 0,
         })
     }
 }
@@ -715,6 +740,9 @@ impl VideoEncoder for VideoToolboxEncoder {
             }
         };
 
+        let (vt_pts_us, vt_duration_us) =
+            next_synthetic_vt_timing(&mut self.next_vt_pts_us, self.config.fps);
+
         let status = unsafe {
             let props = if force_idr {
                 let d = CFDictionaryCreateMutable(
@@ -734,11 +762,13 @@ impl VideoEncoder for VideoToolboxEncoder {
             };
 
             let mut flags = 0u32;
+            // Feed constant-cadence synthetic PTS + explicit duration to VideoToolbox's rate
+            // controller while passing real wall-clock `pts_us` via `source_frame_ref_con`.
             let status = VTCompressionSessionEncodeFrame(
                 self.session,
                 pb,
-                CMTime::from_us(pts_us),
-                CMTime::invalid(),
+                CMTime::from_us(vt_pts_us),
+                CMTime::from_us(vt_duration_us),
                 props as CFDictionaryRef,
                 pts_us as *mut c_void,
                 &mut flags,
@@ -749,7 +779,8 @@ impl VideoEncoder for VideoToolboxEncoder {
             // Only synchronously flush on forced keyframes (first frame / PLI recovery / smoke probe);
             // normal P-frames run asynchronously on Apple Silicon Media Engine and drain via drain_pending.
             if status == 0 && force_idr {
-                let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::from_us(pts_us));
+                let _ =
+                    VTCompressionSessionCompleteFrames(self.session, CMTime::from_us(vt_pts_us));
             }
             status
         };
@@ -787,7 +818,36 @@ impl VideoEncoder for VideoToolboxEncoder {
     fn update_rate(&mut self, bitrate_kbps: u32, fps: u16) -> Result<(), MediaError> {
         self.config.bitrate_kbps = bitrate_kbps;
         self.config.fps = u32::from(fps.max(1));
-        apply_vt_rate_control(self.session, bitrate_kbps, self.config.fps);
+        apply_vt_rate_control(
+            self.session,
+            self.config.width,
+            self.config.height,
+            bitrate_kbps,
+            self.config.fps,
+            self.quality_mode,
+        );
+        Ok(())
+    }
+
+    fn set_output_notifier(&mut self, notify: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut guard) = self.cb_state.output_notify.lock() {
+            *guard = notify;
+        }
+    }
+
+    fn set_quality_mode(&mut self, mode: StreamQualityMode) -> Result<(), MediaError> {
+        if self.quality_mode == mode {
+            return Ok(());
+        }
+        self.quality_mode = mode;
+        apply_vt_rate_control(
+            self.session,
+            self.config.width,
+            self.config.height,
+            self.config.bitrate_kbps,
+            self.config.fps,
+            mode,
+        );
         Ok(())
     }
 }
@@ -886,18 +946,34 @@ fn create_vt_compression_session(
         } else {
             0
         };
-        let zero: i32 = 0;
-        let cf_zero = CFNumberCreate(
+        // Do NOT pass 0: in VideoToolbox, 0 means "no explicit limit" and lets the HEVC encoder
+        // inject unsolicited 200-350 KB keyframes every ~2s (120 frames). Use a 1-hour interval
+        // (both frame count and duration) so keyframes emit only on startup or explicit PLI.
+        let max_kf_frames: i32 = 216_000;
+        let cf_max_kf = CFNumberCreate(
             std::ptr::null(),
             K_CF_NUMBER_SINT32,
-            &zero as *const _ as *const c_void,
+            &max_kf_frames as *const _ as *const c_void,
         );
         let _ = VTSessionSetProperty(
             session as CFTypeRef,
             kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            cf_zero,
+            cf_max_kf,
         );
-        CFRelease(cf_zero);
+        CFRelease(cf_max_kf);
+
+        let max_kf_sec: f64 = 3600.0;
+        let cf_max_kf_dur = CFNumberCreate(
+            std::ptr::null(),
+            K_CF_NUMBER_FLOAT64,
+            &max_kf_sec as *const _ as *const c_void,
+        );
+        let _ = VTSessionSetProperty(
+            session as CFTypeRef,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+            cf_max_kf_dur,
+        );
+        CFRelease(cf_max_kf_dur);
 
         if config.hdr && config.codec == VideoCodec::Hevc {
             let _ = VTSessionSetProperty(
@@ -938,7 +1014,14 @@ fn create_vt_compression_session(
             );
         }
 
-        apply_vt_rate_control(session, config.bitrate_kbps, config.fps);
+        apply_vt_rate_control(
+            session,
+            config.width,
+            config.height,
+            config.bitrate_kbps,
+            config.fps,
+            StreamQualityMode::Auto,
+        );
         let prep = VTCompressionSessionPrepareToEncodeFrames(session);
         if prep != 0 {
             VTCompressionSessionInvalidate(session);
@@ -963,7 +1046,14 @@ fn create_vt_compression_session(
     }
 }
 
-fn apply_vt_rate_control(session: VTCompressionSessionRef, bitrate_kbps: u32, fps: u32) {
+fn apply_vt_rate_control(
+    session: VTCompressionSessionRef,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    fps: u32,
+    quality_mode: StreamQualityMode,
+) {
     unsafe {
         let avg_bps: i32 = (bitrate_kbps.clamp(500, 150_000) * 1000) as i32;
         let cf_bps = CFNumberCreate(
@@ -991,11 +1081,18 @@ fn apply_vt_rate_control(session: VTCompressionSessionRef, bitrate_kbps: u32, fp
         );
         CFRelease(cf_fps);
 
-        // Allow 2.5x short-term burst headroom across a 2s window so 4K/5K desktop scrolling
-        // does not hit VideoToolbox's hard DataRateLimits frame-drop ceiling; AverageBitRate
-        // governs long-term rate and MediaPacer shapes wire bursts.
-        let window_sec: f64 = 2.0;
-        let bytes_cap: f64 = (f64::from(bitrate_kbps) * 1000.0 / 8.0) * 2.5 * window_sec;
+        // Tight short-window DataRateLimits caps scrolling P-frames and 4K bursts so single frames
+        // never saturate MediaPacer while staying safely above VideoToolbox's frame-drop floor.
+        let is_uhd = u64::from(width) * u64::from(height) >= 3840 * 2160;
+        let (burst_mult, window_sec): (f64, f64) = match (quality_mode, is_uhd) {
+            (StreamQualityMode::Smooth, false) => (1.18, 0.30),
+            (StreamQualityMode::Smooth, true) => (1.15, 0.25),
+            (StreamQualityMode::Sharp, false) => (1.60, 0.70),
+            (StreamQualityMode::Sharp, true) => (1.50, 0.55),
+            (StreamQualityMode::Auto, false) => (1.30, 0.45),
+            (StreamQualityMode::Auto, true) => (1.25, 0.35),
+        };
+        let bytes_cap: f64 = (f64::from(bitrate_kbps) * 1000.0 / 8.0) * burst_mult * window_sec;
         let cf_bytes = CFNumberCreate(
             std::ptr::null(),
             K_CF_NUMBER_FLOAT64,
@@ -1470,6 +1567,23 @@ impl VideoDecoder for VideoToolboxDecoder {
 mod tests {
     use super::*;
     use fluxdesk_capture::{CapturePixelFormat, CaptureRotation};
+
+    #[test]
+    fn synthetic_vt_timing_advances_monotonically_independent_of_wall_clock_gaps() {
+        let mut cursor = 0u64;
+        let (p0, d0) = next_synthetic_vt_timing(&mut cursor, 60);
+        let (p1, d1) = next_synthetic_vt_timing(&mut cursor, 60);
+        assert_eq!(p0, 0);
+        assert_eq!(d0, 16_666);
+        assert_eq!(p1, 16_666);
+        assert_eq!(d1, 16_666);
+
+        // Dynamic FPS update to 30fps keeps PTS strictly monotonic with updated 33.3ms duration.
+        let (p2, d2) = next_synthetic_vt_timing(&mut cursor, 30);
+        assert_eq!(p2, 33_332);
+        assert_eq!(d2, 33_333);
+        assert_eq!(cursor, 66_665);
+    }
 
     #[test]
     fn annex_b_split_and_avcc_roundtrip() {

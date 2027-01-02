@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_void};
 
 use fluxdesk_capture::CapturedFrame;
-use fluxdesk_proto::{MediaBackend, VideoCodec};
+use fluxdesk_proto::{MediaBackend, StreamQualityMode, VideoCodec};
 use tracing::info;
 use windows::core::Interface;
 
@@ -11,6 +11,10 @@ use crate::{EncodedPacket, EncoderConfig, MediaError, VideoEncoder};
 
 const NVENC_BRIDGE_CODEC_H264: i32 = 1;
 const NVENC_BRIDGE_CODEC_HEVC: i32 = 2;
+
+const NVENC_RC_PROFILE_AUTO: i32 = 0;
+const NVENC_RC_PROFILE_SMOOTH: i32 = 1;
+const NVENC_RC_PROFILE_SHARP: i32 = 2;
 
 const NVENC_BRIDGE_OK: i32 = 0;
 const NVENC_BRIDGE_NEED_MORE_INPUT: i32 = 1;
@@ -70,6 +74,13 @@ unsafe extern "C" {
         enc: *mut NvencEncoder,
         bitrate_bps: u32,
         fps: u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+
+    fn nvenc_enc_set_rc_profile(
+        enc: *mut NvencEncoder,
+        rc_profile: i32,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> i32;
@@ -359,6 +370,33 @@ impl VideoEncoder for NativeNvencEncoder {
         }
         self.config.bitrate_kbps = bitrate_kbps;
         self.config.fps = u32::from(fps.max(1));
+        Ok(())
+    }
+
+    fn set_quality_mode(&mut self, mode: StreamQualityMode) -> Result<(), MediaError> {
+        let rc_profile = match mode {
+            StreamQualityMode::Auto => NVENC_RC_PROFILE_AUTO,
+            StreamQualityMode::Smooth => NVENC_RC_PROFILE_SMOOTH,
+            StreamQualityMode::Sharp => NVENC_RC_PROFILE_SHARP,
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            nvenc_enc_set_rc_profile(
+                self.enc_ptr,
+                rc_profile,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != NVENC_BRIDGE_OK {
+            return Err(map_nvenc_status(
+                rc,
+                self.config.codec,
+                self.config.width,
+                self.config.height,
+                &err_buf,
+            ));
+        }
         Ok(())
     }
 }
